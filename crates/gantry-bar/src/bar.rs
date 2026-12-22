@@ -435,7 +435,8 @@ fn apply_layer_geometry(window: &gtk::ApplicationWindow, cfg: &Config) {
     window.set_margin(LsEdge::Bottom, cfg.margins[2]);
     window.set_margin(LsEdge::Left, cfg.margins[3]);
     window.set_default_size(0, cfg.height);
-    window.set_exclusive_zone(cfg.height + cfg.edge_margin().round() as i32);
+    // wlr-layer-shell adds the anchored edge margin automatically to exclusive_zone.
+    window.set_exclusive_zone(cfg.height);
 }
 
 fn make_pill(cfg: &Config, spacing: i32) -> gtk::Box {

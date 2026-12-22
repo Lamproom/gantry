@@ -252,6 +252,7 @@ impl LampWidget {
                 self.art.set_visible(false);
             }
         } else {
+            *self.cached_art.borrow_mut() = None;
             self.art.set_visible(false);
         }
 
@@ -344,7 +345,9 @@ impl LampWidget {
         };
         let w = tex.width();
         let h = tex.height();
-        if w <= 0 || h <= 0 {
+        // Ignore 1xN placeholder images (e.g. tannoy blank.png).
+        if w <= 2 || h <= 2 {
+            *self.cached_art.borrow_mut() = None;
             return false;
         }
         let Ok(stride) = cairo::Format::ARgb32.stride_for_width(w as u32) else {
