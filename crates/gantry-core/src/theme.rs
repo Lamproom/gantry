@@ -307,6 +307,25 @@ progressbar.gantry-peek-bar progress {{
   border-radius: 4px;
   padding: 1px 5px;
 }}
+
+.gantry-editing .gantry-pill {{
+  border: 1px dashed {frost};
+}}
+
+.gantry-edit-badge {{
+  color: {frost};
+  font-weight: 600;
+  padding: 0 6px;
+}}
+
+.gantry-json-well {{
+  background: {well_bg};
+  color: {fg};
+  border: 1px solid {pill_border};
+  border-radius: 6px;
+  padding: 6px;
+  font-size: 11px;
+}}
 "#,
             window_bg = window_bg,
             fg = self.fg,

@@ -18,6 +18,11 @@ pub fn socket_path() -> Option<PathBuf> {
     runtime_dir().map(|d| d.join("gantry.sock"))
 }
 
+/// Day 2 daemon push bus socket (`$XDG_RUNTIME_DIR/gantry/lamps.sock`).
+pub fn lamps_socket_path() -> Option<PathBuf> {
+    runtime_dir().map(|d| d.join("lamps.sock"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
@@ -25,8 +30,28 @@ pub enum Command {
     Status,
     Reload,
     SetTheme { name: String },
+    SetWorkspaceStyle { style: String },
+    SetLampStyle { style: String },
+    ToggleEdit,
     ToggleVisible,
     LampPush { id: String, frame: Box<LampFrame> },
+}
+
+/// Parses one JSON line sent over `lamps.sock`.
+/// Accepts either `{"id":"roundhouse","frame":{...}}` or flat
+/// `{"id":"roundhouse","text":"...","class":"..."}`.
+pub fn parse_push_line(line: &str) -> Option<(String, LampFrame)> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let id = v.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let frame = if let Some(inner) = v.get("frame") {
+        serde_json::from_value::<LampFrame>(inner.clone()).ok()?
+    } else {
+        serde_json::from_value::<LampFrame>(v.clone()).ok()?
+    };
+    Some((id.to_owned(), frame))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -75,5 +100,21 @@ mod tests {
         let rep = Reply::Pong;
         let rs = serde_json::to_string(&rep).unwrap();
         assert_eq!(serde_json::from_str::<Reply>(&rs).unwrap(), rep);
+    }
+
+    #[test]
+    fn parses_wrapped_and_flat_lamps_sock_push_messages() {
+        let (id1, f1) = parse_push_line(
+            r#"{"id":"roundhouse","frame":{"text":"ok","class":"calm","rings":[0.2,0.4,0.6]}}"#,
+        )
+        .unwrap();
+        assert_eq!(id1, "roundhouse");
+        assert_eq!(f1.rings.len(), 3);
+
+        let (id2, f2) = parse_push_line(r#"{"id":"tablet","text":"up","class":"held"}"#).unwrap();
+        assert_eq!(id2, "tablet");
+        assert_eq!(f2.text, "up");
+        assert!(f2.has_class("held"));
+        assert!(parse_push_line(r#"{"text":"missing id"}"#).is_none());
     }
 }

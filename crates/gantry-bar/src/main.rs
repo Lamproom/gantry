@@ -1,6 +1,7 @@
 mod anim;
 mod bar;
 mod compositor;
+mod edit;
 mod hypr_ipc;
 mod lamp_view;
 mod peek;

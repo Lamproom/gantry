@@ -1,0 +1,251 @@
+//! Live `gantry edit` inspector popover and atomic `gantry.toml` layout mutators.
+
+use gantry_core::config::{Config, LampConfig, LampStyle, WorkspaceStyle};
+use gantry_core::ipc::LampSummary;
+use gantry_core::protocol::LampFrame;
+use gtk::prelude::*;
+use std::rc::Rc;
+
+/// Actions emitted by the edit inspector popover back to `bar.rs`.
+pub enum EditAction {
+    MoveLeft(String),
+    MoveRight(String),
+    ToggleQuiet(String),
+    SetWsStyle(WorkspaceStyle),
+    SetLampStyle(LampStyle),
+    SetTheme(String),
+    Save,
+    Done,
+}
+
+/// Moves `id` one slot left (`delta = -1`) or right (`delta = 1`) within whichever
+/// group or top-level layout row holds it.
+pub fn reorder_lamp(cfg: &mut Config, id: &str, delta: isize) -> bool {
+    for list in cfg.layout.groups.values_mut() {
+        if shift_in_vec(list, id, delta) {
+            return true;
+        }
+    }
+    shift_in_vec(&mut cfg.layout.left, id, delta)
+        || shift_in_vec(&mut cfg.layout.center, id, delta)
+        || shift_in_vec(&mut cfg.layout.right, id, delta)
+}
+
+fn shift_in_vec(items: &mut [String], id: &str, delta: isize) -> bool {
+    let Some(pos) = items.iter().position(|x| x == id) else {
+        return false;
+    };
+    let next = (pos as isize + delta).clamp(0, items.len().saturating_sub(1) as isize) as usize;
+    if next != pos {
+        items.swap(pos, next);
+        return true;
+    }
+    false
+}
+
+/// Toggles whether `id` is parked inside the `"desk"` quiet drawer when quiet.
+pub fn toggle_quiet_park(cfg: &mut Config, lamps_cfg: &LampConfig, id: &str) {
+    let entry = cfg
+        .lamp
+        .entry(id.to_owned())
+        .or_insert_with(|| lamps_cfg.clone());
+    if entry.quiet_in.is_some() {
+        entry.quiet_in = None;
+    } else {
+        entry.quiet_in = Some("desk".into());
+        if entry.quiet_classes.is_empty() {
+            entry.quiet_classes = vec!["quiet".into(), "off".into(), "armed".into()];
+        }
+    }
+}
+
+/// Atomically writes `cfg` to `Config::default_path()`.
+pub fn save_config_atomic(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
+    let path = Config::default_path()
+        .ok_or_else(|| anyhow::anyhow!("cannot determine gantry.toml path"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, cfg.to_toml_pretty()?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Opens the live inspector popover anchored on `btn` while in `gantry edit` mode.
+pub fn show_inspector_popover(
+    btn: &gtk::Button,
+    id: &str,
+    summary: Option<&LampSummary>,
+    frame: Option<&LampFrame>,
+    is_parked: bool,
+    on_action: Rc<dyn Fn(EditAction)>,
+) {
+    let pop = gtk::Popover::new();
+    pop.set_parent(btn);
+    pop.add_css_class("gantry-popover");
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    root.set_width_request(320);
+
+    let title = gtk::Label::new(Some(&format!("Inspect: {id}")));
+    title.add_css_class("gantry-peek-title");
+    title.set_halign(gtk::Align::Start);
+    root.append(&title);
+
+    let meta_text = match summary {
+        Some(s) => format!(
+            "pid={}  rss={:.1} MiB  latency={} us  restarts={}",
+            s.pid.map_or_else(|| "push".into(), |p| p.to_string()),
+            s.rss_kib as f64 / 1024.0,
+            s.last_latency_us,
+            s.restarts
+        ),
+        None => "source: static / pushed frame".into(),
+    };
+    let meta = gtk::Label::new(Some(&meta_text));
+    meta.add_css_class("tone-dim");
+    meta.set_halign(gtk::Align::Start);
+    root.append(&meta);
+
+    if let Some(f) = frame {
+        let pretty = serde_json::to_string_pretty(f).unwrap_or_default();
+        let trimmed: String = pretty.chars().take(420).collect();
+        let json_lbl = gtk::Label::new(Some(&trimmed));
+        json_lbl.add_css_class("gantry-json-well");
+        json_lbl.set_halign(gtk::Align::Fill);
+        json_lbl.set_xalign(0.0);
+        json_lbl.set_wrap(true);
+        json_lbl.set_selectable(true);
+        root.append(&json_lbl);
+    }
+
+    let move_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let left_btn = gtk::Button::with_label("← Left");
+    left_btn.add_css_class("gantry-menu-item");
+    let right_btn = gtk::Button::with_label("Right →");
+    right_btn.add_css_class("gantry-menu-item");
+    let park_btn = gtk::Button::with_label(if is_parked { "Unpark" } else { "Park quiet" });
+    park_btn.add_css_class("gantry-menu-item");
+    {
+        let cb = Rc::clone(&on_action);
+        let id_s = id.to_owned();
+        let p = pop.clone();
+        left_btn.connect_clicked(move |_| {
+            p.popdown();
+            cb(EditAction::MoveLeft(id_s.clone()));
+        });
+    }
+    {
+        let cb = Rc::clone(&on_action);
+        let id_s = id.to_owned();
+        let p = pop.clone();
+        right_btn.connect_clicked(move |_| {
+            p.popdown();
+            cb(EditAction::MoveRight(id_s.clone()));
+        });
+    }
+    {
+        let cb = Rc::clone(&on_action);
+        let id_s = id.to_owned();
+        let p = pop.clone();
+        park_btn.connect_clicked(move |_| {
+            p.popdown();
+            cb(EditAction::ToggleQuiet(id_s.clone()));
+        });
+    }
+    move_row.append(&left_btn);
+    move_row.append(&right_btn);
+    move_row.append(&park_btn);
+    root.append(&move_row);
+
+    let ws_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    for (lbl, st) in [
+        ("Tape", WorkspaceStyle::Tape),
+        ("Rail", WorkspaceStyle::Rail),
+        ("Shapes", WorkspaceStyle::Shapes),
+        ("Plan", WorkspaceStyle::Blueprint),
+        ("Heat", WorkspaceStyle::Heat),
+    ] {
+        let b = gtk::Button::with_label(lbl);
+        b.add_css_class("gantry-menu-item");
+        let cb = Rc::clone(&on_action);
+        b.connect_clicked(move |_| cb(EditAction::SetWsStyle(st)));
+        ws_row.append(&b);
+    }
+    root.append(&ws_row);
+
+    let ls_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    for (lbl, st) in [
+        ("Instruments", LampStyle::Instruments),
+        ("Waybar", LampStyle::Waybar),
+        ("Fresnel", LampStyle::Fresnel),
+    ] {
+        let b = gtk::Button::with_label(lbl);
+        b.add_css_class("gantry-menu-item");
+        let cb = Rc::clone(&on_action);
+        b.connect_clicked(move |_| cb(EditAction::SetLampStyle(st)));
+        ls_row.append(&b);
+    }
+    root.append(&ls_row);
+
+    let th_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+    for (lbl, name) in [
+        ("Nord", "nord"),
+        ("Gruvbox", "gruvbox"),
+        ("Mocha", "catppuccin"),
+        ("Paper", "paper"),
+    ] {
+        let b = gtk::Button::with_label(lbl);
+        b.add_css_class("gantry-menu-item");
+        let cb = Rc::clone(&on_action);
+        let n = name.to_owned();
+        b.connect_clicked(move |_| cb(EditAction::SetTheme(n.clone())));
+        th_row.append(&b);
+    }
+    root.append(&th_row);
+
+    root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let foot = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let save_btn = gtk::Button::with_label("Save gantry.toml");
+    save_btn.add_css_class("gantry-menu-item");
+    let done_btn = gtk::Button::with_label("Done");
+    done_btn.add_css_class("gantry-menu-item");
+    {
+        let cb = Rc::clone(&on_action);
+        let p = pop.clone();
+        save_btn.connect_clicked(move |_| {
+            p.popdown();
+            cb(EditAction::Save);
+        });
+    }
+    {
+        let cb = Rc::clone(&on_action);
+        let p = pop.clone();
+        done_btn.connect_clicked(move |_| {
+            p.popdown();
+            cb(EditAction::Done);
+        });
+    }
+    foot.append(&save_btn);
+    foot.append(&done_btn);
+    root.append(&foot);
+
+    pop.set_child(Some(&root));
+    pop.connect_closed(|p| p.unparent());
+    pop.popup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reorders_lamp_within_group() {
+        let mut cfg = Config::default();
+        let before = cfg.layout.groups["audio"].clone();
+        assert_eq!(before, vec!["points", "coupler"]);
+        assert!(reorder_lamp(&mut cfg, "coupler", -1));
+        assert_eq!(cfg.layout.groups["audio"], vec!["coupler", "points"]);
+        assert!(!reorder_lamp(&mut cfg, "coupler", -1));
+    }
+}

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use gantry_core::config::Config;
 use gantry_core::discover::{config_from_discovered, discover_system_path};
-use gantry_core::ipc::{Command as IpcCommand, Reply, socket_path};
+use gantry_core::ipc::{Command as IpcCommand, Reply, lamps_socket_path, socket_path};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -24,6 +24,24 @@ pub fn run_cli(args: &[String]) -> Result<()> {
             };
             send_simple(IpcCommand::SetTheme { name: name.clone() })
         }
+        "ws-style" => {
+            let Some(style) = rest.first() else {
+                bail!("usage: gantry ws-style <tape|rail|shapes|blueprint|heat|text>");
+            };
+            send_simple(IpcCommand::SetWorkspaceStyle {
+                style: style.clone(),
+            })
+        }
+        "lamp-style" => {
+            let Some(style) = rest.first() else {
+                bail!("usage: gantry lamp-style <instruments|waybar|fresnel>");
+            };
+            send_simple(IpcCommand::SetLampStyle {
+                style: style.clone(),
+            })
+        }
+        "edit" => send_simple(IpcCommand::ToggleEdit),
+        "push" => cmd_push(rest),
         "toggle" => send_simple(IpcCommand::ToggleVisible),
         "shoot" => {
             let Some(out) = rest.first() else {
@@ -58,6 +76,10 @@ fn print_help() {
            status [--json]     Query running gantry instance\n  \
            reload              Hot-reload gantry.toml (0 ms lamp downtime)\n  \
            theme <name>        Switch palette (nord, gruvbox, catppuccin, paper, daypress)\n  \
+           ws-style <mode>     Switch workspace mode (tape, rail, shapes, blueprint, heat, text)\n  \
+           lamp-style <mode>   Switch lamp style (instruments, waybar, fresnel)\n  \
+           edit                Toggle live bar inspector and layout editor\n  \
+           push <id> <json>    Push a frame onto lamps.sock (Day 2 push bus)\n  \
            toggle              Show or hide the bar\n  \
            shoot <out.png> ... Render headless screenshot via gantry-bar\n",
         env!("CARGO_PKG_VERSION")
@@ -242,6 +264,21 @@ fn cmd_doctor() -> Result<()> {
         "handoff    : BAR_ANCHOR_JSON + bar-click.json (TTL {} ms)",
         bar_anchor::handoff::CLICK_TTL_MS
     );
+    Ok(())
+}
+
+fn cmd_push(args: &[String]) -> Result<()> {
+    let (Some(id), Some(json)) = (args.first(), args.get(1)) else {
+        bail!("usage: gantry push <lamp-id> '<json-frame>'");
+    };
+    let frame: serde_json::Value = serde_json::from_str(json).context("invalid frame JSON")?;
+    let path = lamps_socket_path().context("no runtime directory for lamps.sock")?;
+    let mut stream = UnixStream::connect(&path)
+        .with_context(|| format!("gantry lamps.sock is not listening ({})", path.display()))?;
+    let payload = serde_json::json!({ "id": id, "frame": frame });
+    writeln!(stream, "{payload}")?;
+    stream.flush()?;
+    println!("ok");
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 
 use crate::anim::AnimClock;
 use crate::compositor;
+use crate::edit::{self, EditAction};
 use crate::lamp_view::{LampWidget, lamp_needs_pulse};
 use crate::tray::{self, TrayHandle, TraySnapshot, build_tray_pill};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
@@ -11,7 +12,9 @@ use gantry::runner::{LampEvent, Supervisor, run_action};
 use gantry_core::anchor::{WidgetRect, build_anchor};
 use gantry_core::config::{BarForm, BarPosition, Config, LampConfig, LampStyle, WorkspaceStyle};
 use gantry_core::discover::effective_lamps;
-use gantry_core::ipc::{Command as IpcCommand, Reply, StatusSnapshot, socket_path};
+use gantry_core::ipc::{
+    Command as IpcCommand, Reply, StatusSnapshot, lamps_socket_path, parse_push_line, socket_path,
+};
 use gantry_core::protocol::{ClassField, DayStrip, LampFrame, LampTone, Tank};
 use gantry_core::theme::Palette;
 use gantry_core::workspace::{
@@ -73,7 +76,9 @@ struct BarState {
     tray: TraySnapshot,
     tray_handle: Option<TrayHandle>,
     quiet_open: bool,
+    editing: bool,
     visible: bool,
+    pushed_ids: std::collections::HashSet<String>,
     provider: gtk::CssProvider,
     surfaces: Vec<SurfaceSlot>,
     supervisor: Option<Supervisor>,
@@ -151,7 +156,9 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         },
         tray_handle: None,
         quiet_open: false,
+        editing: false,
         visible: true,
+        pushed_ids: std::collections::HashSet::new(),
         provider,
         surfaces: Vec::new(),
         supervisor,
@@ -189,8 +196,11 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     });
     state.borrow_mut().tray_handle = Some(tray_handle);
 
-    // Start Unix control socket for status / reload / theme / toggle.
+    // Start Unix control socket for status / reload / theme / edit / toggle.
     let sock_guard = start_ipc_server(tx.clone());
+
+    // Start Day 2 push bus socket (`lamps.sock`) for daemon-direct frames.
+    let lamps_sock_guard = start_lamps_socket_server(tx.clone());
 
     // Watch gantry.toml for live reloads via bar-anchor's stow-safe watcher.
     let watch_tx = tx.clone();
@@ -212,6 +222,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     glib::spawn_future_local(async move {
         let _keep_watchers = watchers;
         let _keep_sock = sock_guard;
+        let _keep_lamps_sock = lamps_sock_guard;
         while let Ok(msg) = rx.recv().await {
             handle_msg(&st_loop, msg);
         }
@@ -295,6 +306,26 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                     rerender_all(state);
                     Reply::Ok
                 }
+                IpcCommand::SetWorkspaceStyle { style } => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.cfg.workspaces.style = parse_ws_style(&style);
+                    }
+                    rerender_all(state);
+                    Reply::Ok
+                }
+                IpcCommand::SetLampStyle { style } => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.cfg.lamps.style = parse_lamp_style(&style);
+                    }
+                    rerender_all(state);
+                    Reply::Ok
+                }
+                IpcCommand::ToggleEdit => {
+                    toggle_edit(state);
+                    Reply::Ok
+                }
                 IpcCommand::ToggleVisible => {
                     let st = state.borrow_mut();
                     let next_vis = !st.visible;
@@ -309,18 +340,38 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                 IpcCommand::LampPush { id, frame } => {
                     {
                         let mut st = state.borrow_mut();
+                        st.pushed_ids.insert(id.clone());
                         st.frames.insert(id, *frame);
                     }
-                    rerender_all(state);
+                    update_or_rerender(state);
                     Reply::Ok
                 }
                 IpcCommand::Status => {
                     let st = state.borrow();
-                    let lamps = st
+                    let mut lamps = st
                         .supervisor
                         .as_ref()
                         .map(Supervisor::summaries)
                         .unwrap_or_default();
+                    for pid_id in &st.pushed_ids {
+                        if !lamps.iter().any(|l| &l.id == pid_id) {
+                            let text = st
+                                .frames
+                                .get(pid_id)
+                                .map(|f| f.text.clone())
+                                .unwrap_or_default();
+                            lamps.push(gantry_core::ipc::LampSummary {
+                                id: pid_id.clone(),
+                                pid: None,
+                                rss_kib: 0,
+                                restarts: 0,
+                                last_latency_us: 0,
+                                quiet: false,
+                                text,
+                            });
+                        }
+                    }
+                    lamps.sort_by(|a, b| a.id.cmp(&b.id));
                     let total_rss: u64 = lamps.iter().map(|l| l.rss_kib).sum();
                     let total_procs = lamps.iter().filter(|l| l.pid.is_some()).count();
                     Reply::Status(StatusSnapshot {
@@ -345,6 +396,9 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                 s.window.close();
             }
             if let Some(p) = socket_path() {
+                let _ = std::fs::remove_file(p);
+            }
+            if let Some(p) = lamps_socket_path() {
                 let _ = std::fs::remove_file(p);
             }
             st.app.quit();
@@ -720,7 +774,7 @@ fn build_side(
                 let is_quiet_slot = lcfg.quiet_in.as_deref() == Some(group_name)
                     && frame.is_none_or(|f| f.is_quiet(&lcfg.quiet_classes));
                 let lw = build_lamp_widget(
-                    member, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
+                    state, member, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
                 );
                 let w = lw.widget();
                 lamp_widgets.insert(member.clone(), lw);
@@ -823,7 +877,7 @@ fn build_side(
                 let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 pill.add_css_class("gantry-pill");
                 let lw = build_lamp_widget(
-                    id, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
+                    state, id, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
                 );
                 let w = lw.widget();
                 lamp_widgets.insert(id.to_owned(), lw);
@@ -835,6 +889,32 @@ fn build_side(
                 pill.append(&w);
                 side.append(&pill);
             }
+        }
+    }
+
+    let editing = state.borrow().editing;
+    if editing {
+        let edit_pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        edit_pill.add_css_class("gantry-pill");
+        let lbl = gtk::Label::new(Some("EDIT"));
+        lbl.add_css_class("gantry-edit-badge");
+        let save_b = gtk::Button::with_label("Save");
+        save_b.add_css_class("gantry-mod");
+        let done_b = gtk::Button::with_label("Done");
+        done_b.add_css_class("gantry-mod");
+        let st_save = Rc::clone(state);
+        save_b.connect_clicked(move |_| {
+            handle_edit_action(&st_save, EditAction::Save);
+        });
+        let st_done = Rc::clone(state);
+        done_b.connect_clicked(move |_| {
+            handle_edit_action(&st_done, EditAction::Done);
+        });
+        edit_pill.append(&lbl);
+        edit_pill.append(&save_b);
+        edit_pill.append(&done_b);
+        if entries == cfg.layout.right.as_slice() {
+            side.append(&edit_pill);
         }
     }
 
@@ -904,8 +984,72 @@ fn active_window_class_title(hypr: &WorkspaceSnapshot, mon_name: &str) -> Option
     Some((cls, ws.last_window_title.clone()))
 }
 
+fn toggle_edit(state: &Rc<RefCell<BarState>>) {
+    {
+        let mut st = state.borrow_mut();
+        st.editing = !st.editing;
+        for s in &st.surfaces {
+            if st.editing {
+                s.window.add_css_class("gantry-editing");
+            } else {
+                s.window.remove_css_class("gantry-editing");
+            }
+        }
+    }
+    rerender_all(state);
+}
+
+fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
+    match action {
+        EditAction::MoveLeft(id) => {
+            edit::reorder_lamp(&mut state.borrow_mut().cfg, &id, -1);
+            rerender_all(state);
+        }
+        EditAction::MoveRight(id) => {
+            edit::reorder_lamp(&mut state.borrow_mut().cfg, &id, 1);
+            rerender_all(state);
+        }
+        EditAction::ToggleQuiet(id) => {
+            let mut st = state.borrow_mut();
+            let lcfg = st.lamps_cfg.get(&id).cloned().unwrap_or_default();
+            edit::toggle_quiet_park(&mut st.cfg, &lcfg, &id);
+            let next_lamps = effective_lamps(&st.cfg);
+            st.lamps_cfg = next_lamps;
+            drop(st);
+            rerender_all(state);
+        }
+        EditAction::SetWsStyle(style) => {
+            state.borrow_mut().cfg.workspaces.style = style;
+            rerender_all(state);
+        }
+        EditAction::SetLampStyle(style) => {
+            state.borrow_mut().cfg.lamps.style = style;
+            rerender_all(state);
+        }
+        EditAction::SetTheme(name) => {
+            {
+                let mut st = state.borrow_mut();
+                st.cfg.theme = name;
+                let pal = Palette::resolve(&st.cfg.theme);
+                st.provider.load_from_string(&pal.to_css(&st.cfg));
+            }
+            rerender_all(state);
+        }
+        EditAction::Save => {
+            let cfg = state.borrow().cfg.clone();
+            if let Err(e) = edit::save_config_atomic(&cfg) {
+                eprintln!("gantry-bar: failed to save gantry.toml: {e}");
+            }
+        }
+        EditAction::Done => {
+            toggle_edit(state);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_lamp_widget(
+    state: &Rc<RefCell<BarState>>,
     id: &str,
     lcfg: &LampConfig,
     frame: Option<&LampFrame>,
@@ -952,12 +1096,43 @@ fn build_lamp_widget(
         }
     };
 
-    if let Some(cmd) = lcfg.on_click.clone() {
+    {
+        let st_click = Rc::clone(state);
+        let id_owned = id.to_owned();
+        let btn_ref = btn.clone();
+        let cmd_opt = lcfg.on_click.clone();
         let anchor_fn = make_anchor.clone();
         btn.connect_clicked(move |_| {
-            let a = anchor_fn();
-            if let Err(e) = run_action(&cmd, Some(&a), "gantry") {
-                eprintln!("gantry-bar: click action failed: {e}");
+            let (editing, summary, live_frame, is_parked) = {
+                let st = st_click.borrow();
+                let sum = st
+                    .supervisor
+                    .as_ref()
+                    .and_then(|sup| sup.summaries().into_iter().find(|s| s.id == id_owned));
+                let fr = st.frames.get(&id_owned).cloned();
+                let parked = st
+                    .lamps_cfg
+                    .get(&id_owned)
+                    .is_some_and(|l| l.quiet_in.is_some());
+                (st.editing, sum, fr, parked)
+            };
+            if editing {
+                let st_cb = Rc::clone(&st_click);
+                edit::show_inspector_popover(
+                    &btn_ref,
+                    &id_owned,
+                    summary.as_ref(),
+                    live_frame.as_ref(),
+                    is_parked,
+                    Rc::new(move |act| handle_edit_action(&st_cb, act)),
+                );
+                return;
+            }
+            if let Some(cmd) = &cmd_opt {
+                let a = anchor_fn();
+                if let Err(e) = run_action(cmd, Some(&a), "gantry") {
+                    eprintln!("gantry-bar: click action failed: {e}");
+                }
             }
         });
     }
@@ -1050,6 +1225,42 @@ fn start_ipc_server(tx: async_channel::Sender<Msg>) -> Option<SocketCleanup> {
                     let _ = writer.flush();
                 }
             }
+        }
+    });
+    Some(cleanup)
+}
+
+fn start_lamps_socket_server(tx: async_channel::Sender<Msg>) -> Option<SocketCleanup> {
+    let path = lamps_socket_path()?;
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).ok()?;
+    let cleanup = SocketCleanup(path);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx_client = tx.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(stream);
+                for line in reader.lines().map_while(std::result::Result::ok) {
+                    if let Some((id, frame)) = parse_push_line(&line) {
+                        let (rtx, _) = std::sync::mpsc::channel();
+                        if tx_client
+                            .send_blocking(Msg::Ipc(
+                                IpcCommand::LampPush {
+                                    id,
+                                    frame: Box::new(frame),
+                                },
+                                rtx,
+                            ))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
         }
     });
     Some(cleanup)
