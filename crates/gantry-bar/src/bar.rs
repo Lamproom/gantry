@@ -2,16 +2,18 @@
 //! exact `bar-anchor` click-rect handoff, control socket and `--shoot` mode.
 
 use crate::anim::AnimClock;
+use crate::hypr_ipc;
+use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
 use gantry::runner::{LampEvent, Supervisor, run_action};
 use gantry_core::anchor::{WidgetRect, build_anchor};
-use gantry_core::config::{BarForm, BarPosition, Config, LampConfig};
+use gantry_core::config::{BarForm, BarPosition, Config, LampConfig, LampStyle, WorkspaceStyle};
 use gantry_core::discover::effective_lamps;
 use gantry_core::ipc::{Command as IpcCommand, Reply, StatusSnapshot, socket_path};
 use gantry_core::protocol::{ClassField, LampFrame, LampTone};
 use gantry_core::theme::Palette;
 use gantry_core::workspace::{
-    WorkspaceSnapshot, parse_hypr_clients, parse_hypr_monitors, parse_hypr_workspaces,
+    ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title,
 };
 use gtk::prelude::*;
 use gtk::{gdk, glib, graphene};
@@ -31,6 +33,8 @@ pub struct BarOptions {
     pub demo: bool,
     pub theme_override: Option<String>,
     pub form_override: Option<String>,
+    pub ws_style_override: Option<String>,
+    pub lamp_style_override: Option<String>,
 }
 
 enum Msg {
@@ -82,6 +86,12 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
             "island" => BarForm::Island,
             _ => BarForm::Pills,
         };
+    }
+    if let Some(ws) = &opts.ws_style_override {
+        cfg.workspaces.style = parse_ws_style(ws);
+    }
+    if let Some(ls) = &opts.lamp_style_override {
+        cfg.lamps.style = parse_lamp_style(ls);
     }
 
     let lamps_cfg = effective_lamps(&cfg);
@@ -152,8 +162,11 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         });
     }
 
-    // Start Hyprland polling on a light background thread (T7 switches to socket2 events).
-    start_hypr_poll(tx.clone());
+    // Start direct Hyprland .socket2.sock event stream (zero hyprctl forks).
+    let hypr_tx = tx.clone();
+    hypr_ipc::start(move |snap| {
+        let _ = hypr_tx.send_blocking(Msg::Hypr(snap));
+    });
 
     // Start Unix control socket for status / reload / theme / toggle.
     let sock_guard = start_ipc_server(tx.clone());
@@ -314,6 +327,12 @@ fn apply_reload(state: &Rc<RefCell<BarState>>) {
         let mut st = state.borrow_mut();
         if let Some(t) = &st.opts.theme_override {
             cfg.theme = t.clone();
+        }
+        if let Some(ws) = &st.opts.ws_style_override {
+            cfg.workspaces.style = parse_ws_style(ws);
+        }
+        if let Some(ls) = &st.opts.lamp_style_override {
+            cfg.lamps.style = parse_lamp_style(ls);
         }
         let next_lamps = effective_lamps(&cfg);
         if let Some(sup) = st.supervisor.as_mut() {
@@ -599,17 +618,35 @@ fn build_side(
 
         match entry.as_str() {
             "workspaces" => {
-                let pill = build_workspaces_pill(hypr, mon_name);
+                let palette = Palette::resolve(&cfg.theme);
+                let overlays = build_ws_overlays(frames);
+                let view = WorkspaceView::new(
+                    mon_name.to_owned(),
+                    cfg.workspaces.style,
+                    cfg.workspaces.ignore_workspaces.clone(),
+                    palette,
+                    hypr.clone(),
+                    overlays,
+                    anim.clone(),
+                    Rc::new(hypr_ipc::focus_workspace),
+                );
+                let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                pill.add_css_class("gantry-pill");
+                pill.append(&view.widget());
+                pill_widgets.insert("workspaces".into(), pill.clone().upcast());
                 side.append(&pill);
             }
             "window" => {
-                if let Some(title) = active_window_title(hypr, mon_name) {
-                    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                    pill.add_css_class("gantry-pill");
-                    let lbl = gtk::Label::new(Some(&clamp_chars(&title, 44)));
-                    lbl.add_css_class("gantry-window");
-                    pill.append(&lbl);
-                    side.append(&pill);
+                if let Some((cls, title)) = active_window_class_title(hypr, mon_name) {
+                    let rewritten = rewrite_window_title(&cls, &title);
+                    if !rewritten.is_empty() {
+                        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                        pill.add_css_class("gantry-pill");
+                        let lbl = gtk::Label::new(Some(&clamp_chars(&rewritten, 52)));
+                        lbl.add_css_class("gantry-window");
+                        pill.append(&lbl);
+                        side.append(&pill);
+                    }
                 }
             }
             "tray" => {
@@ -648,59 +685,67 @@ fn build_side(
     side
 }
 
-fn build_workspaces_pill(hypr: &WorkspaceSnapshot, mon_name: &str) -> gtk::Box {
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    pill.add_css_class("gantry-pill");
-
-    let mut list: Vec<_> = hypr
-        .workspaces
-        .iter()
-        .filter(|w| w.monitor == mon_name || hypr.monitors.len() <= 1)
-        .collect();
-    if list.is_empty() {
-        for id in [1, 4, 5, 6] {
-            let b = gtk::Button::with_label(&id.to_string());
-            b.add_css_class("gantry-ws");
-            if id == 4 {
-                b.add_css_class("active");
-            }
-            pill.append(&b);
-        }
-        return pill;
-    }
-    list.sort_by_key(|w| w.id);
-    for ws in list {
-        let label = if ws.windows > 0 {
-            format!("{}·{}", ws.id, ws.windows)
+fn build_ws_overlays(frames: &HashMap<String, LampFrame>) -> WorkspaceOverlays {
+    let muted_workspaces = frames
+        .get("points")
+        .map(|f| parse_muted_workspaces(&f.tooltip))
+        .unwrap_or_default();
+    let mic_recording = frames.get("logbook").and_then(|f| {
+        if f.has_class("recording") || f.has_class("dictating") {
+            Some(true)
+        } else if f.has_class("mic") || f.has_class("running") {
+            Some(false)
         } else {
-            ws.id.to_string()
-        };
-        let btn = gtk::Button::with_label(&label);
-        btn.add_css_class("gantry-ws");
-        if ws.active {
-            btn.add_css_class("active");
+            None
         }
-        if ws.urgent {
-            btn.add_css_class("urgent");
-        }
-        let ws_id = ws.id;
-        btn.connect_clicked(move |_| {
-            let cmd = format!("dispatch hl.dsp.focus({{ workspace = {ws_id} }})");
-            let _ = bar_anchor::hypr::query(&cmd);
-        });
-        pill.append(&btn);
+    });
+    WorkspaceOverlays {
+        muted_workspaces,
+        mic_recording,
     }
-    pill
 }
 
-fn active_window_title(hypr: &WorkspaceSnapshot, mon_name: &str) -> Option<String> {
+fn parse_ws_style(s: &str) -> WorkspaceStyle {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rail" => WorkspaceStyle::Rail,
+        "shapes" => WorkspaceStyle::Shapes,
+        "blueprint" => WorkspaceStyle::Blueprint,
+        "heat" => WorkspaceStyle::Heat,
+        "text" => WorkspaceStyle::Text,
+        _ => WorkspaceStyle::Tape,
+    }
+}
+
+fn parse_lamp_style(s: &str) -> LampStyle {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "waybar" => LampStyle::Waybar,
+        "fresnel" => LampStyle::Fresnel,
+        _ => LampStyle::Instruments,
+    }
+}
+
+fn active_window_class_title(hypr: &WorkspaceSnapshot, mon_name: &str) -> Option<(String, String)> {
     let active_ws = hypr
         .monitors
         .iter()
         .find(|m| m.name == mon_name)
         .map(|m| m.active_workspace_id)?;
+    if let Some(c) = hypr.clients.iter().find(|c| {
+        Some(&c.address) == hypr.active_window_address.as_ref() && c.workspace_id == active_ws
+    }) {
+        return Some((c.class.clone(), c.title.clone()));
+    }
     let ws = hypr.workspaces.iter().find(|w| w.id == active_ws)?;
-    (!ws.last_window_title.is_empty()).then(|| ws.last_window_title.clone())
+    if ws.last_window_title.is_empty() {
+        return None;
+    }
+    let cls = hypr
+        .clients
+        .iter()
+        .find(|c| c.workspace_id == active_ws && c.title == ws.last_window_title)
+        .map(|c| c.class.clone())
+        .unwrap_or_default();
+    Some((cls, ws.last_window_title.clone()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -817,31 +862,6 @@ fn clamp_chars(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
-}
-
-fn start_hypr_poll(tx: async_channel::Sender<Msg>) {
-    std::thread::spawn(move || {
-        loop {
-            if let Ok(mon_raw) = bar_anchor::hypr::query("j/monitors")
-                && let Ok(monitors) = parse_hypr_monitors(&mon_raw)
-            {
-                let ws = bar_anchor::hypr::query("j/workspaces")
-                    .ok()
-                    .and_then(|r| parse_hypr_workspaces(&r, &monitors).ok())
-                    .unwrap_or_default();
-                let clients = bar_anchor::hypr::query("j/clients")
-                    .ok()
-                    .and_then(|r| parse_hypr_clients(&r).ok())
-                    .unwrap_or_default();
-                let _ = tx.send_blocking(Msg::Hypr(WorkspaceSnapshot {
-                    monitors,
-                    workspaces: ws,
-                    clients,
-                }));
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    });
 }
 
 struct SocketCleanup(PathBuf);
@@ -1023,7 +1043,10 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     m.insert("tablet".into(), mk("◇", "held", "VPN probe ok"));
     m.insert("logbook".into(), mk("◉", "off", "mic closed"));
     m.insert("tender".into(), mk("✦", "api-active", "$14/$100 Prepay"));
-    m.insert("points".into(), mk("◁ 42", "frost", "Desk speakers 42%"));
+    m.insert(
+        "points".into(),
+        mk("◁ 42", "frost", "Desk speakers 42%\nMuted workspaces: 10"),
+    );
     m.insert("coupler".into(), mk("▫ 85%", "quiet", "Mouse 85%"));
     m.insert("telegraph".into(), mk("◔ 2", "frost", "2 unread"));
     m.insert("lineside".into(), mk("▣ 3", "quiet", "3 shots today"));
@@ -1039,6 +1062,12 @@ fn demo_frames() -> HashMap<String, LampFrame> {
 
 fn demo_snapshot() -> WorkspaceSnapshot {
     use gantry_core::workspace::{MonitorInfo, WorkspaceInfo};
+    let mut heat = BTreeMap::new();
+    heat.insert(1, 0.36);
+    heat.insert(4, 0.92);
+    heat.insert(5, 0.48);
+    heat.insert(6, 0.25);
+    heat.insert(10, 0.62);
     WorkspaceSnapshot {
         monitors: vec![MonitorInfo {
             name: "DP-3".into(),
@@ -1060,7 +1089,7 @@ fn demo_snapshot() -> WorkspaceSnapshot {
                 active: false,
                 urgent: false,
                 has_fullscreen: false,
-                last_window_title: "Chrome".into(),
+                last_window_title: "Docs - Google Chrome".into(),
                 tiled_layout: "scrolling".into(),
             },
             WorkspaceInfo {
@@ -1078,7 +1107,7 @@ fn demo_snapshot() -> WorkspaceSnapshot {
                 id: 5,
                 name: "5".into(),
                 monitor: "DP-3".into(),
-                windows: 1,
+                windows: 2,
                 active: false,
                 urgent: false,
                 has_fullscreen: false,
@@ -1096,7 +1125,115 @@ fn demo_snapshot() -> WorkspaceSnapshot {
                 last_window_title: "Waybill".into(),
                 tiled_layout: "scrolling".into(),
             },
+            WorkspaceInfo {
+                id: 10,
+                name: "10".into(),
+                monitor: "DP-3".into(),
+                windows: 1,
+                active: false,
+                urgent: false,
+                has_fullscreen: false,
+                last_window_title: "Godot".into(),
+                tiled_layout: "scrolling".into(),
+            },
         ],
-        clients: vec![],
+        clients: vec![
+            ClientInfo {
+                address: "0x1".into(),
+                workspace_id: 1,
+                monitor_id: 0,
+                class: "google-chrome".into(),
+                title: "Docs - Google Chrome".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 2560.0,
+                height: 1400.0,
+                floating: false,
+                visible: true,
+            },
+            ClientInfo {
+                address: "0x2".into(),
+                workspace_id: 4,
+                monitor_id: 0,
+                class: "com.t3tools.T3Code".into(),
+                title: "T3 Code".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 1400.0,
+                floating: false,
+                visible: true,
+            },
+            ClientInfo {
+                address: "0x3".into(),
+                workspace_id: 4,
+                monitor_id: 0,
+                class: "neovide".into(),
+                title: "~/Sites/gantry".into(),
+                x: 1280.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 1400.0,
+                floating: false,
+                visible: true,
+            },
+            ClientInfo {
+                address: "0x4".into(),
+                workspace_id: 4,
+                monitor_id: 0,
+                class: "kitty".into(),
+                title: "sh".into(),
+                x: 2560.0,
+                y: 0.0,
+                width: 853.0,
+                height: 1400.0,
+                floating: false,
+                visible: false,
+            },
+            ClientInfo {
+                address: "0x5".into(),
+                workspace_id: 5,
+                monitor_id: 0,
+                class: "neovide".into(),
+                title: "notes".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 1706.0,
+                height: 1400.0,
+                floating: false,
+                visible: true,
+            },
+            ClientInfo {
+                address: "0x6".into(),
+                workspace_id: 5,
+                monitor_id: 0,
+                class: "slack".into(),
+                title: "#eng - Slack".into(),
+                x: 1706.0,
+                y: 0.0,
+                width: 854.0,
+                height: 1400.0,
+                floating: false,
+                visible: true,
+            },
+            ClientInfo {
+                address: "0x7".into(),
+                workspace_id: 10,
+                monitor_id: 0,
+                class: "godot".into(),
+                title: "Godot".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 1400.0,
+                floating: false,
+                visible: false,
+            },
+        ],
+        urgent_addresses: vec![],
+        active_window_address: Some("0x3".into()),
+        active_window_title: Some("~/Sites/gantry".into()),
+        active_window_class: Some("neovide".into()),
+        heat,
     }
 }

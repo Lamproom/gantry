@@ -1,5 +1,7 @@
 mod anim;
 mod bar;
+mod hypr_ipc;
+mod workspace_view;
 
 use bar::BarOptions;
 use gtk::glib;
@@ -31,6 +33,14 @@ fn main() -> glib::ExitCode {
             "--form" => {
                 i += 1;
                 opts.form_override = args.get(i).cloned();
+            }
+            "--ws-style" => {
+                i += 1;
+                opts.ws_style_override = args.get(i).cloned();
+            }
+            "--lamp-style" => {
+                i += 1;
+                opts.lamp_style_override = args.get(i).cloned();
             }
             _ => {}
         }

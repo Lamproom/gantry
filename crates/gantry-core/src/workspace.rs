@@ -2,6 +2,8 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -94,6 +96,171 @@ pub struct WorkspaceSnapshot {
     pub monitors: Vec<MonitorInfo>,
     pub workspaces: Vec<WorkspaceInfo>,
     pub clients: Vec<ClientInfo>,
+    pub urgent_addresses: Vec<String>,
+    pub active_window_address: Option<String>,
+    pub active_window_title: Option<String>,
+    pub active_window_class: Option<String>,
+    pub heat: BTreeMap<i64, f64>,
+}
+
+/// Coalesced Hyprland `.socket2.sock` event kinds that affect the bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HyprEvent {
+    Workspace,
+    FocusedMon,
+    WindowChange,
+    Urgent(String),
+    Fullscreen,
+    MonitorChange,
+    Title,
+}
+
+/// Parses one `EVENT>>PAYLOAD` line from Hyprland's `.socket2.sock`.
+pub fn parse_hypr_event(line: &str) -> Option<HyprEvent> {
+    let trimmed = line.trim();
+    let (kind, payload) = trimmed.split_once(">>")?;
+    match kind {
+        "workspace" | "workspacev2" | "createworkspace" | "createworkspacev2"
+        | "destroyworkspace" | "destroyworkspacev2" | "moveworkspace" | "moveworkspacev2"
+        | "renameworkspace" | "activespecial" => Some(HyprEvent::Workspace),
+        "focusedmon" | "focusedmonv2" => Some(HyprEvent::FocusedMon),
+        "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "changefloatingmode"
+        | "activewindow" | "activewindowv2" => Some(HyprEvent::WindowChange),
+        "urgent" => Some(HyprEvent::Urgent(payload.trim().to_owned())),
+        "fullscreen" => Some(HyprEvent::Fullscreen),
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => {
+            Some(HyprEvent::MonitorChange)
+        }
+        "windowtitle" | "windowtitlev2" => Some(HyprEvent::Title),
+        _ => None,
+    }
+}
+
+/// Resolves Hyprland's `.socket2.sock` path using `$XDG_RUNTIME_DIR/hypr/`.
+pub fn hypr_socket2_path() -> Option<PathBuf> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
+    let hypr_root = runtime.join("hypr");
+    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty()) {
+        let p = hypr_root.join(sig).join(".socket2.sock");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(&hypr_root).ok()?.flatten() {
+        let candidate = entry.path().join(".socket2.sock");
+        if candidate.exists() {
+            let mtime = std::fs::metadata(&candidate)
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, candidate));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Checks whether a workspace name matches ignore patterns without pulling in regex.
+/// Supports `^1[1-9]$`, `^[2-9][0-9]+$`, exact names, and `special:` prefixes.
+pub fn workspace_ignored(name: &str, patterns: &[String]) -> bool {
+    let num = name.parse::<i64>().ok();
+    for pat in patterns {
+        match pat.as_str() {
+            "^1[1-9]$" => {
+                if let Some(n) = num
+                    && (11..=19).contains(&n)
+                {
+                    return true;
+                }
+            }
+            "^[2-9][0-9]+$" => {
+                if let Some(n) = num
+                    && n >= 20
+                {
+                    return true;
+                }
+            }
+            other => {
+                let clean = other.trim_start_matches('^').trim_end_matches('$');
+                if name == clean
+                    || (other.ends_with('*') && name.starts_with(clean.trim_end_matches('*')))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Mirrors the Waybar window-title rewrites with crisp icon prefixes.
+pub fn rewrite_window_title(class: &str, title: &str) -> String {
+    let t = title.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = t.strip_suffix(" - Google Chrome") {
+        return format!("  {rest}");
+    }
+    if let Some(rest) = t.strip_suffix(" - Discord") {
+        return format!("  {rest}");
+    }
+    if let Some(rest) = t.strip_suffix(" - Digital Turbine - Slack") {
+        return format!("  {rest}");
+    }
+    if let Some(rest) = t.strip_suffix(" - Slack") {
+        return format!("  {rest}");
+    }
+    if let Some(rest) = t.strip_prefix("nate@FROSTYARCH:") {
+        return format!("  {rest}");
+    }
+    if t.starts_with("~/") {
+        return format!("  {t}");
+    }
+    if t.starts_with("T3 Code") || class.eq_ignore_ascii_case("com.t3tools.T3Code") {
+        return "  T3 Code".into();
+    }
+    if t == "vit" || t == "Waybill" || class == "io.github.nathanielinman.Waybill" {
+        return "  tasks".into();
+    }
+    t.to_owned()
+}
+
+/// Extracts workspace IDs from Points' tooltip line (`Muted workspaces: 10, 3`).
+pub fn parse_muted_workspaces(points_tooltip: &str) -> Vec<i64> {
+    let mut out = Vec::new();
+    for line in points_tooltip.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Muted workspaces:") {
+            for tok in rest.split([',', ' ', '\t']) {
+                if let Ok(id) = tok.trim().parse::<i64>()
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Parses `j/activewindow` into `(address, class, title)`.
+pub fn parse_hypr_active_window(json: &str) -> Option<(String, String, String)> {
+    #[derive(Deserialize)]
+    struct Raw {
+        #[serde(default)]
+        address: String,
+        #[serde(default)]
+        class: String,
+        #[serde(default)]
+        title: String,
+    }
+    let raw: Raw = serde_json::from_str(json).ok()?;
+    if raw.address.is_empty() && raw.title.is_empty() {
+        return None;
+    }
+    Some((raw.address, raw.class, raw.title))
 }
 
 #[derive(Debug, Deserialize)]
@@ -291,5 +458,44 @@ mod tests {
         assert!(cols[1].in_viewport);
         assert!(!cols[2].in_viewport);
         assert!((cols[2].width_ratio - 0.333).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_events_ignores_rewrites_and_muted_workspaces() {
+        assert_eq!(
+            parse_hypr_event("urgent>>560a1b2c\n"),
+            Some(HyprEvent::Urgent("560a1b2c".into()))
+        );
+        assert_eq!(
+            parse_hypr_event("workspacev2>>4,4"),
+            Some(HyprEvent::Workspace)
+        );
+        assert_eq!(parse_hypr_event("unknown>>foo"), None);
+
+        let pats = vec!["^1[1-9]$".into(), "^[2-9][0-9]+$".into()];
+        assert!(!workspace_ignored("10", &pats));
+        assert!(workspace_ignored("11", &pats));
+        assert!(workspace_ignored("42", &pats));
+
+        assert_eq!(
+            rewrite_window_title("google-chrome", "Docs - Google Chrome"),
+            "  Docs"
+        );
+        assert_eq!(
+            rewrite_window_title("com.t3tools.T3Code", "T3 Code - main"),
+            "  T3 Code"
+        );
+        assert_eq!(
+            rewrite_window_title("slack", "#eng - Digital Turbine - Slack"),
+            "  #eng"
+        );
+        assert_eq!(
+            parse_muted_workspaces("Output: Desk 50%\nMuted workspaces: 10, 3\nLast: 09:25"),
+            vec![3, 10]
+        );
+        assert_eq!(
+            parse_hypr_active_window(r#"{"address":"0xabc","class":"kitty","title":"sh"}"#),
+            Some(("0xabc".into(), "kitty".into(), "sh".into()))
+        );
     }
 }

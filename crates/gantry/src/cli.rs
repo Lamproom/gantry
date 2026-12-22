@@ -28,7 +28,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         "shoot" => {
             let Some(out) = rest.first() else {
                 bail!(
-                    "usage: gantry shoot <out.png> [--demo] [--theme <name>] [--form <pills|rail|island>]"
+                    "usage: gantry shoot <out.png> [--demo] [--theme <name>] [--form <pills|rail|island>] [--ws-style <mode>] [--lamp-style <mode>]"
                 );
             };
             let mut forward = vec!["--shoot".to_owned(), out.clone()];
