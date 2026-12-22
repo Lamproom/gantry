@@ -232,6 +232,13 @@ pub struct TrayHandle {
 }
 
 impl TrayHandle {
+    /// Inert handle with no session bus connection, used for `--shoot --demo`.
+    pub fn inert() -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(None)),
+        }
+    }
+
     pub fn activate(
         &self,
         item: &TrayItem,

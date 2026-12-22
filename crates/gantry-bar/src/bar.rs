@@ -1417,9 +1417,11 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     backdrop.add_css_class("gantry-shoot-bg");
     backdrop.set_valign(gtk::Align::Center);
 
-    let root = gtk::CenterBox::new();
+    let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     root.set_hexpand(true);
     root.set_height_request(cfg.height);
+    root.set_valign(edge_align(cfg.position));
+    root.set_overflow(gtk::Overflow::Hidden);
 
     let mon_size = (1440.0, 720.0);
     let shoot_anim = AnimClock::new();
@@ -1430,8 +1432,9 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     let mut shoot_wl = None;
     let shoot_tray = TraySnapshot {
         items: vec![],
-        steam_running: false,
+        steam_running: true,
     };
+    let shoot_tray_handle = TrayHandle::inert();
     let start = build_side(
         state,
         &cfg,
@@ -1439,7 +1442,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &frames,
         &hypr,
         &shoot_tray,
-        None,
+        Some(&shoot_tray_handle),
         false,
         &cfg.layout.left,
         "DP-3",
@@ -1452,6 +1455,30 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &mut shoot_ws,
         &mut shoot_wl,
     );
+    let center = if cfg.layout.center.is_empty() {
+        None
+    } else {
+        Some(build_side(
+            state,
+            &cfg,
+            &lamps_cfg,
+            &frames,
+            &hypr,
+            &shoot_tray,
+            Some(&shoot_tray_handle),
+            false,
+            &cfg.layout.center,
+            "DP-3",
+            mon_size,
+            &window,
+            &shoot_anim,
+            &mut shoot_widgets,
+            &mut shoot_lamps,
+            &mut shoot_quiet,
+            &mut shoot_ws,
+            &mut shoot_wl,
+        ))
+    };
     let end = build_side(
         state,
         &cfg,
@@ -1459,7 +1486,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &frames,
         &hypr,
         &shoot_tray,
-        None,
+        Some(&shoot_tray_handle),
         false,
         &cfg.layout.right,
         "DP-3",
@@ -1472,15 +1499,28 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &mut shoot_ws,
         &mut shoot_wl,
     );
-    root.set_start_widget(Some(&start));
-    root.set_end_widget(Some(&end));
+    populate_root_box(&root, &start, center.as_ref(), &end, cfg.position);
+    apply_overflow_budgets(&cfg, mon_size.0, &shoot_lamps, shoot_wl.as_ref());
     backdrop.append(&root);
     window.set_child(Some(&backdrop));
     window.present();
 
+    let max_h = cfg.height;
     let app_quit = app.clone();
+    let root_chk = root.clone();
     glib::timeout_add_local_once(Duration::from_millis(300), move || {
+        let rw = root_chk.width();
+        let rh = root_chk.height();
+        if rh > max_h || rw > 1440 {
+            eprintln!(
+                "gantry-bar --shoot geometry assertion failed: root={rw}x{rh} (expected <=1440 x <={max_h})"
+            );
+            std::process::exit(1);
+        }
         let res = save_widget_png(&backdrop, &window, &out_path);
+        for lw in shoot_lamps.values() {
+            lw.dispose();
+        }
         if let Err(e) = res {
             eprintln!("gantry-bar --shoot failed: {e}");
             std::process::exit(1);
@@ -1599,6 +1639,33 @@ fn apply_overflow_budgets(
     }
 }
 
+fn write_demo_art() -> Option<PathBuf> {
+    let path = std::env::temp_dir().join("gantry-demo-art.png");
+    let (w, h) = (160i32, 90i32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - 80.0;
+            let dy = y as f64 - 45.0;
+            if dx * dx + dy * dy <= 26.0 * 26.0 {
+                rgba.extend_from_slice(&[235, 203, 139, 255]);
+            } else {
+                let b = (115 + (y * 30 / h)) as u8;
+                rgba.extend_from_slice(&[61, 87, b, 255]);
+            }
+        }
+    }
+    let tex = gdk::MemoryTexture::new(
+        w,
+        h,
+        gdk::MemoryFormat::R8g8b8a8,
+        &glib::Bytes::from_owned(rgba),
+        (w * 4) as usize,
+    );
+    tex.save_to_png(&path).ok()?;
+    Some(path)
+}
+
 fn demo_frames() -> HashMap<String, LampFrame> {
     let mk = |text: &str, class: &str, tooltip: &str| LampFrame {
         text: text.into(),
@@ -1606,11 +1673,15 @@ fn demo_frames() -> HashMap<String, LampFrame> {
         tooltip: tooltip.into(),
         ..Default::default()
     };
+    let tannoy_text = match write_demo_art() {
+        Some(p) => format!("\0icon\x1f{}\nMarlow Fen - Paper Lanterns", p.display()),
+        None => "Marlow Fen - Paper Lanterns".into(),
+    };
     let mut m = HashMap::new();
     m.insert(
         "tannoy".into(),
         LampFrame {
-            text: "Marlow Fen - Paper Lanterns".into(),
+            text: tannoy_text,
             class: ClassField::One("playing progress-66".into()),
             tooltip: "Spotify".into(),
             progress: Some(0.66),
