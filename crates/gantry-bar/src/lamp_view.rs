@@ -23,6 +23,8 @@ struct LampViewState {
     frame: Option<LampFrame>,
     palette: Palette,
     style: LampStyle,
+    bar_height: i32,
+    overflow_max_chars: Option<i32>,
 }
 
 #[derive(Clone)]
@@ -30,11 +32,11 @@ pub struct LampWidget {
     overlay: gtk::Overlay,
     btn: gtk::Button,
     canvas: gtk::DrawingArea,
-    art: gtk::Picture,
+    art: gtk::DrawingArea,
     label: gtk::Label,
     chrome: gtk::DrawingArea,
     state: Rc<RefCell<LampViewState>>,
-    cached_art: Rc<RefCell<Option<(PathBuf, gdk::Texture)>>>,
+    cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>>,
     peek_updater: Rc<dyn Fn(Option<LampFrame>)>,
     anim: AnimClock,
 }
@@ -46,6 +48,7 @@ impl LampWidget {
         frame: Option<LampFrame>,
         palette: Palette,
         style: LampStyle,
+        bar_height: i32,
         anim: AnimClock,
     ) -> Self {
         let overlay = gtk::Overlay::new();
@@ -62,15 +65,18 @@ impl LampWidget {
         canvas.set_valign(gtk::Align::Center);
         canvas.set_visible(false);
 
-        let art = gtk::Picture::new();
-        art.set_content_fit(gtk::ContentFit::Cover);
-        art.set_size_request(18, 18);
+        let art_px = (bar_height - 10).clamp(20, 30);
+        let art = gtk::DrawingArea::new();
+        art.set_content_width(art_px);
+        art.set_content_height(art_px);
         art.set_valign(gtk::Align::Center);
         art.add_css_class("gantry-art");
         art.set_visible(false);
 
         let label = gtk::Label::new(None);
         label.set_valign(gtk::Align::Center);
+        label.set_single_line_mode(true);
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         label.set_use_markup(false);
 
         row.append(&canvas);
@@ -93,9 +99,12 @@ impl LampWidget {
             frame,
             palette,
             style,
+            bar_height,
+            overflow_max_chars: None,
         }));
 
-        let cached_art = Rc::new(RefCell::new(None));
+        let cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>> =
+            Rc::new(RefCell::new(None));
         let lw = Self {
             overlay,
             btn,
@@ -114,6 +123,16 @@ impl LampWidget {
         lw.canvas.set_draw_func(move |_, cr, w, h| {
             let st = st_canvas.borrow();
             draw_instrument(cr, w as f64, h as f64, &st, &anim_canvas);
+        });
+
+        let st_art = Rc::clone(&lw.state);
+        let cache_art = Rc::clone(&lw.cached_art);
+        lw.art.set_draw_func(move |_, cr, w, h| {
+            let pal = st_art.borrow().palette.clone();
+            let cache = cache_art.borrow();
+            if let Some((_, surf)) = cache.as_ref() {
+                draw_cover_art(cr, w as f64, h as f64, surf, &pal);
+            }
         });
 
         let st_chrome = Rc::clone(&lw.state);
@@ -137,15 +156,52 @@ impl LampWidget {
         &self.btn
     }
 
-    pub fn update(&self, frame: Option<LampFrame>, palette: &Palette, style: LampStyle) {
+    pub fn update(
+        &self,
+        frame: Option<LampFrame>,
+        palette: &Palette,
+        style: LampStyle,
+        bar_height: i32,
+    ) {
         (self.peek_updater)(frame.clone());
         {
             let mut st = self.state.borrow_mut();
             st.frame = frame;
             st.palette = palette.clone();
             st.style = style;
+            st.bar_height = bar_height;
         }
         self.sync_visuals();
+    }
+
+    pub fn set_overflow_max_chars(&self, max_chars: Option<i32>) {
+        self.state.borrow_mut().overflow_max_chars = max_chars;
+        self.apply_max_chars();
+    }
+
+    fn apply_max_chars(&self) {
+        let (cfg_max, ov_max) = {
+            let st = self.state.borrow();
+            (st.lcfg.max_length.map(|m| m as i32), st.overflow_max_chars)
+        };
+        let eff = match (cfg_max, ov_max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        match eff {
+            Some(c) if c > 0 => {
+                self.label.set_max_width_chars(c);
+            }
+            Some(_) => {
+                self.label.set_max_width_chars(0);
+                self.label.set_visible(false);
+            }
+            None => {
+                self.label.set_max_width_chars(-1);
+            }
+        }
     }
 
     pub fn re_register_anim(&self) {
@@ -184,7 +240,10 @@ impl LampWidget {
             self.btn.set_tooltip_text(Some(&id));
         }
 
-        // Cover art handling (Tannoy).
+        // Cover art handling (Tannoy): fixed-size rounded Cairo surface, never intrinsic GtkPicture size.
+        let art_px = (self.state.borrow().bar_height - 10).clamp(20, 30);
+        self.art.set_content_width(art_px);
+        self.art.set_content_height(art_px);
         let icon_path = frame
             .as_ref()
             .and_then(|f| f.split_icon_and_text().0)
@@ -192,10 +251,9 @@ impl LampWidget {
         if let Some(path) = icon_path
             && style != LampStyle::Fresnel
         {
-            let tex = self.load_texture_cached(&path);
-            if let Some(t) = tex {
-                self.art.set_paintable(Some(&t));
+            if self.load_art_surface_cached(&path) {
                 self.art.set_visible(true);
+                self.art.queue_draw();
             } else {
                 self.art.set_visible(false);
             }
@@ -236,6 +294,7 @@ impl LampWidget {
                     self.label.set_text(&LampFrame::strip_pango(&txt));
                 }
                 self.label.set_visible(true);
+                self.apply_max_chars();
             }
             _ => {
                 self.label.set_visible(false);
@@ -246,19 +305,62 @@ impl LampWidget {
         self.chrome.queue_draw();
     }
 
-    fn load_texture_cached(&self, path: &Path) -> Option<gdk::Texture> {
+    fn load_art_surface_cached(&self, path: &Path) -> bool {
         {
             let cache = self.cached_art.borrow();
-            if let Some((cached_path, tex)) = cache.as_ref()
+            if let Some((cached_path, _)) = cache.as_ref()
                 && cached_path == path
             {
-                return Some(tex.clone());
+                return true;
             }
         }
-        let tex = gdk::Texture::from_filename(path).ok()?;
-        *self.cached_art.borrow_mut() = Some((path.to_path_buf(), tex.clone()));
-        Some(tex)
+        let Some(tex) = gdk::Texture::from_filename(path).ok() else {
+            return false;
+        };
+        let w = tex.width();
+        let h = tex.height();
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let Ok(stride) = cairo::Format::ARgb32.stride_for_width(w as u32) else {
+            return false;
+        };
+        let stride_u = stride as usize;
+        let mut buf = vec![0u8; stride_u * (h as usize)];
+        tex.download(&mut buf, stride_u);
+        let Ok(surf) =
+            cairo::ImageSurface::create_for_data(buf, cairo::Format::ARgb32, w, h, stride)
+        else {
+            return false;
+        };
+        *self.cached_art.borrow_mut() = Some((path.to_path_buf(), surf));
+        true
     }
+}
+
+fn draw_cover_art(cr: &cairo::Context, w: f64, h: f64, surf: &cairo::ImageSurface, pal: &Palette) {
+    let sw = surf.width() as f64;
+    let sh = surf.height() as f64;
+    if sw <= 0.0 || sh <= 0.0 || w <= 2.0 || h <= 2.0 {
+        return;
+    }
+    let scale = (w / sw).max(h / sh);
+    let tx = (w - sw * scale) * 0.5;
+    let ty = (h - sh * scale) * 0.5;
+
+    let _ = cr.save();
+    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 5.0);
+    cr.clip();
+    cr.translate(tx, ty);
+    cr.scale(scale, scale);
+    let _ = cr.set_source_surface(surf, 0.0, 0.0);
+    let _ = cr.paint();
+    let _ = cr.restore();
+
+    rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 5.0);
+    set_hex(cr, pal.pill_border, 0.65);
+    cr.set_line_width(0.8);
+    let _ = cr.stroke();
 }
 
 pub fn lamp_needs_pulse(id: &str, frame: &LampFrame) -> bool {
@@ -768,6 +870,17 @@ fn set_hex(cr: &cairo::Context, s: &str, alpha_mul: f64) {
         let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(200) as f64 / 255.0;
         cr.set_source_rgba(r, g, b, alpha_mul);
         return;
+    }
+    if let Some(inner) = t.strip_prefix("rgba(").and_then(|x| x.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').collect();
+        if parts.len() == 4 {
+            let r = parts[0].trim().parse::<f64>().unwrap_or(129.0) / 255.0;
+            let g = parts[1].trim().parse::<f64>().unwrap_or(161.0) / 255.0;
+            let b = parts[2].trim().parse::<f64>().unwrap_or(193.0) / 255.0;
+            let a = parts[3].trim().parse::<f64>().unwrap_or(0.5);
+            cr.set_source_rgba(r, g, b, a * alpha_mul);
+            return;
+        }
     }
     cr.set_source_rgba(0.53, 0.75, 0.82, alpha_mul);
 }

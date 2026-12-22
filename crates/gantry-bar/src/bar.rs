@@ -15,6 +15,7 @@ use gantry_core::discover::effective_lamps;
 use gantry_core::ipc::{
     Command as IpcCommand, Reply, StatusSnapshot, lamps_socket_path, parse_push_line, socket_path,
 };
+use gantry_core::overflow::{OverflowSlot, solve_widths};
 use gantry_core::protocol::{ClassField, DayStrip, LampFrame, LampTone, Tank};
 use gantry_core::theme::Palette;
 use gantry_core::workspace::{
@@ -638,7 +639,12 @@ fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
                 continue;
             }
             for (id, lw) in &s.lamp_widgets {
-                lw.update(st.frames.get(id).cloned(), &palette, st.cfg.lamps.style);
+                lw.update(
+                    st.frames.get(id).cloned(),
+                    &palette,
+                    st.cfg.lamps.style,
+                    st.cfg.height,
+                );
             }
             if let Some(ws) = &s.ws_view {
                 ws.update(st.cfg.workspaces.style, &palette, &st.hypr, &overlays);
@@ -649,6 +655,12 @@ fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
                 let rewritten = rewrite_window_title(&cls, &title);
                 lbl.set_text(&clamp_chars(&rewritten, 52));
             }
+            apply_overflow_budgets(
+                &st.cfg,
+                s.monitor_size.0,
+                &s.lamp_widgets,
+                s.window_label.as_ref(),
+            );
         }
         rebuild
     };
@@ -762,6 +774,7 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &mut window_label,
         );
         populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
+        apply_overflow_budgets(&cfg, mon_size.0, &lamp_widgets, window_label.as_ref());
         for lw in lamp_widgets.values() {
             lw.re_register_anim();
         }
@@ -911,6 +924,9 @@ fn build_side(
                         let pill = make_pill(cfg, 0);
                         let lbl = gtk::Label::new(Some(&clamp_chars(&rewritten, 52)));
                         lbl.add_css_class("gantry-window");
+                        lbl.set_single_line_mode(true);
+                        lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                        lbl.set_max_width_chars(48);
                         pill.append(&lbl);
                         *window_label_slot = Some(lbl);
                         side.append(&pill);
@@ -1124,6 +1140,7 @@ fn build_lamp_widget(
         frame.cloned(),
         palette,
         cfg.lamps.style,
+        cfg.height,
         anim.clone(),
     );
     let btn = lw.button().clone();
@@ -1454,6 +1471,90 @@ fn save_widget_png(
     Ok(())
 }
 
+fn shrink_priority(cfg: &Config, key: &str, fallback: u32) -> u32 {
+    cfg.overflow
+        .shrink
+        .iter()
+        .position(|s| {
+            s == key
+                || (key == "tannoy" && s == "tannoy.text")
+                || (key == "timetable" && s == "timetable.event")
+        })
+        .map_or(fallback, |idx| (idx as u32 + 1) * 10)
+}
+
+fn compute_flex_char_budgets(
+    cfg: &Config,
+    mon_w: f64,
+    fixed_estimate_px: f64,
+) -> HashMap<&'static str, i32> {
+    let available = (mon_w - (cfg.margins[1] + cfg.margins[3]) as f64).max(200.0);
+    let flex_budget = (available - fixed_estimate_px).max(160.0);
+    let slots = vec![
+        OverflowSlot {
+            id: "window".into(),
+            min_w: 0.0,
+            pref_w: 440.0,
+            priority: shrink_priority(cfg, "window", 10),
+        },
+        OverflowSlot {
+            id: "tannoy".into(),
+            min_w: 110.0,
+            pref_w: 360.0,
+            priority: shrink_priority(cfg, "tannoy", 20),
+        },
+        OverflowSlot {
+            id: "timetable".into(),
+            min_w: 165.0,
+            pref_w: 320.0,
+            priority: shrink_priority(cfg, "timetable", 30),
+        },
+    ];
+    let widths = solve_widths(flex_budget, &slots);
+    let char_px = (cfg.font_size.max(9) as f64 * 0.62).max(6.0);
+    let mut out = HashMap::new();
+    for (slot, w) in slots.into_iter().zip(widths) {
+        let chars = (w / char_px).floor() as i32;
+        match slot.id.as_str() {
+            "window" => {
+                out.insert("window", chars.clamp(0, 52));
+            }
+            "tannoy" => {
+                out.insert("tannoy", chars.clamp(12, 42));
+            }
+            "timetable" => {
+                out.insert("timetable", chars.clamp(18, 44));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn apply_overflow_budgets(
+    cfg: &Config,
+    mon_w: f64,
+    lamp_widgets: &HashMap<String, LampWidget>,
+    window_label: Option<&gtk::Label>,
+) {
+    // Conservative fixed-module footprint (launcher + workspaces + groups + tray + spacing).
+    let fixed_estimate_px = if mon_w >= 2000.0 { 1120.0 } else { 940.0 };
+    let budgets = compute_flex_char_budgets(cfg, mon_w, fixed_estimate_px);
+    if let Some(lbl) = window_label {
+        let chars = budgets.get("window").copied().unwrap_or(48);
+        lbl.set_max_width_chars(chars.max(0));
+        if let Some(parent) = lbl.parent() {
+            parent.set_visible(chars > 2);
+        }
+    }
+    if let Some(lw) = lamp_widgets.get("tannoy") {
+        lw.set_overflow_max_chars(budgets.get("tannoy").copied());
+    }
+    if let Some(lw) = lamp_widgets.get("timetable") {
+        lw.set_overflow_max_chars(budgets.get("timetable").copied());
+    }
+}
+
 fn demo_frames() -> HashMap<String, LampFrame> {
     let mk = |text: &str, class: &str, tooltip: &str| LampFrame {
         text: text.into(),
@@ -1765,5 +1866,31 @@ fn demo_snapshot() -> WorkspaceSnapshot {
         active_window_title: Some("~/Sites/gantry".into()),
         active_window_class: Some("neovide".into()),
         heat,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_budgets_shrink_window_first_and_fit_monitor() {
+        let cfg = Config::default();
+        let wide = compute_flex_char_budgets(&cfg, 2560.0, 1120.0);
+        assert_eq!(wide["window"], 47);
+        assert_eq!(wide["tannoy"], 38);
+        assert_eq!(wide["timetable"], 34);
+
+        let narrow = compute_flex_char_budgets(&cfg, 1366.0, 940.0);
+        assert_eq!(narrow["window"], 0);
+        assert!(narrow["tannoy"] < wide["tannoy"]);
+        assert!(narrow["timetable"] >= 18);
+
+        let char_px = cfg.font_size as f64 * 0.62;
+        let used_narrow = 940.0
+            + (narrow["window"] as f64 + narrow["tannoy"] as f64 + narrow["timetable"] as f64)
+                * char_px;
+        let avail_narrow = 1366.0 - (cfg.margins[1] + cfg.margins[3]) as f64;
+        assert!(used_narrow <= avail_narrow + 1.0);
     }
 }
