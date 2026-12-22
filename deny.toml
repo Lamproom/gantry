@@ -1,5 +1,5 @@
 # cargo deny check: advisories, licenses, bans and sources for the crates
-# Concourse actually builds: the two Linux targets it releases for.
+# Gantry actually builds: the two Linux targets it releases for.
 
 [graph]
 targets = [
@@ -14,7 +14,7 @@ yanked = "warn"
 ignore = []
 
 [licenses]
-# Everything here is compatible with shipping Concourse under MIT.
+# Everything here is compatible with shipping Gantry under MIT.
 allow = [
   "MIT",
   "Apache-2.0",
@@ -25,13 +25,6 @@ allow = [
   "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
-
-# nucleo-matcher (the fuzzy matcher) is MPL-2.0. MPL's copyleft covers only
-# its own files, so linking it unmodified into an MIT binary is fine; it is
-# an exception here so no other MPL crate slips in unnoticed.
-[[licenses.exceptions]]
-crate = "nucleo-matcher"
-allow = ["MPL-2.0"]
 
 [bans]
 # Two majors of one crate cost build time; say so, but do not fail on it.

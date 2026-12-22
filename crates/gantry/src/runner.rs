@@ -194,13 +194,18 @@ fn spawn_lamp(
             first = false;
 
             let shell_cmd = shell_exec_cmd(&t_exec);
-            let mut child = match Command::new("sh")
-                .args(["-c", &shell_cmd])
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &shell_cmd])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
+                .stderr(Stdio::null());
+            #[cfg(unix)]
             {
+                use std::os::unix::process::CommandExt;
+                // Put each lamp in its own process group so shutdown reaps shell descendants too.
+                cmd.process_group(0);
+            }
+            let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(_) => continue,
             };
@@ -237,6 +242,7 @@ fn spawn_lamp(
             }
 
             if t_stop.load(Ordering::SeqCst) {
+                send_signal(child_pid, libc::SIGKILL);
                 let _ = child.kill();
             }
             let _ = child.wait();
@@ -290,9 +296,11 @@ fn sleep_interruptible(dur: Duration, stop: &AtomicBool) -> bool {
 
 #[cfg(unix)]
 fn send_signal(pid: u32, sig: i32) {
-    // SAFETY: libc::kill with a valid child PID and standard POSIX signal.
+    let p = pid as i32;
+    // SAFETY: libc::kill with a valid child process group / PID and standard POSIX signal.
     unsafe {
-        libc::kill(pid as i32, sig);
+        libc::kill(-p, sig);
+        libc::kill(p, sig);
     }
 }
 
