@@ -1,1 +1,4 @@
-//! Gantry runner library (populated in T4).
+//! Gantry runner library and CLI helpers.
+
+pub mod cli;
+pub mod runner;

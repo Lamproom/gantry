@@ -1,3 +1,4 @@
-fn main() {
-    println!("gantry {}", env!("CARGO_PKG_VERSION"));
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    gantry::cli::run_cli(&args)
 }
