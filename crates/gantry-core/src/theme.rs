@@ -17,6 +17,7 @@ pub struct Palette {
     pub fg: String,
     pub bright: String,
     pub dim: String,
+    pub ink: String,
     pub frost: String,
     pub blue: String,
     pub green: String,
@@ -39,6 +40,7 @@ impl Palette {
             fg: hex(p.fg),
             bright: hex(p.bright),
             dim: hex(p.dim),
+            ink: hex(p.ink),
             frost: hex(p.frost),
             blue: hex(p.blue),
             green: hex(p.go),
@@ -85,6 +87,7 @@ impl Palette {
         let font = cfg.font.replace('"', "");
         let font_size = cfg.font_size.max(9);
         let pill_min_h = (cfg.height - 2).max(20);
+        let slot_min_h = (cfg.height - 8).clamp(24, 32);
         let icon_size = (font_size + 3).max(16);
         format!(
             r#"
@@ -119,6 +122,15 @@ window.gantry-bar {{
   background: {hover_bg};
 }}
 
+.gantry-lamp-btn {{
+  padding: 0;
+  min-height: {slot_min_h}px;
+}}
+
+.gantry-lamp-row {{
+  padding: 0 7px;
+}}
+
 .gantry-icon {{
   font-size: {icon_size}px;
 }}
@@ -140,6 +152,7 @@ window.gantry-bar {{
 .tone-orange {{ color: {orange}; }}
 .tone-red {{ color: {red}; }}
 .tone-purple {{ color: {purple}; }}
+.tone-inverted {{ color: {ink}; }}
 
 .gantry-quiet-handle {{
   color: {dim};
@@ -235,6 +248,7 @@ progressbar.gantry-peek-bar progress {{
             font = font,
             font_size = font_size,
             pill_min_h = pill_min_h,
+            slot_min_h = slot_min_h,
             icon_size = icon_size,
             pill_bg = pill_bg,
             pill_border = pill_border,
@@ -244,6 +258,7 @@ progressbar.gantry-peek-bar progress {{
             red = self.red,
             well_bg = self.well_bg,
             dim = self.dim,
+            ink = self.ink,
             frost = self.frost,
             blue = self.blue,
             green = self.green,
@@ -325,10 +340,13 @@ mod tests {
         let css = Palette::for_id(PaletteId::Gruvbox).to_css(&cfg);
         assert!(css.contains("border-radius: 0px"));
         assert!(css.contains("#fabd2f"));
+        assert!(css.contains(".gantry-lamp-btn"));
+        assert!(css.contains(".tone-inverted"));
         cfg.form = BarForm::Island;
         let css2 = Palette::for_id(PaletteId::Paper).to_css(&cfg);
         assert!(css2.contains("border-radius: 18px"));
         assert!(css2.contains("#235b6e"));
+        assert!(css2.contains("#faf7f0"));
     }
 
     #[test]

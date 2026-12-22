@@ -4,7 +4,7 @@
 use crate::anim::AnimClock;
 use crate::compositor;
 use crate::edit::{self, EditAction};
-use crate::lamp_view::{LampWidget, lamp_needs_pulse};
+use crate::lamp_view::{LampWidget, lamp_highlight_tone, lamp_needs_pulse};
 use crate::tray::{self, TrayHandle, TraySnapshot, build_tray_pill};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
@@ -73,7 +73,7 @@ struct BarState {
     cfg: Config,
     lamps_cfg: BTreeMap<String, LampConfig>,
     frames: HashMap<String, LampFrame>,
-    prev_tones: HashMap<String, LampTone>,
+    prev_highlights: HashMap<String, Option<LampTone>>,
     hypr: WorkspaceSnapshot,
     tray: TraySnapshot,
     tray_handle: Option<TrayHandle>,
@@ -150,7 +150,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         cfg,
         lamps_cfg,
         frames,
-        prev_tones: HashMap::new(),
+        prev_highlights: HashMap::new(),
         hypr,
         tray: TraySnapshot {
             items: vec![],
@@ -242,28 +242,55 @@ fn tone_severity(tone: LampTone) -> u8 {
     }
 }
 
+fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: String, frame: LampFrame) {
+    enum Transition {
+        SeedSettled(LampTone),
+        Animate(Option<LampTone>, bool),
+        None,
+    }
+    let transition = {
+        let mut st = state.borrow_mut();
+        let next_hl = lamp_highlight_tone(&id, Some(&frame));
+        let prev_hl = st.prev_highlights.insert(id.clone(), next_hl);
+        st.frames.insert(id.clone(), frame);
+        match prev_hl {
+            None => next_hl.map_or(Transition::None, Transition::SeedSettled),
+            Some(old) if old != next_hl => match next_hl {
+                Some(t) => {
+                    let escalated = old.map_or(0, tone_severity) < tone_severity(t);
+                    Transition::Animate(Some(t), escalated)
+                }
+                None => Transition::Animate(None, false),
+            },
+            Some(_) => Transition::None,
+        }
+    };
+    update_pulse_flag(state);
+    {
+        let st = state.borrow();
+        for s in &st.surfaces {
+            match transition {
+                Transition::SeedSettled(t) => s.anim.set_highlight_settled(&id, t),
+                Transition::Animate(next, animate) => s.anim.sync_highlight(&id, next, animate),
+                Transition::None => {}
+            }
+        }
+    }
+    update_or_rerender(state);
+}
+
+fn seed_settled_highlights(anim: &AnimClock, frames: &HashMap<String, LampFrame>) {
+    for (id, frame) in frames {
+        if let Some(tone) = lamp_highlight_tone(id, Some(frame)) {
+            anim.set_highlight_settled(id, tone);
+        }
+    }
+}
+
 fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
     match msg {
         Msg::Lamp(ev) => {
-            let (id, escalated) = {
-                let mut st = state.borrow_mut();
-                let next_tone = ev.frame.tone_for(&ev.id);
-                let prev = st.prev_tones.insert(ev.id.clone(), next_tone);
-                let up = prev.is_some_and(|p| {
-                    tone_severity(next_tone) > tone_severity(p) && tone_severity(next_tone) >= 3
-                });
-                let id = ev.id.clone();
-                st.frames.insert(ev.id, ev.frame);
-                (id, up)
-            };
-            update_pulse_flag(state);
-            if escalated {
-                let st = state.borrow();
-                for s in &st.surfaces {
-                    s.anim.trigger_nudge(&id);
-                }
-            }
-            update_or_rerender(state);
+            apply_frame_highlight(state, ev.id, ev.frame);
         }
         Msg::Hypr(snap) => {
             {
@@ -340,12 +367,8 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                     Reply::Ok
                 }
                 IpcCommand::LampPush { id, frame } => {
-                    {
-                        let mut st = state.borrow_mut();
-                        st.pushed_ids.insert(id.clone());
-                        st.frames.insert(id, *frame);
-                    }
-                    update_or_rerender(state);
+                    state.borrow_mut().pushed_ids.insert(id.clone());
+                    apply_frame_highlight(state, id, *frame);
                     Reply::Ok
                 }
                 IpcCommand::Status => {
@@ -658,6 +681,7 @@ fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
                     st.frames.get(id).cloned(),
                     &palette,
                     st.cfg.lamps.style,
+                    st.cfg.position,
                     st.cfg.height,
                     show_value,
                 );
@@ -802,6 +826,7 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
         );
         populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
         apply_overflow_budgets(&cfg, mon_size.0, &lamp_widgets, window_label.as_ref());
+        seed_settled_highlights(&anim, &frames);
         for lw in lamp_widgets.values() {
             lw.re_register_anim();
         }
@@ -1190,6 +1215,7 @@ fn build_lamp_widget(
         frame.cloned(),
         palette,
         cfg.lamps.style,
+        cfg.position,
         cfg.height,
         cfg.lamp_show_value(lcfg),
         anim.clone(),
@@ -1527,6 +1553,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     );
     populate_root_box(&root, &start, center.as_ref(), &end, cfg.position);
     apply_overflow_budgets(&cfg, mon_size.0, &shoot_lamps, shoot_wl.as_ref());
+    seed_settled_highlights(&shoot_anim, &frames);
     backdrop.append(&root);
     window.set_child(Some(&backdrop));
     window.present();
@@ -1751,9 +1778,9 @@ fn demo_frames() -> HashMap<String, LampFrame> {
         "logbook".into(),
         LampFrame {
             text: "◉".into(),
-            class: ClassField::One("mic".into()),
-            tooltip: "Mic open in Zoom".into(),
-            levels: vec![0.3, 0.7, 0.5, 0.8, 0.4],
+            class: ClassField::One("recording".into()),
+            tooltip: "Recording dictation".into(),
+            levels: vec![0.4, 0.85, 0.6, 0.9, 0.45],
             ..Default::default()
         },
     );
