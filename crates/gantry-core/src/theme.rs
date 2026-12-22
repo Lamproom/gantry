@@ -73,7 +73,7 @@ impl Palette {
                 green: "#a3be8c",
                 yellow: "#ebcb8b",
                 orange: "#d08770",
-                red: "#ea858e",
+                red: "#bf616a",
                 purple: "#b48ead",
             },
             PaletteId::Gruvbox => Self {
@@ -164,6 +164,8 @@ impl Palette {
         };
         let font = cfg.font.replace('"', "");
         let font_size = cfg.font_size.max(9);
+        let pill_min_h = (cfg.height - 2).max(20);
+        let icon_size = (font_size + 3).max(16);
         format!(
             r#"
 window.gantry-bar {{
@@ -177,15 +179,16 @@ window.gantry-bar {{
   background: {pill_bg};
   border: 1px solid {pill_border};
   border-radius: {radius}px;
-  padding: 0 5px;
+  min-height: {pill_min_h}px;
+  padding: 0 6px;
 }}
 
 .gantry-mod {{
   background: transparent;
   border: none;
   border-radius: 7px;
-  padding: 0 6px;
-  margin: 3px 0;
+  padding: 0 7px;
+  margin: 2px 0;
   min-height: 0;
   min-width: 0;
   color: {fg};
@@ -196,32 +199,12 @@ window.gantry-bar {{
   background: {hover_bg};
 }}
 
-.gantry-ws {{
-  background: transparent;
-  border: none;
-  border-radius: 7px;
-  padding: 0 7px;
-  margin: 3px 1px;
-  min-height: 0;
-  min-width: 0;
-  color: {fg};
-  box-shadow: none;
+.gantry-icon {{
+  font-size: {icon_size}px;
 }}
 
-.gantry-ws:hover {{
-  background: {hover_bg};
-}}
-
-.gantry-ws.active {{
-  background: {hover_bg};
-  color: {bright};
-  font-weight: 600;
-}}
-
-.gantry-ws.urgent {{
-  background: {red};
-  color: {well_bg};
-  font-weight: 600;
+.gantry-art {{
+  border-radius: 5px;
 }}
 
 .gantry-window {{
@@ -331,6 +314,8 @@ progressbar.gantry-peek-bar progress {{
             fg = self.fg,
             font = font,
             font_size = font_size,
+            pill_min_h = pill_min_h,
+            icon_size = icon_size,
             pill_bg = pill_bg,
             pill_border = pill_border,
             radius = radius,

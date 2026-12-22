@@ -3,7 +3,7 @@
 //! Friends toggle/menu (retiring `tray-activate.py`, `steam-friends.sh`, and
 //! `steam-menu.xml`).
 
-use gantry_core::config::TrayConfig;
+use gantry_core::config::{BarPosition, TrayConfig};
 use gantry_core::workspace::{parse_hypr_clients, parse_hypr_monitors};
 use gtk::{gdk, glib, prelude::*};
 use std::collections::BTreeMap;
@@ -847,6 +847,7 @@ pub fn build_tray_pill(
     snapshot: &TraySnapshot,
     cfg: &TrayConfig,
     handle: &TrayHandle,
+    position: BarPosition,
 ) -> Option<gtk::Box> {
     let visible_items: Vec<&TrayItem> = snapshot
         .items
@@ -861,7 +862,10 @@ pub fn build_tray_pill(
 
     let pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     pill.add_css_class("gantry-pill");
-    pill.set_valign(gtk::Align::Center);
+    pill.set_valign(match position {
+        BarPosition::Top => gtk::Align::Start,
+        BarPosition::Bottom => gtk::Align::End,
+    });
 
     if cfg.steam_friends && snapshot.steam_running {
         let btn = gtk::Button::with_label("");

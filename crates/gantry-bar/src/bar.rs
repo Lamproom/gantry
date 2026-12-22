@@ -57,7 +57,7 @@ struct SurfaceSlot {
     monitor_size: (f64, f64),
     reserved: [f64; 4],
     window: gtk::ApplicationWindow,
-    root_box: gtk::CenterBox,
+    root_box: gtk::Box,
     anim: AnimClock,
     prev_x: HashMap<String, f64>,
     pill_widgets: HashMap<String, gtk::Widget>,
@@ -406,6 +406,76 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
     }
 }
 
+fn edge_align(pos: BarPosition) -> gtk::Align {
+    match pos {
+        BarPosition::Top => gtk::Align::Start,
+        BarPosition::Bottom => gtk::Align::End,
+    }
+}
+
+fn slot_reserved(cfg: &Config) -> [f64; 4] {
+    match cfg.position {
+        BarPosition::Top => [0.0, (cfg.height + cfg.margins[0]) as f64, 0.0, 0.0],
+        BarPosition::Bottom => [0.0, 0.0, 0.0, (cfg.height + cfg.margins[2]) as f64],
+    }
+}
+
+fn apply_layer_geometry(window: &gtk::ApplicationWindow, cfg: &Config) {
+    window.set_anchor(LsEdge::Left, true);
+    window.set_anchor(LsEdge::Right, true);
+    window.set_anchor(LsEdge::Top, cfg.position == BarPosition::Top);
+    window.set_anchor(LsEdge::Bottom, cfg.position == BarPosition::Bottom);
+    window.set_margin(LsEdge::Top, cfg.margins[0]);
+    window.set_margin(LsEdge::Right, cfg.margins[1]);
+    window.set_margin(LsEdge::Bottom, cfg.margins[2]);
+    window.set_margin(LsEdge::Left, cfg.margins[3]);
+    window.set_default_size(0, cfg.height);
+    window.set_exclusive_zone(cfg.height + cfg.edge_margin().round() as i32);
+}
+
+fn make_pill(cfg: &Config, spacing: i32) -> gtk::Box {
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, spacing);
+    pill.add_css_class("gantry-pill");
+    pill.set_valign(edge_align(cfg.position));
+    pill
+}
+
+fn clear_box(b: &gtk::Box) {
+    while let Some(child) = b.first_child() {
+        b.remove(&child);
+    }
+}
+
+fn populate_root_box(
+    root_box: &gtk::Box,
+    start: &gtk::Box,
+    center: Option<&gtk::Box>,
+    end: &gtk::Box,
+    pos: BarPosition,
+) {
+    clear_box(root_box);
+    let align = edge_align(pos);
+    root_box.set_valign(align);
+    if let Some(c) = center {
+        let cb = gtk::CenterBox::new();
+        cb.set_hexpand(true);
+        cb.set_valign(align);
+        cb.set_shrink_center_last(true);
+        cb.set_start_widget(Some(start));
+        cb.set_center_widget(Some(c));
+        cb.set_end_widget(Some(end));
+        root_box.append(&cb);
+    } else {
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        spacer.set_halign(gtk::Align::Fill);
+        spacer.set_width_request(0);
+        root_box.append(start);
+        root_box.append(&spacer);
+        root_box.append(end);
+    }
+}
+
 fn apply_reload(state: &Rc<RefCell<BarState>>) {
     let Ok((mut cfg, _)) = Config::load_or_default() else {
         return;
@@ -427,6 +497,13 @@ fn apply_reload(state: &Rc<RefCell<BarState>>) {
         }
         let pal = Palette::resolve(&cfg.theme);
         st.provider.load_from_string(&pal.to_css(&cfg));
+        let reserved = slot_reserved(&cfg);
+        for s in &mut st.surfaces {
+            apply_layer_geometry(&s.window, &cfg);
+            s.root_box.set_height_request(cfg.height);
+            s.root_box.set_valign(edge_align(cfg.position));
+            s.reserved = reserved;
+        }
         st.cfg = cfg;
         st.lamps_cfg = next_lamps;
     }
@@ -467,38 +544,26 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
             .application(&app)
             .title("gantry")
             .decorated(false)
-            .resizable(false)
             .build();
         window.add_css_class("gantry-bar");
         window.init_layer_shell();
         window.set_layer(Layer::Top);
         window.set_namespace(Some("gantry"));
         window.set_monitor(Some(&mon));
-        window.set_anchor(LsEdge::Left, true);
-        window.set_anchor(LsEdge::Right, true);
-        match cfg.position {
-            BarPosition::Top => window.set_anchor(LsEdge::Top, true),
-            BarPosition::Bottom => window.set_anchor(LsEdge::Bottom, true),
-        }
-        window.set_margin(LsEdge::Top, cfg.margins[0]);
-        window.set_margin(LsEdge::Right, cfg.margins[1]);
-        window.set_margin(LsEdge::Bottom, cfg.margins[2]);
-        window.set_margin(LsEdge::Left, cfg.margins[3]);
-        window.auto_exclusive_zone_enable();
+        apply_layer_geometry(&window, &cfg);
 
-        let root_box = gtk::CenterBox::new();
+        let root_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root_box.set_hexpand(true);
         root_box.set_height_request(cfg.height);
+        root_box.set_valign(edge_align(cfg.position));
+        root_box.set_overflow(gtk::Overflow::Hidden);
         window.set_child(Some(&root_box));
         window.present();
 
         let anim = AnimClock::new();
         anim.attach(&root_box);
 
-        let reserved = match cfg.position {
-            BarPosition::Top => [0.0, (cfg.height + cfg.margins[0]) as f64, 0.0, 0.0],
-            BarPosition::Bottom => [0.0, 0.0, 0.0, (cfg.height + cfg.margins[2]) as f64],
-        };
+        let reserved = slot_reserved(&cfg);
         slots.push(SurfaceSlot {
             monitor_name: mon_name,
             monitor_size: mon_size,
@@ -696,9 +761,7 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &mut ws_view,
             &mut window_label,
         );
-        root_box.set_start_widget(Some(&start));
-        root_box.set_center_widget(center.as_ref());
-        root_box.set_end_widget(Some(&end));
+        populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
         for lw in lamp_widgets.values() {
             lw.re_register_anim();
         }
@@ -750,7 +813,7 @@ fn build_side(
     window_label_slot: &mut Option<gtk::Label>,
 ) -> gtk::Box {
     let side = gtk::Box::new(gtk::Orientation::Horizontal, cfg.spacing);
-    side.set_valign(gtk::Align::Center);
+    side.set_valign(edge_align(cfg.position));
 
     for entry in entries {
         if cfg.is_hidden_on(mon_name, entry) {
@@ -758,9 +821,7 @@ fn build_side(
         }
         if let Some(members) = cfg.resolve_group(entry) {
             let group_name = entry.strip_prefix("group:").unwrap_or(entry);
-            let pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-            pill.add_css_class("gantry-pill");
-            pill.set_valign(gtk::Align::Center);
+            let pill = make_pill(cfg, 2);
 
             let mut quiet_widgets = Vec::new();
             for member in members {
@@ -837,8 +898,7 @@ fn build_side(
                     anim.clone(),
                     Rc::new(compositor::focus_workspace),
                 );
-                let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                pill.add_css_class("gantry-pill");
+                let pill = make_pill(cfg, 0);
                 pill.append(&view.widget());
                 *ws_view_slot = Some(view);
                 pill_widgets.insert("workspaces".into(), pill.clone().upcast());
@@ -848,8 +908,7 @@ fn build_side(
                 if let Some((cls, title)) = active_window_class_title(hypr, mon_name) {
                     let rewritten = rewrite_window_title(&cls, &title);
                     if !rewritten.is_empty() {
-                        let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                        pill.add_css_class("gantry-pill");
+                        let pill = make_pill(cfg, 0);
                         let lbl = gtk::Label::new(Some(&clamp_chars(&rewritten, 52)));
                         lbl.add_css_class("gantry-window");
                         pill.append(&lbl);
@@ -860,7 +919,7 @@ fn build_side(
             }
             "tray" => {
                 if let Some(handle) = tray_handle
-                    && let Some(pill) = build_tray_pill(tray_snap, &cfg.tray, handle)
+                    && let Some(pill) = build_tray_pill(tray_snap, &cfg.tray, handle, cfg.position)
                 {
                     pill_widgets.insert("tray".into(), pill.clone().upcast());
                     side.append(&pill);
@@ -874,8 +933,7 @@ fn build_side(
                 if frame.is_some_and(LampFrame::is_hidden) {
                     continue;
                 }
-                let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                pill.add_css_class("gantry-pill");
+                let pill = make_pill(cfg, 0);
                 let lw = build_lamp_widget(
                     state, id, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
                 );
@@ -894,8 +952,7 @@ fn build_side(
 
     let editing = state.borrow().editing;
     if editing {
-        let edit_pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        edit_pill.add_css_class("gantry-pill");
+        let edit_pill = make_pill(cfg, 4);
         let lbl = gtk::Label::new(Some("EDIT"));
         lbl.add_css_class("gantry-edit-badge");
         let save_b = gtk::Button::with_label("Save");
