@@ -83,4 +83,29 @@ mod tests {
         assert_eq!(top.edge, Edge::Top);
         assert_eq!(top.y, 23.0);
     }
+
+    #[test]
+    fn accounts_for_left_margin_and_dynamic_surface_height() {
+        let left_margin = 6.0;
+        let live_h = 56.0;
+        let edge_margin = 6.0;
+        let reserved = [0.0, 0.0, 0.0, live_h + edge_margin];
+        let rect = WidgetRect {
+            x: 1800.0 + left_margin,
+            y: 22.0,
+            width: 40.0,
+            height: 30.0,
+        };
+        let a = build_anchor(
+            Some("DP-2".into()),
+            BarPosition::Bottom,
+            edge_margin,
+            rect,
+            (2560.0, 1440.0),
+            reserved,
+        );
+        assert_eq!(a.x, 1826.0);
+        assert_eq!(a.y, 1415.0);
+        assert_eq!(a.reserved, [0.0, 0.0, 0.0, 62.0]);
+    }
 }

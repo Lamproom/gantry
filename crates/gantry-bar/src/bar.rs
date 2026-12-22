@@ -63,6 +63,7 @@ struct SurfaceSlot {
     prev_x: HashMap<String, f64>,
     pill_widgets: HashMap<String, gtk::Widget>,
     lamp_widgets: HashMap<String, LampWidget>,
+    quiet_controls: Vec<(gtk::Revealer, gtk::Button)>,
     ws_view: Option<WorkspaceView>,
     window_label: Option<gtk::Label>,
     structure_key: String,
@@ -393,6 +394,9 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
             let mut st = state.borrow_mut();
             st.supervisor.take();
             for s in st.surfaces.drain(..) {
+                for lw in s.lamp_widgets.values() {
+                    lw.dispose();
+                }
                 s.anim.detach();
                 s.window.close();
             }
@@ -515,6 +519,9 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
     {
         let mut st = state.borrow_mut();
         for s in st.surfaces.drain(..) {
+            for lw in s.lamp_widgets.values() {
+                lw.dispose();
+            }
             s.anim.detach();
             s.window.close();
         }
@@ -575,6 +582,7 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
             prev_x: HashMap::new(),
             pill_widgets: HashMap::new(),
             lamp_widgets: HashMap::new(),
+            quiet_controls: Vec::new(),
             ws_view: None,
             window_label: None,
             structure_key: String::new(),
@@ -697,10 +705,12 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
                     captured_x.insert(k.clone(), b.x() as f64);
                 }
             }
+            for lw in s.lamp_widgets.values() {
+                lw.dispose();
+            }
             (
                 s.monitor_name.clone(),
                 s.monitor_size,
-                s.reserved,
                 s.window.clone(),
                 s.root_box.clone(),
                 s.anim.clone(),
@@ -711,10 +721,11 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
     drop(st);
 
     let mut next_data = Vec::with_capacity(surfaces.len());
-    for (mon_name, mon_size, reserved, window, root_box, anim, prev_x) in surfaces {
+    for (mon_name, mon_size, window, root_box, anim, prev_x) in surfaces {
         anim.clear_targets();
         let mut pill_widgets = HashMap::new();
         let mut lamp_widgets = HashMap::new();
+        let mut quiet_controls = Vec::new();
         let mut ws_view = None;
         let mut window_label = None;
         let start = build_side(
@@ -729,11 +740,11 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &cfg.layout.left,
             &mon_name,
             mon_size,
-            reserved,
             &window,
             &anim,
             &mut pill_widgets,
             &mut lamp_widgets,
+            &mut quiet_controls,
             &mut ws_view,
             &mut window_label,
         );
@@ -752,11 +763,11 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
                 &cfg.layout.center,
                 &mon_name,
                 mon_size,
-                reserved,
                 &window,
                 &anim,
                 &mut pill_widgets,
                 &mut lamp_widgets,
+                &mut quiet_controls,
                 &mut ws_view,
                 &mut window_label,
             ))
@@ -773,11 +784,11 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &cfg.layout.right,
             &mon_name,
             mon_size,
-            reserved,
             &window,
             &anim,
             &mut pill_widgets,
             &mut lamp_widgets,
+            &mut quiet_controls,
             &mut ws_view,
             &mut window_label,
         );
@@ -796,16 +807,18 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             prev_x,
             pill_widgets,
             lamp_widgets,
+            quiet_controls,
             ws_view,
             window_label,
             key,
         ));
     }
     let mut st = state.borrow_mut();
-    for (slot, (px, pw, lw, wv, wl, key)) in st.surfaces.iter_mut().zip(next_data) {
+    for (slot, (px, pw, lw, qc, wv, wl, key)) in st.surfaces.iter_mut().zip(next_data) {
         slot.prev_x = px;
         slot.pill_widgets = pw;
         slot.lamp_widgets = lw;
+        slot.quiet_controls = qc;
         slot.ws_view = wv;
         slot.window_label = wl;
         slot.structure_key = key;
@@ -825,11 +838,11 @@ fn build_side(
     entries: &[String],
     mon_name: &str,
     mon_size: (f64, f64),
-    reserved: [f64; 4],
     window: &gtk::ApplicationWindow,
     anim: &AnimClock,
     pill_widgets: &mut HashMap<String, gtk::Widget>,
     lamp_widgets: &mut HashMap<String, LampWidget>,
+    quiet_controls: &mut Vec<(gtk::Revealer, gtk::Button)>,
     ws_view_slot: &mut Option<WorkspaceView>,
     window_label_slot: &mut Option<gtk::Label>,
 ) -> gtk::Box {
@@ -856,7 +869,7 @@ fn build_side(
                 let is_quiet_slot = lcfg.quiet_in.as_deref() == Some(group_name)
                     && frame.is_none_or(|f| f.is_quiet(&lcfg.quiet_classes));
                 let lw = build_lamp_widget(
-                    state, member, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
+                    state, member, lcfg, frame, cfg, mon_name, mon_size, window, anim,
                 );
                 let w = lw.widget();
                 lamp_widgets.insert(member.clone(), lw);
@@ -885,17 +898,19 @@ fn build_side(
                 handle.add_css_class("gantry-icon");
                 handle.set_tooltip_text(Some("Quiet lamps"));
                 let st_click = Rc::clone(state);
-                let rev_click = revealer.clone();
-                let btn_click = handle.clone();
                 handle.connect_clicked(move |_| {
-                    let next_open = {
-                        let mut st = st_click.borrow_mut();
-                        st.quiet_open = !st.quiet_open;
-                        st.quiet_open
-                    };
-                    rev_click.set_reveal_child(next_open);
-                    btn_click.set_label(if next_open { "\u{f054}" } else { "\u{f053}" });
+                    let mut st = st_click.borrow_mut();
+                    let next_open = !st.quiet_open;
+                    st.quiet_open = next_open;
+                    let label = if next_open { "\u{f054}" } else { "\u{f053}" };
+                    for s in &st.surfaces {
+                        for (rev, btn) in &s.quiet_controls {
+                            rev.set_reveal_child(next_open);
+                            btn.set_label(label);
+                        }
+                    }
                 });
+                quiet_controls.push((revealer.clone(), handle.clone()));
                 pill.append(&handle);
                 pill.append(&revealer);
             }
@@ -964,14 +979,10 @@ fn build_side(
                 }
                 let pill = make_pill(cfg, 0);
                 let lw = build_lamp_widget(
-                    state, id, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
+                    state, id, lcfg, frame, cfg, mon_name, mon_size, window, anim,
                 );
                 let w = lw.widget();
                 lamp_widgets.insert(id.to_owned(), lw);
-                let nudge = anim.nudge_offset(id);
-                if nudge.abs() > 0.05 {
-                    w.set_margin_top(nudge.round() as i32);
-                }
                 pill_widgets.insert(id.to_owned(), pill.clone().upcast());
                 pill.append(&w);
                 side.append(&pill);
@@ -1142,7 +1153,6 @@ fn build_lamp_widget(
     cfg: &Config,
     mon_name: &str,
     mon_size: (f64, f64),
-    reserved: [f64; 4],
     window: &gtk::ApplicationWindow,
     anim: &AnimClock,
 ) -> LampWidget {
@@ -1164,22 +1174,36 @@ fn build_lamp_widget(
         let mname = mon_name.to_owned();
         let pos = cfg.position;
         let inset = cfg.edge_margin();
+        let left_margin = cfg.margins[3] as f64;
+        let cfg_h = cfg.height;
         move || {
+            let live_h = win.height().max(cfg_h) as f64;
+            let live_reserved = match pos {
+                BarPosition::Top => [0.0, live_h + inset, 0.0, 0.0],
+                BarPosition::Bottom => [0.0, 0.0, 0.0, live_h + inset],
+            };
             let rect = w
                 .compute_bounds(&win)
                 .map(|b| WidgetRect {
-                    x: b.x() as f64,
+                    x: b.x() as f64 + left_margin,
                     y: b.y() as f64,
                     width: b.width() as f64,
                     height: b.height() as f64,
                 })
                 .unwrap_or(WidgetRect {
-                    x: 0.0,
+                    x: left_margin,
                     y: 0.0,
                     width: w.width() as f64,
                     height: w.height() as f64,
                 });
-            build_anchor(Some(mname.clone()), pos, inset, rect, mon_size, reserved)
+            build_anchor(
+                Some(mname.clone()),
+                pos,
+                inset,
+                rect,
+                mon_size,
+                live_reserved,
+            )
         }
     };
 
@@ -1391,10 +1415,10 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     root.set_height_request(cfg.height);
 
     let mon_size = (1440.0, 720.0);
-    let reserved = [0.0, 0.0, 0.0, (cfg.height + 12) as f64];
     let shoot_anim = AnimClock::new();
     let mut shoot_widgets = HashMap::new();
     let mut shoot_lamps = HashMap::new();
+    let mut shoot_quiet = Vec::new();
     let mut shoot_ws = None;
     let mut shoot_wl = None;
     let shoot_tray = TraySnapshot {
@@ -1413,11 +1437,11 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &cfg.layout.left,
         "DP-3",
         mon_size,
-        reserved,
         &window,
         &shoot_anim,
         &mut shoot_widgets,
         &mut shoot_lamps,
+        &mut shoot_quiet,
         &mut shoot_ws,
         &mut shoot_wl,
     );
@@ -1433,11 +1457,11 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &cfg.layout.right,
         "DP-3",
         mon_size,
-        reserved,
         &window,
         &shoot_anim,
         &mut shoot_widgets,
         &mut shoot_lamps,
+        &mut shoot_quiet,
         &mut shoot_ws,
         &mut shoot_wl,
     );

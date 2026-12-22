@@ -20,14 +20,30 @@ struct PeekData {
     frame: Option<LampFrame>,
 }
 
+#[derive(Clone)]
+pub struct PeekHandle {
+    update: Rc<dyn Fn(Option<LampFrame>)>,
+    dispose: Rc<dyn Fn()>,
+}
+
+impl PeekHandle {
+    pub fn update(&self, frame: Option<LampFrame>) {
+        (self.update)(frame);
+    }
+
+    pub fn dispose(&self) {
+        (self.dispose)();
+    }
+}
+
 /// Attaches a live non-focus-stealing hover-peek popover to `btn`.
-/// Returns an updater closure called whenever the lamp receives a new frame.
+/// Returns a [`PeekHandle`] used to refresh live frames and unparent the popover on teardown.
 pub fn attach_hover_peek(
     btn: &gtk::Button,
     id: String,
     lcfg: LampConfig,
     initial_frame: Option<LampFrame>,
-) -> Rc<dyn Fn(Option<LampFrame>)> {
+) -> PeekHandle {
     // Disable default GTK plain tooltip once hover-peek takes over.
     btn.set_has_tooltip(false);
 
@@ -107,14 +123,34 @@ pub fn attach_hover_peek(
         btn.add_controller(click);
     }
 
+    let pop_dispose = popover.clone();
+    let timer_dispose = Rc::clone(&timer);
+    let hovered_dispose = Rc::clone(&hovered);
+    let dispose: Rc<dyn Fn()> = Rc::new(move || {
+        hovered_dispose.set(false);
+        if let Some(id) = timer_dispose.borrow_mut().take() {
+            id.remove();
+        }
+        if pop_dispose.parent().is_some() {
+            pop_dispose.popdown();
+            pop_dispose.unparent();
+        }
+    });
+    let dispose_destroy = Rc::clone(&dispose);
+    btn.connect_destroy(move |_| {
+        dispose_destroy();
+    });
+
     let pop_upd = popover.clone();
     let data_upd = Rc::clone(&data);
-    Rc::new(move |frame| {
+    let update: Rc<dyn Fn(Option<LampFrame>)> = Rc::new(move |frame| {
         data_upd.borrow_mut().frame = frame;
         if pop_upd.is_visible() {
             rebuild_peek_contents(&pop_upd, &data_upd.borrow());
         }
-    })
+    });
+
+    PeekHandle { update, dispose }
 }
 
 fn rebuild_peek_contents(pop: &gtk::Popover, data: &PeekData) {

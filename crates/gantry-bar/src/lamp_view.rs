@@ -7,7 +7,7 @@
 //! and overlays Fresnel urgency bloom + continuous progress underlines.
 
 use crate::anim::AnimClock;
-use crate::peek::attach_hover_peek;
+use crate::peek::{PeekHandle, attach_hover_peek};
 use gantry_core::config::{LampConfig, LampStyle};
 use gantry_core::protocol::{LampFrame, LampTone};
 use gantry_core::theme::Palette;
@@ -37,7 +37,7 @@ pub struct LampWidget {
     chrome: gtk::DrawingArea,
     state: Rc<RefCell<LampViewState>>,
     cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>>,
-    peek_updater: Rc<dyn Fn(Option<LampFrame>)>,
+    peek: PeekHandle,
     anim: AnimClock,
 }
 
@@ -92,7 +92,7 @@ impl LampWidget {
         overlay.set_child(Some(&btn));
         overlay.add_overlay(&chrome);
 
-        let peek_updater = attach_hover_peek(&btn, id.clone(), lcfg.clone(), frame.clone());
+        let peek = attach_hover_peek(&btn, id.clone(), lcfg.clone(), frame.clone());
         let state = Rc::new(RefCell::new(LampViewState {
             id,
             lcfg,
@@ -114,7 +114,7 @@ impl LampWidget {
             chrome,
             state,
             cached_art,
-            peek_updater,
+            peek,
             anim,
         };
 
@@ -163,7 +163,7 @@ impl LampWidget {
         style: LampStyle,
         bar_height: i32,
     ) {
-        (self.peek_updater)(frame.clone());
+        self.peek.update(frame.clone());
         {
             let mut st = self.state.borrow_mut();
             st.frame = frame;
@@ -204,6 +204,10 @@ impl LampWidget {
         }
     }
 
+    pub fn dispose(&self) {
+        self.peek.dispose();
+    }
+
     pub fn re_register_anim(&self) {
         self.anim.register_target(&self.canvas);
         self.anim.register_target(&self.chrome);
@@ -229,16 +233,6 @@ impl LampWidget {
             self.btn.remove_css_class(cls);
         }
         let tone = frame.as_ref().map_or(LampTone::Dim, |f| f.tone_for(&id));
-        if let Some(f) = &frame {
-            if !f.tooltip.is_empty() {
-                self.btn
-                    .set_tooltip_text(Some(&LampFrame::strip_pango(&f.tooltip)));
-            }
-        } else if let Some(tt) = &lcfg.tooltip {
-            self.btn.set_tooltip_text(Some(tt));
-        } else {
-            self.btn.set_tooltip_text(Some(&id));
-        }
 
         // Cover art handling (Tannoy): fixed-size rounded Cairo surface, never intrinsic GtkPicture size.
         let art_px = (self.state.borrow().bar_height - 10).clamp(20, 30);
