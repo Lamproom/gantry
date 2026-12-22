@@ -647,7 +647,15 @@ fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
                 );
             }
             if let Some(ws) = &s.ws_view {
-                ws.update(st.cfg.workspaces.style, &palette, &st.hypr, &overlays);
+                ws.update(
+                    st.cfg.workspaces.style,
+                    &palette,
+                    &st.cfg.font,
+                    st.cfg.workspaces.show_window_icons,
+                    st.cfg.height,
+                    &st.hypr,
+                    &overlays,
+                );
             }
             if let Some(lbl) = &s.window_label
                 && let Some((cls, title)) = active_window_class_title(&st.hypr, &s.monitor_name)
@@ -908,6 +916,9 @@ fn build_side(
                     cfg.workspaces.style,
                     cfg.workspaces.ignore_workspaces.clone(),
                     palette,
+                    cfg.font.clone(),
+                    cfg.workspaces.show_window_icons,
+                    cfg.height,
                     hypr.clone(),
                     overlays,
                     anim.clone(),

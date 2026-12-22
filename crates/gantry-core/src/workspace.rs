@@ -802,10 +802,11 @@ pub fn parse_hypr_clients(json: &str) -> Result<Vec<ClientInfo>> {
 }
 
 /// Computes normalized scrolling-tape columns for `workspace_id` on a monitor
-/// of width `monitor_w`.
+/// starting at `monitor_x` with width `monitor_w`.
 pub fn compute_tape_columns(
     clients: &[ClientInfo],
     workspace_id: i64,
+    monitor_x: f64,
     monitor_w: f64,
 ) -> Vec<TapeColumn> {
     let denom = monitor_w.max(1.0);
@@ -813,7 +814,7 @@ pub fn compute_tape_columns(
         .iter()
         .filter(|c| c.workspace_id == workspace_id && !c.floating)
         .map(|c| {
-            let offset_ratio = c.x / denom;
+            let offset_ratio = (c.x - monitor_x) / denom;
             let width_ratio = (c.width / denom).clamp(0.08, 1.5);
             let in_viewport = offset_ratio < 1.0 && (offset_ratio + width_ratio) > 0.0;
             TapeColumn {
@@ -849,13 +850,30 @@ mod tests {
         assert!(ws[0].active);
         assert_eq!(ws[0].tiled_layout, "scrolling");
 
-        let cols = compute_tape_columns(&clients, 4, mons[0].width);
+        let cols = compute_tape_columns(&clients, 4, mons[0].x, mons[0].width);
         assert_eq!(cols.len(), 3);
         assert_eq!(cols[0].shape, AppShape::Agent);
         assert!(cols[0].in_viewport);
         assert!(cols[1].in_viewport);
         assert!(!cols[2].in_viewport);
         assert!((cols[2].width_ratio - 0.333).abs() < 0.01);
+    }
+
+    #[test]
+    fn normalizes_tape_columns_on_secondary_monitor_offset() {
+        let mon_json = r#"[{"name":"DP-2","x":2560,"y":0,"width":2560,"height":1440,"scale":1.0,"reserved":[0,0,0,44],"activeWorkspace":{"id":8},"focused":false}]"#;
+        let cl_json = r#"[
+            {"address":"0x10","workspace":{"id":8},"monitor":1,"class":"kitty","title":"sh","at":[2560,0],"size":[1280,1396],"floating":false,"visible":true,"mapped":true},
+            {"address":"0x11","workspace":{"id":8},"monitor":1,"class":"google-chrome","title":"web","at":[5120,0],"size":[1280,1396],"floating":false,"visible":false,"mapped":true}
+        ]"#;
+        let mons = parse_hypr_monitors(mon_json).unwrap();
+        let clients = parse_hypr_clients(cl_json).unwrap();
+        let cols = compute_tape_columns(&clients, 8, mons[0].x, mons[0].width);
+        assert_eq!(cols.len(), 2);
+        assert!((cols[0].offset_ratio - 0.0).abs() < 0.001);
+        assert!(cols[0].in_viewport);
+        assert!((cols[1].offset_ratio - 1.0).abs() < 0.001);
+        assert!(!cols[1].in_viewport);
     }
 
     #[test]

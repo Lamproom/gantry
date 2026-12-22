@@ -28,6 +28,9 @@ struct WsViewState {
     style: WorkspaceStyle,
     ignore: Vec<String>,
     palette: Palette,
+    font: String,
+    show_window_icons: bool,
+    bar_height: i32,
     snapshot: WorkspaceSnapshot,
     overlays: WorkspaceOverlays,
     hit_rects: Vec<(f64, f64, i64)>,
@@ -48,13 +51,16 @@ impl WorkspaceView {
         style: WorkspaceStyle,
         ignore: Vec<String>,
         palette: Palette,
+        font: String,
+        show_window_icons: bool,
+        bar_height: i32,
         snapshot: WorkspaceSnapshot,
         overlays: WorkspaceOverlays,
         anim: AnimClock,
         on_focus: Rc<dyn Fn(i64)>,
     ) -> Self {
         let area = gtk::DrawingArea::new();
-        area.set_content_height(26);
+        area.set_content_height((bar_height - 6).clamp(24, 34));
         area.set_valign(gtk::Align::Center);
         area.add_css_class("gantry-ws-canvas");
 
@@ -63,6 +69,9 @@ impl WorkspaceView {
             style,
             ignore,
             palette,
+            font,
+            show_window_icons,
+            bar_height,
             snapshot,
             overlays,
             hit_rects: Vec::new(),
@@ -132,10 +141,14 @@ impl WorkspaceView {
         self.area.clone().upcast()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &self,
         style: WorkspaceStyle,
         palette: &Palette,
+        font: &str,
+        show_window_icons: bool,
+        bar_height: i32,
         snapshot: &WorkspaceSnapshot,
         overlays: &WorkspaceOverlays,
     ) {
@@ -143,13 +156,26 @@ impl WorkspaceView {
             let mut st = self.state.borrow_mut();
             st.style = style;
             st.palette = palette.clone();
+            st.font = font.to_owned();
+            st.show_window_icons = show_window_icons;
+            st.bar_height = bar_height;
             st.snapshot = snapshot.clone();
             st.overlays = overlays.clone();
         }
+        self.area.set_content_height((bar_height - 6).clamp(24, 34));
         let w = compute_total_width(&self.state.borrow());
         self.area.set_content_width(w.ceil() as i32);
         self.area.queue_draw();
     }
+}
+
+fn monitor_bounds(snap: &WorkspaceSnapshot, mon_name: &str) -> (f64, f64, f64, f64) {
+    snap.monitors
+        .iter()
+        .find(|m| m.name == mon_name)
+        .map_or((0.0, 0.0, 2560.0, 1440.0), |m| {
+            (m.x, m.y, m.width, m.height)
+        })
 }
 
 fn visible_workspaces<'a>(
@@ -170,6 +196,7 @@ fn visible_workspaces<'a>(
 fn slot_width(
     ws: &WorkspaceInfo,
     snap: &WorkspaceSnapshot,
+    mon_x: f64,
     mon_w: f64,
     style: WorkspaceStyle,
 ) -> f64 {
@@ -179,34 +206,42 @@ fn slot_width(
         .filter(|c| c.workspace_id == ws.id)
         .count()
         .max(ws.windows);
+    let num_w = if ws.id >= 10 { 26.0 } else { 18.0 };
     match style {
         WorkspaceStyle::Tape => {
-            let cols = compute_tape_columns(&snap.clients, ws.id, mon_w);
+            let cols = compute_tape_columns(&snap.clients, ws.id, mon_x, mon_w);
             let tape_w = if cols.is_empty() {
-                (count.min(4) as f64) * 10.0
+                (count.min(4) as f64) * 11.0
             } else {
                 cols.iter()
-                    .map(|c| (c.width_ratio * 24.0).clamp(8.0, 26.0))
+                    .take(4)
+                    .map(|c| (c.width_ratio * 28.0).clamp(10.0, 30.0))
                     .sum::<f64>()
-                    + (cols.len().saturating_sub(1) as f64) * 2.0
+                    + (cols.len().min(4).saturating_sub(1) as f64) * 2.5
             };
-            (22.0 + tape_w).clamp(24.0, 96.0)
+            (num_w + 8.0 + tape_w).clamp(num_w + 8.0, 148.0)
         }
-        WorkspaceStyle::Rail => (22.0 + (count.min(5) as f64) * 6.0).clamp(24.0, 56.0),
-        WorkspaceStyle::Shapes => (22.0 + (count.min(5) as f64) * 11.0).clamp(24.0, 82.0),
+        WorkspaceStyle::Rail => (num_w + 4.0 + (count.min(5) as f64) * 6.5).clamp(26.0, 62.0),
+        WorkspaceStyle::Shapes => (num_w + 6.0 + (count.min(5) as f64) * 12.0).clamp(26.0, 92.0),
         WorkspaceStyle::Blueprint => {
             if count == 0 {
-                22.0
+                num_w + 8.0
             } else {
-                44.0
+                50.0
             }
         }
-        WorkspaceStyle::Heat => 22.0,
+        WorkspaceStyle::Heat => {
+            if ws.id >= 10 {
+                28.0
+            } else {
+                24.0
+            }
+        }
         WorkspaceStyle::Text => {
             if count > 0 {
-                32.0
+                num_w + 18.0
             } else {
-                22.0
+                num_w + 8.0
             }
         }
     }
@@ -215,20 +250,15 @@ fn slot_width(
 fn compute_total_width(st: &WsViewState) -> f64 {
     let list = visible_workspaces(&st.snapshot, &st.mon_name, &st.ignore);
     if list.is_empty() {
-        return 26.0;
+        return 28.0;
     }
-    let mon_w = st
-        .snapshot
-        .monitors
-        .iter()
-        .find(|m| m.name == st.mon_name)
-        .map_or(2560.0, |m| m.width);
+    let (mon_x, _, mon_w, _) = monitor_bounds(&st.snapshot, &st.mon_name);
     let mut total = 4.0;
     for (idx, ws) in list.iter().enumerate() {
         if ws.id == 10 && idx > 0 {
             total += 9.0; // WS 10 agent playpen siding separator
         }
-        total += slot_width(ws, &st.snapshot, mon_w, st.style);
+        total += slot_width(ws, &st.snapshot, mon_x, mon_w, st.style);
         if idx + 1 < list.len() {
             total += 3.0;
         }
@@ -252,19 +282,10 @@ fn draw_workspaces(
     if list.is_empty() {
         return;
     }
-    let mon_w = st
-        .snapshot
-        .monitors
-        .iter()
-        .find(|m| m.name == st.mon_name)
-        .map_or(2560.0, |m| m.width);
-    let mon_h = st
-        .snapshot
-        .monitors
-        .iter()
-        .find(|m| m.name == st.mon_name)
-        .map_or(1440.0, |m| m.height);
+    let (mon_x, mon_y, mon_w, mon_h) = monitor_bounds(&st.snapshot, &st.mon_name);
     let pal = st.palette.clone();
+    let font = st.font.clone();
+    let show_icons = st.show_window_icons;
     let style = st.style;
 
     // Layout slots and locate active focus target.
@@ -284,7 +305,7 @@ fn draw_workspaces(
             cr.set_dash(&[], 0.0);
             x += 9.0;
         }
-        let sw = slot_width(&ws, &st.snapshot, mon_w, style);
+        let sw = slot_width(&ws, &st.snapshot, mon_x, mon_w, style);
         if ws.active {
             active_target = Some((x, sw));
         }
@@ -302,8 +323,8 @@ fn draw_workspaces(
         rounded_rect(cr, fx, 2.0, fw, height - 4.0, 7.0);
         set_hex(cr, pal.hover_bg, 0.92);
         let _ = cr.fill_preserve();
-        set_hex(cr, pal.frost, 0.42);
-        cr.set_line_width(1.0);
+        set_hex(cr, pal.frost, 0.55);
+        cr.set_line_width(1.2);
         let _ = cr.stroke();
     }
 
@@ -327,6 +348,10 @@ fn draw_workspaces(
             .filter(|c| c.workspace_id == ws.id)
             .collect();
 
+        let _ = cr.save();
+        cr.rectangle(*sx, 0.0, *sw, height);
+        cr.clip();
+
         if ws.urgent {
             rounded_rect(cr, *sx, 2.0, *sw, height - 4.0, 7.0);
             set_hex(cr, pal.red, 0.85);
@@ -334,22 +359,26 @@ fn draw_workspaces(
         }
 
         match style {
-            WorkspaceStyle::Tape => draw_tape_slot(cr, *sx, *sw, height, ws, &clients, mon_w, &pal),
+            WorkspaceStyle::Tape => draw_tape_slot(
+                cr, *sx, *sw, height, ws, &clients, mon_x, mon_w, show_icons, &font, &pal,
+            ),
             WorkspaceStyle::Rail => draw_rail_slot(cr, *sx, *sw, height, ws, &clients, &pal),
-            WorkspaceStyle::Shapes => draw_shapes_slot(cr, *sx, *sw, height, ws, &clients, &pal),
-            WorkspaceStyle::Blueprint => {
-                draw_blueprint_slot(cr, *sx, *sw, height, ws, &clients, mon_w, mon_h, &pal)
+            WorkspaceStyle::Shapes => {
+                draw_shapes_slot(cr, *sx, *sw, height, ws, &clients, &font, &pal)
             }
+            WorkspaceStyle::Blueprint => draw_blueprint_slot(
+                cr, *sx, *sw, height, ws, &clients, mon_x, mon_y, mon_w, mon_h, &font, &pal,
+            ),
             WorkspaceStyle::Heat => {
                 let hval = st.snapshot.heat.get(&ws.id).copied().unwrap_or(0.0);
-                draw_heat_slot(cr, *sx, *sw, height, ws, hval, &pal);
+                draw_heat_slot(cr, *sx, *sw, height, ws, hval, &font, &pal);
             }
-            WorkspaceStyle::Text => draw_text_slot(cr, *sx, *sw, height, ws, &pal),
+            WorkspaceStyle::Text => draw_text_slot(cr, *sx, *sw, height, ws, &font, &pal),
         }
 
         // Cross-lamp overlay pip: Points muted workspace (amber).
         if st.overlays.muted_workspaces.contains(&ws.id) {
-            cr.arc(*sx + *sw - 3.5, 5.5, 2.2, 0.0, 2.0 * PI);
+            cr.arc(*sx + *sw - 4.0, 5.0, 2.2, 0.0, 2.0 * PI);
             set_hex(cr, pal.yellow, 1.0);
             let _ = cr.fill();
         }
@@ -357,14 +386,27 @@ fn draw_workspaces(
         if ws.active
             && let Some(rec) = st.overlays.mic_recording
         {
-            cr.arc(*sx + *sw - 3.5, height - 5.5, 2.2, 0.0, 2.0 * PI);
+            cr.arc(*sx + *sw - 4.0, height - 5.0, 2.2, 0.0, 2.0 * PI);
             set_hex(cr, if rec { pal.red } else { pal.frost }, 1.0);
             let _ = cr.fill();
         }
+
+        let _ = cr.restore();
     }
 }
 
-fn draw_ws_num(cr: &cairo::Context, x: f64, h: f64, ws: &WorkspaceInfo, pal: &Palette) {
+fn draw_centered_text(cr: &cairo::Context, x: f64, h: f64, text: &str, font: &str, size: f64) {
+    cr.select_font_face(font, cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    cr.set_font_size(size);
+    let ty = match cr.text_extents(text) {
+        Ok(ext) => h * 0.5 - (ext.y_bearing() + ext.height() * 0.5),
+        Err(_) => h * 0.5 + size * 0.35,
+    };
+    cr.move_to(x, ty);
+    let _ = cr.show_text(text);
+}
+
+fn draw_ws_num(cr: &cairo::Context, x: f64, h: f64, ws: &WorkspaceInfo, font: &str, pal: &Palette) {
     let color = if ws.urgent {
         pal.well_bg
     } else if ws.active {
@@ -373,14 +415,7 @@ fn draw_ws_num(cr: &cairo::Context, x: f64, h: f64, ws: &WorkspaceInfo, pal: &Pa
         pal.dim
     };
     set_hex(cr, color, if ws.active || ws.urgent { 1.0 } else { 0.85 });
-    cr.select_font_face(
-        "monospace",
-        cairo::FontSlant::Normal,
-        cairo::FontWeight::Bold,
-    );
-    cr.set_font_size(10.5);
-    cr.move_to(x, h * 0.5 + 3.8);
-    let _ = cr.show_text(&ws.id.to_string());
+    draw_centered_text(cr, x, h, &ws.id.to_string(), font, 13.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -391,31 +426,36 @@ fn draw_tape_slot(
     h: f64,
     ws: &WorkspaceInfo,
     clients: &[&ClientInfo],
+    mon_x: f64,
     mon_w: f64,
+    show_window_icons: bool,
+    font: &str,
     pal: &Palette,
 ) {
-    draw_ws_num(cr, x + 5.0, h, ws, pal);
-    let mut cx = x + (if ws.id >= 10 { 23.0 } else { 15.0 });
+    draw_ws_num(cr, x + 5.0, h, ws, font, pal);
+    let mut cx = x + (if ws.id >= 10 { 26.0 } else { 18.0 });
     let owned: Vec<ClientInfo> = clients.iter().map(|c| (*c).clone()).collect();
-    let cols = compute_tape_columns(&owned, ws.id, mon_w);
+    let cols = compute_tape_columns(&owned, ws.id, mon_x, mon_w);
+    let col_h = (h * 0.52).clamp(13.0, 17.0);
+    let col_y = (h - col_h) * 0.5;
     if cols.is_empty() {
         let dots = ws.windows.min(4);
         for _ in 0..dots {
-            rounded_rect(cr, cx, h * 0.5 - 4.0, 6.0, 8.0, 2.0);
+            rounded_rect(cr, cx, col_y + 2.0, 7.0, (col_h - 4.0).max(8.0), 2.5);
             set_hex(cr, if ws.active { pal.frost } else { pal.dim }, 0.7);
             let _ = cr.fill();
-            cx += 8.0;
+            cx += 9.5;
         }
         return;
     }
     for col in cols.iter().take(4) {
-        let cw = (col.width_ratio * 24.0).clamp(8.0, 26.0);
-        rounded_rect(cr, cx, h * 0.5 - 5.5, cw, 11.0, 2.5);
+        let cw = (col.width_ratio * 28.0).clamp(10.0, 30.0);
+        rounded_rect(cr, cx, col_y, cw, col_h, 3.0);
         if col.in_viewport && ws.active {
-            set_hex(cr, pal.frost, 0.35);
+            set_hex(cr, pal.frost, 0.36);
             let _ = cr.fill_preserve();
-            set_hex(cr, pal.frost, 0.9);
-            cr.set_line_width(1.0);
+            set_hex(cr, pal.frost, 0.95);
+            cr.set_line_width(1.1);
             let _ = cr.stroke();
         } else if col.in_viewport {
             set_hex(cr, pal.fg, 0.25);
@@ -427,7 +467,17 @@ fn draw_tape_slot(
             set_hex(cr, pal.dim, 0.22);
             let _ = cr.fill();
         }
-        cx += cw + 2.0;
+        if show_window_icons && cw >= 14.0 {
+            let icon_color = if col.in_viewport && ws.active {
+                pal.bright
+            } else if col.in_viewport {
+                pal.fg
+            } else {
+                pal.dim
+            };
+            draw_app_shape(cr, col.shape, cx + cw * 0.5, h * 0.5, 3.4, icon_color);
+        }
+        cx += cw + 2.5;
     }
 }
 
@@ -479,6 +529,7 @@ fn draw_rail_slot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_shapes_slot(
     cr: &cairo::Context,
     x: f64,
@@ -486,10 +537,11 @@ fn draw_shapes_slot(
     h: f64,
     ws: &WorkspaceInfo,
     clients: &[&ClientInfo],
+    font: &str,
     pal: &Palette,
 ) {
-    draw_ws_num(cr, x + 5.0, h, ws, pal);
-    let mut cx = x + (if ws.id >= 10 { 24.0 } else { 17.0 });
+    draw_ws_num(cr, x + 5.0, h, ws, font, pal);
+    let mut cx = x + (if ws.id >= 10 { 26.0 } else { 19.0 });
     let cy = h * 0.5;
     let color = if ws.urgent {
         pal.well_bg
@@ -588,12 +640,15 @@ fn draw_blueprint_slot(
     h: f64,
     ws: &WorkspaceInfo,
     clients: &[&ClientInfo],
+    mon_x: f64,
+    mon_y: f64,
     mon_w: f64,
     mon_h: f64,
+    font: &str,
     pal: &Palette,
 ) {
     if clients.is_empty() && ws.windows == 0 {
-        draw_ws_num(cr, x + 7.0, h, ws, pal);
+        draw_ws_num(cr, x + 7.0, h, ws, font, pal);
         return;
     }
     let fx = x + 4.0;
@@ -610,8 +665,8 @@ fn draw_blueprint_slot(
     let mw = mon_w.max(1.0);
     let mh = mon_h.max(1.0);
     for c in clients.iter().take(6) {
-        let rx = (c.x / mw).clamp(0.0, 0.86);
-        let ry = (c.y / mh).clamp(0.0, 0.78);
+        let rx = ((c.x - mon_x) / mw).clamp(0.0, 0.86);
+        let ry = ((c.y - mon_y) / mh).clamp(0.0, 0.78);
         let rw = (c.width / mw).clamp(0.08, (1.0 - rx).max(0.08));
         let rh = (c.height / mh).clamp(0.16, (1.0 - ry).max(0.16));
         let bx = fx + 1.5 + rx * (fw - 3.0);
@@ -634,6 +689,7 @@ fn draw_blueprint_slot(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_heat_slot(
     cr: &cairo::Context,
     x: f64,
@@ -641,6 +697,7 @@ fn draw_heat_slot(
     h: f64,
     ws: &WorkspaceInfo,
     heat: f64,
+    font: &str,
     pal: &Palette,
 ) {
     let ratio = heat.clamp(0.1, 1.0);
@@ -657,7 +714,7 @@ fn draw_heat_slot(
     rounded_rect(cr, x + 4.0, h - 4.5 - bar_h, w - 8.0, bar_h, 2.5);
     set_hex(cr, color, if ws.active { 0.92 } else { 0.68 });
     let _ = cr.fill();
-    let nx = if ws.id >= 10 { x + 4.5 } else { x + 7.5 };
+    let nx = if ws.id >= 10 { x + 4.5 } else { x + 8.0 };
     let color_num = if ws.urgent || ratio > 0.72 {
         pal.well_bg
     } else if ws.active {
@@ -666,17 +723,18 @@ fn draw_heat_slot(
         pal.fg
     };
     set_hex(cr, color_num, 1.0);
-    cr.select_font_face(
-        "monospace",
-        cairo::FontSlant::Normal,
-        cairo::FontWeight::Bold,
-    );
-    cr.set_font_size(10.0);
-    cr.move_to(nx, h * 0.5 + 3.6);
-    let _ = cr.show_text(&ws.id.to_string());
+    draw_centered_text(cr, nx, h, &ws.id.to_string(), font, 12.0);
 }
 
-fn draw_text_slot(cr: &cairo::Context, x: f64, _w: f64, h: f64, ws: &WorkspaceInfo, pal: &Palette) {
+fn draw_text_slot(
+    cr: &cairo::Context,
+    x: f64,
+    _w: f64,
+    h: f64,
+    ws: &WorkspaceInfo,
+    font: &str,
+    pal: &Palette,
+) {
     let label = if ws.windows > 0 {
         format!("{}·{}", ws.id, ws.windows)
     } else {
@@ -693,14 +751,7 @@ fn draw_text_slot(cr: &cairo::Context, x: f64, _w: f64, h: f64, ws: &WorkspaceIn
         },
         1.0,
     );
-    cr.select_font_face(
-        "monospace",
-        cairo::FontSlant::Normal,
-        cairo::FontWeight::Bold,
-    );
-    cr.set_font_size(11.0);
-    cr.move_to(x + 6.0, h * 0.5 + 3.8);
-    let _ = cr.show_text(&label);
+    draw_centered_text(cr, x + 6.0, h, &label, font, 13.0);
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
