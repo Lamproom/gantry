@@ -420,6 +420,7 @@ impl LampFrame {
             "paused",
             "night",
             "missed",
+            "overdue",
         ]) {
             LampTone::Yellow
         } else if any(&["ok", "calm", "credits-ready", "focus", "own"]) {
@@ -588,6 +589,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(paused.tone_for("tannoy"), LampTone::Dim);
+        let overdue = LampFrame {
+            class: ClassField::One("overdue".into()),
+            ..Default::default()
+        };
+        assert_eq!(overdue.tone_for("switchyard"), LampTone::Yellow);
     }
 
     #[test]

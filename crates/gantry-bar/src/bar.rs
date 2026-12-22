@@ -73,7 +73,9 @@ struct BarState {
     cfg: Config,
     lamps_cfg: BTreeMap<String, LampConfig>,
     frames: HashMap<String, LampFrame>,
-    prev_highlights: HashMap<String, Option<LampTone>>,
+    prev_highlights: HashMap<String, (Option<LampTone>, Option<String>)>,
+    demo_gen: u64,
+    demo_saved: HashMap<String, Option<LampFrame>>,
     hypr: WorkspaceSnapshot,
     tray: TraySnapshot,
     tray_handle: Option<TrayHandle>,
@@ -151,6 +153,8 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         lamps_cfg,
         frames,
         prev_highlights: HashMap::new(),
+        demo_gen: 0,
+        demo_saved: HashMap::new(),
         hypr,
         tray: TraySnapshot {
             items: vec![],
@@ -242,41 +246,265 @@ fn tone_severity(tone: LampTone) -> u8 {
     }
 }
 
-fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: String, frame: LampFrame) {
-    enum Transition {
-        SeedSettled(LampTone),
-        Animate(Option<LampTone>, bool),
-        None,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HighlightTransition {
+    Animate(Option<LampTone>, bool),
+    None,
+}
+
+fn classify_highlight_transition(
+    prev: Option<&(Option<LampTone>, Option<String>)>,
+    next_hl: Option<LampTone>,
+    next_count: Option<&str>,
+) -> HighlightTransition {
+    match prev {
+        None => next_hl.map_or(HighlightTransition::None, |t| {
+            HighlightTransition::Animate(Some(t), true)
+        }),
+        Some((old_hl, _)) if *old_hl != next_hl => match next_hl {
+            Some(t) => {
+                let escalated = old_hl.map_or(0, tone_severity) < tone_severity(t);
+                HighlightTransition::Animate(Some(t), escalated)
+            }
+            None => HighlightTransition::Animate(None, false),
+        },
+        Some((Some(t), old_count))
+            if next_hl == Some(*t)
+                && next_count.is_some()
+                && old_count.as_deref() != next_count =>
+        {
+            HighlightTransition::Animate(Some(*t), true)
+        }
+        Some(_) => HighlightTransition::None,
     }
+}
+
+fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: String, frame: LampFrame) {
     let transition = {
         let mut st = state.borrow_mut();
         let next_hl = lamp_highlight_tone(&id, Some(&frame));
-        let prev_hl = st.prev_highlights.insert(id.clone(), next_hl);
+        let next_count = frame.inferred_count_badge();
+        let prev = st
+            .prev_highlights
+            .insert(id.clone(), (next_hl, next_count.clone()));
         st.frames.insert(id.clone(), frame);
-        match prev_hl {
-            None => next_hl.map_or(Transition::None, Transition::SeedSettled),
-            Some(old) if old != next_hl => match next_hl {
-                Some(t) => {
-                    let escalated = old.map_or(0, tone_severity) < tone_severity(t);
-                    Transition::Animate(Some(t), escalated)
-                }
-                None => Transition::Animate(None, false),
-            },
-            Some(_) => Transition::None,
-        }
+        classify_highlight_transition(prev.as_ref(), next_hl, next_count.as_deref())
     };
     update_pulse_flag(state);
     {
         let st = state.borrow();
         for s in &st.surfaces {
-            match transition {
-                Transition::SeedSettled(t) => s.anim.set_highlight_settled(&id, t),
-                Transition::Animate(next, animate) => s.anim.sync_highlight(&id, next, animate),
-                Transition::None => {}
+            if let HighlightTransition::Animate(next, animate) = transition {
+                s.anim.sync_highlight(&id, next, animate);
             }
         }
     }
     update_or_rerender(state);
+}
+
+fn apply_frame_clear(state: &Rc<RefCell<BarState>>, id: String) {
+    let transition = {
+        let mut st = state.borrow_mut();
+        let prev = st.prev_highlights.insert(id.clone(), (None, None));
+        st.frames.remove(&id);
+        classify_highlight_transition(prev.as_ref(), None, None)
+    };
+    update_pulse_flag(state);
+    {
+        let st = state.borrow();
+        for s in &st.surfaces {
+            if let HighlightTransition::Animate(next, animate) = transition {
+                s.anim.sync_highlight(&id, next, animate);
+            }
+        }
+    }
+    update_or_rerender(state);
+}
+
+fn demo_frame_for(id: &str, severity: &str) -> LampFrame {
+    match (id, severity) {
+        ("switchyard", "red") => LampFrame {
+            text: "◆".into(),
+            class: ClassField::One("failed".into()),
+            tooltip: "demo-pulse: failed job".into(),
+            aspect: Some("red".into()),
+            ..Default::default()
+        },
+        ("switchyard", _) => LampFrame {
+            text: "◆".into(),
+            class: ClassField::One("building".into()),
+            tooltip: "demo-pulse: building job".into(),
+            aspect: Some("amber".into()),
+            ..Default::default()
+        },
+        ("waybill", "red") => LampFrame {
+            text: "● 9".into(),
+            class: ClassField::One("act".into()),
+            tooltip: "demo-pulse: urgent decision".into(),
+            ..Default::default()
+        },
+        ("waybill", _) => LampFrame {
+            text: "● 9".into(),
+            class: ClassField::One("needs-you".into()),
+            tooltip: "demo-pulse: decision waiting".into(),
+            ..Default::default()
+        },
+        ("logbook", _) => LampFrame {
+            text: "◉".into(),
+            class: ClassField::One("recording".into()),
+            tooltip: "demo-pulse: recording".into(),
+            levels: vec![0.45, 0.90, 0.65, 0.85, 0.50],
+            ..Default::default()
+        },
+        (_, "red") => LampFrame {
+            text: "● 1".into(),
+            class: ClassField::One("critical".into()),
+            tooltip: "demo-pulse: critical".into(),
+            ..Default::default()
+        },
+        _ => LampFrame {
+            text: "● 1".into(),
+            class: ClassField::One("needs-you".into()),
+            tooltip: "demo-pulse: attention".into(),
+            ..Default::default()
+        },
+    }
+}
+
+fn finish_demo_pulse(state: &Rc<RefCell<BarState>>, pulse_gen: u64) {
+    let saved: Vec<(String, Option<LampFrame>)> = {
+        let mut st = state.borrow_mut();
+        if st.demo_gen != pulse_gen {
+            return;
+        }
+        st.demo_saved.drain().collect()
+    };
+    for (id, frame_opt) in saved {
+        match frame_opt {
+            Some(real_frame) => {
+                {
+                    let mut st = state.borrow_mut();
+                    let real_hl = lamp_highlight_tone(&id, Some(&real_frame));
+                    let demo_hl = st.prev_highlights.get(&id).and_then(|(hl, _)| *hl);
+                    if real_hl.is_some() && real_hl == demo_hl {
+                        let real_count = real_frame.inferred_count_badge();
+                        st.prev_highlights.insert(id.clone(), (real_hl, real_count));
+                    }
+                }
+                apply_frame_highlight(state, id, real_frame);
+            }
+            None => apply_frame_clear(state, id),
+        }
+    }
+}
+
+fn schedule_demo_step(
+    state: &Rc<RefCell<BarState>>,
+    pulse_gen: u64,
+    delay_ms: u64,
+    id: String,
+    frame: LampFrame,
+) {
+    let st_ref = Rc::clone(state);
+    glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
+        if st_ref.borrow().demo_gen != pulse_gen {
+            return;
+        }
+        apply_frame_highlight(&st_ref, id, frame);
+    });
+}
+
+fn start_demo_pulse(state: &Rc<RefCell<BarState>>, target: Option<String>) -> Reply {
+    let (pulse_gen, targets) = {
+        let mut st = state.borrow_mut();
+        let ids: Vec<String> = match target {
+            Some(id) => {
+                if !st.lamps_cfg.contains_key(&id) {
+                    return Reply::Error {
+                        message: format!("unknown lamp '{id}'"),
+                    };
+                }
+                vec![id]
+            }
+            None => ["switchyard", "waybill", "logbook"]
+                .into_iter()
+                .filter(|id| st.lamps_cfg.contains_key(*id))
+                .map(str::to_owned)
+                .collect(),
+        };
+        if ids.is_empty() {
+            return Reply::Error {
+                message: "no matching lamps configured".into(),
+            };
+        }
+        st.demo_gen = st.demo_gen.wrapping_add(1);
+        let pulse_gen = st.demo_gen;
+        for id in &ids {
+            let cur = st.frames.get(id).cloned();
+            st.demo_saved.entry(id.clone()).or_insert(cur);
+            st.prev_highlights.insert(id.clone(), (None, None));
+        }
+        (pulse_gen, ids)
+    };
+
+    if targets.len() == 1 {
+        let id = targets[0].clone();
+        if id == "logbook" {
+            apply_frame_highlight(state, id.clone(), demo_frame_for(&id, "red"));
+        } else {
+            apply_frame_highlight(state, id.clone(), demo_frame_for(&id, "amber"));
+            schedule_demo_step(
+                state,
+                pulse_gen,
+                1600,
+                id.clone(),
+                demo_frame_for(&id, "red"),
+            );
+        }
+        let st_done = Rc::clone(state);
+        glib::timeout_add_local_once(Duration::from_millis(3400), move || {
+            finish_demo_pulse(&st_done, pulse_gen);
+        });
+        return Reply::Ok;
+    }
+
+    if targets.iter().any(|id| id == "switchyard") {
+        apply_frame_highlight(
+            state,
+            "switchyard".into(),
+            demo_frame_for("switchyard", "amber"),
+        );
+        schedule_demo_step(
+            state,
+            pulse_gen,
+            2600,
+            "switchyard".into(),
+            demo_frame_for("switchyard", "red"),
+        );
+    }
+    if targets.iter().any(|id| id == "waybill") {
+        schedule_demo_step(
+            state,
+            pulse_gen,
+            700,
+            "waybill".into(),
+            demo_frame_for("waybill", "amber"),
+        );
+    }
+    if targets.iter().any(|id| id == "logbook") {
+        schedule_demo_step(
+            state,
+            pulse_gen,
+            1400,
+            "logbook".into(),
+            demo_frame_for("logbook", "red"),
+        );
+    }
+    let st_done = Rc::clone(state);
+    glib::timeout_add_local_once(Duration::from_millis(4200), move || {
+        finish_demo_pulse(&st_done, pulse_gen);
+    });
+    Reply::Ok
 }
 
 fn seed_settled_highlights(anim: &AnimClock, frames: &HashMap<String, LampFrame>) {
@@ -290,6 +518,10 @@ fn seed_settled_highlights(anim: &AnimClock, frames: &HashMap<String, LampFrame>
 fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
     match msg {
         Msg::Lamp(ev) => {
+            if state.borrow().demo_saved.contains_key(&ev.id) {
+                state.borrow_mut().demo_saved.insert(ev.id, Some(ev.frame));
+                return;
+            }
             apply_frame_highlight(state, ev.id, ev.frame);
         }
         Msg::Hypr(snap) => {
@@ -371,6 +603,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                     apply_frame_highlight(state, id, *frame);
                     Reply::Ok
                 }
+                IpcCommand::DemoPulse { id } => start_demo_pulse(state, id),
                 IpcCommand::Status => {
                     let st = state.borrow();
                     let mut lamps = st
@@ -2083,5 +2316,53 @@ mod tests {
                 * char_px;
         let avail_narrow = 1366.0 - (cfg.margins[1] + cfg.margins[3]) as f64;
         assert!(used_narrow <= avail_narrow + 1.0);
+    }
+
+    #[test]
+    fn highlight_transitions_cover_startup_escalation_count_and_drain() {
+        assert_eq!(
+            classify_highlight_transition(None, None, None),
+            HighlightTransition::None
+        );
+        assert_eq!(
+            classify_highlight_transition(None, Some(LampTone::Yellow), Some("8")),
+            HighlightTransition::Animate(Some(LampTone::Yellow), true)
+        );
+        assert_eq!(
+            classify_highlight_transition(
+                Some(&(Some(LampTone::Yellow), Some("8".into()))),
+                Some(LampTone::Yellow),
+                Some("8")
+            ),
+            HighlightTransition::None
+        );
+        assert_eq!(
+            classify_highlight_transition(
+                Some(&(Some(LampTone::Yellow), Some("8".into()))),
+                Some(LampTone::Yellow),
+                Some("9")
+            ),
+            HighlightTransition::Animate(Some(LampTone::Yellow), true)
+        );
+        assert_eq!(
+            classify_highlight_transition(
+                Some(&(Some(LampTone::Yellow), Some("8".into()))),
+                Some(LampTone::Red),
+                Some("8")
+            ),
+            HighlightTransition::Animate(Some(LampTone::Red), true)
+        );
+        assert_eq!(
+            classify_highlight_transition(
+                Some(&(Some(LampTone::Red), Some("8".into()))),
+                Some(LampTone::Yellow),
+                Some("8")
+            ),
+            HighlightTransition::Animate(Some(LampTone::Yellow), false)
+        );
+        assert_eq!(
+            classify_highlight_transition(Some(&(Some(LampTone::Red), None)), None, None),
+            HighlightTransition::Animate(None, false)
+        );
     }
 }

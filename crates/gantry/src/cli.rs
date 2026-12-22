@@ -42,6 +42,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         }
         "edit" => send_simple(IpcCommand::ToggleEdit),
         "push" => cmd_push(rest),
+        "demo-pulse" => send_simple(IpcCommand::DemoPulse {
+            id: rest.first().cloned(),
+        }),
         "toggle" => send_simple(IpcCommand::ToggleVisible),
         "shoot" => {
             let Some(out) = rest.first() else {
@@ -80,6 +83,7 @@ fn print_help() {
            lamp-style <mode>   Switch lamp style (instruments, waybar, fresnel)\n  \
            edit                Toggle live bar inspector and layout editor\n  \
            push <id> <json>    Push a frame onto lamps.sock (Day 2 push bus)\n  \
+           demo-pulse [id]     Preview escalation and drain animations live\n  \
            toggle              Show or hide the bar\n  \
            shoot <out.png> ... Render headless screenshot via gantry-bar\n",
         env!("CARGO_PKG_VERSION")

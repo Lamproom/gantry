@@ -35,6 +35,7 @@ pub enum Command {
     ToggleEdit,
     ToggleVisible,
     LampPush { id: String, frame: Box<LampFrame> },
+    DemoPulse { id: Option<String> },
 }
 
 /// Parses one JSON line sent over `lamps.sock`.
@@ -100,6 +101,16 @@ mod tests {
         let rep = Reply::Pong;
         let rs = serde_json::to_string(&rep).unwrap();
         assert_eq!(serde_json::from_str::<Reply>(&rs).unwrap(), rep);
+
+        let demo_all = Command::DemoPulse { id: None };
+        let da = serde_json::to_string(&demo_all).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&da).unwrap(), demo_all);
+
+        let demo_one = Command::DemoPulse {
+            id: Some("switchyard".into()),
+        };
+        let d1 = serde_json::to_string(&demo_one).unwrap();
+        assert_eq!(serde_json::from_str::<Command>(&d1).unwrap(), demo_one);
     }
 
     #[test]

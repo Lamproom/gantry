@@ -10,6 +10,7 @@ use crate::anim::AnimClock;
 use crate::peek::{PeekHandle, attach_hover_peek};
 use gantry_core::config::{BarPosition, LampConfig, LampStyle};
 use gantry_core::protocol::{LampFrame, LampTone};
+use gantry_core::spring::ease_out_cubic;
 use gantry_core::theme::{Palette, PaletteId};
 use gtk::{cairo, gdk, prelude::*};
 use std::cell::RefCell;
@@ -161,8 +162,12 @@ impl LampWidget {
                     if !st.has_visible_label {
                         return None;
                     }
-                    let pop_y = anim_pos.nudge_offset(&st.id);
-                    if pop_y.abs() > 0.35 && ov.width() > 0 && ov.height() > 0 {
+                    let (raw_y, _) = anim_pos.pop_transform(&st.id);
+                    let pop_y = match st.position {
+                        BarPosition::Bottom => raw_y,
+                        BarPosition::Top => -raw_y,
+                    };
+                    if pop_y.abs() > 0.25 && ov.width() > 0 && ov.height() > 0 {
                         Some(gdk::Rectangle::new(
                             0,
                             pop_y.round() as i32,
@@ -539,21 +544,39 @@ pub fn lamp_highlight_tone(id: &str, frame: Option<&LampFrame>) -> Option<LampTo
     }
 }
 
-/// Returns true while a lamp represents live ongoing work or an active alarm
-/// and should glide a subtle diagonal sheen across its Option A chip.
-pub fn lamp_needs_sheen(id: &str, frame: Option<&LampFrame>) -> bool {
-    let Some(f) = frame else { return false };
-    match id {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheenMode {
+    None,
+    Active,
+    Waiting,
+}
+
+/// Classifies the diagonal sheen cadence for `id`: continuous for live work
+/// and active alarms, calm periodic glint for waiting/attention highlights.
+pub fn lamp_sheen_mode(id: &str, frame: Option<&LampFrame>) -> SheenMode {
+    if lamp_highlight_tone(id, frame).is_none() {
+        return SheenMode::None;
+    }
+    let Some(f) = frame else {
+        return SheenMode::None;
+    };
+    let active = match id {
         "switchyard" => f.has_class("building") || f.has_class("queued"),
         "logbook" => f.has_class("recording") || f.has_class("dictating"),
-        "broker" => f.asking || f.has_class("asking"),
+        "broker" => f.asking || f.has_class("asking") || f.has_class("open"),
         "tannoy" => false,
         _ => f.has_class("alarm") || f.has_class("critical"),
+    };
+    if active {
+        SheenMode::Active
+    } else {
+        SheenMode::Waiting
     }
 }
 
 pub fn lamp_needs_pulse(id: &str, frame: &LampFrame) -> bool {
-    lamp_needs_sheen(id, Some(frame)) || (id == "tannoy" && frame.has_class("playing"))
+    lamp_sheen_mode(id, Some(frame)) != SheenMode::None
+        || (id == "tannoy" && frame.has_class("playing"))
 }
 
 fn logbook_active(frame: Option<&LampFrame>) -> bool {
@@ -833,25 +856,52 @@ fn draw_backdrop(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: 
         }
     }
 
-    // Calm gliding diagonal sheen while active ongoing work or recording runs.
-    if fill >= 0.95 && lamp_needs_sheen(&st.id, st.frame.as_ref()) {
-        let period = if tone == LampTone::Red { 1.40 } else { 1.85 };
-        let t = (anim.motion_secs() / period).fract();
-        let sx = -w * 0.6 + t * (w * 2.2);
-        let bw = w * 0.48;
-        let peak = if tone == LampTone::Red { 0.28 } else { 0.24 };
-        let sheen = cairo::LinearGradient::new(sx - bw, 0.0, sx + bw, h * 0.45);
-        sheen.add_color_stop_rgba(0.0, 1.0, 0.973, 0.91, 0.0);
-        sheen.add_color_stop_rgba(0.5, 1.0, 0.973, 0.91, peak);
-        sheen.add_color_stop_rgba(1.0, 1.0, 0.973, 0.91, 0.0);
-        let _ = cr.set_source(&sheen);
-        let _ = cr.paint();
+    // Crisp 115 deg diagonal sheen: continuous during active work, calm periodic
+    // glint during waiting/attention alerts.
+    let sheen_mode = lamp_sheen_mode(&st.id, st.frame.as_ref());
+    if fill >= 0.95 && sheen_mode != SheenMode::None {
+        let sweep_t = match sheen_mode {
+            SheenMode::Active => {
+                let period = if tone == LampTone::Red { 1.40 } else { 1.85 };
+                Some((anim.motion_secs() / period).fract())
+            }
+            SheenMode::Waiting => {
+                let cycle = (anim.motion_secs() / 3.40).fract();
+                (cycle < 0.53).then_some(cycle / 0.53)
+            }
+            SheenMode::None => None,
+        };
+        if let Some(t) = sweep_t {
+            let sx = -w * 0.35 + t * (w * 1.70);
+            let bw = (w * 0.26).clamp(8.0, 28.0);
+            let (nx, ny) = (0.906, 0.423);
+            let (r, g, b, peak) = match (tone == LampTone::Red, sheen_mode) {
+                (true, SheenMode::Active) => (1.0, 0.910, 0.922, 0.38),
+                (true, SheenMode::Waiting) => (1.0, 0.910, 0.922, 0.32),
+                (false, SheenMode::Active) => (1.0, 0.973, 0.878, 0.34),
+                (false, SheenMode::Waiting) => (1.0, 0.973, 0.878, 0.28),
+                (_, SheenMode::None) => (1.0, 0.973, 0.878, 0.0),
+            };
+            let sheen = cairo::LinearGradient::new(
+                sx - bw * nx,
+                h * 0.5 - bw * ny,
+                sx + bw * nx,
+                h * 0.5 + bw * ny,
+            );
+            sheen.add_color_stop_rgba(0.0, r, g, b, 0.0);
+            sheen.add_color_stop_rgba(0.38, r, g, b, peak);
+            sheen.add_color_stop_rgba(0.56, r, g, b, peak * 0.25);
+            sheen.add_color_stop_rgba(1.0, r, g, b, 0.0);
+            let _ = cr.set_source(&sheen);
+            let _ = cr.paint();
+        }
     }
 
-    // Crisp Option 4 radial ripple: pure 1.8 px ease-out ring, no halo or blur.
+    // Crisp Option 4 radial ripple: pure 1.8 px ease-out ring, clamped for wide pills.
     if let Some(p) = ripple_progress {
-        let e = 1.0 - (1.0 - p) * (1.0 - p);
-        let r = 2.5 + e * (w.max(h) * 0.56);
+        let e = ease_out_cubic(p);
+        let max_r = (w.max(h) * 0.56).clamp(17.5, h * 0.95);
+        let r = 2.5 + e * (max_r - 2.5);
         let alpha = (1.0 - p) * 0.95;
         let (rc, ra) = if tone == LampTone::Red {
             (
@@ -885,15 +935,18 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
     let cy = h * 0.5;
     let phase = anim.pulse_phase();
     let flip = anim.flip_offset(&st.id).clamp(-12.0, 12.0);
-    let pop_y = anim.nudge_offset(&st.id);
+    let (raw_y, pop_scale) = anim.pop_transform(&st.id);
+    let pop_y = match st.position {
+        BarPosition::Bottom => raw_y,
+        BarPosition::Top => -raw_y,
+    };
     if st.has_visible_label {
         if flip.abs() > 0.05 {
             cr.translate(flip, 0.0);
         }
-    } else if flip.abs() > 0.05 || pop_y.abs() > 0.05 {
-        let s = 1.0 + (-pop_y / 3.2).clamp(-0.03, 0.12);
+    } else if flip.abs() > 0.05 || pop_y.abs() > 0.05 || (pop_scale - 1.0).abs() > 0.005 {
         cr.translate(flip + w * 0.5, pop_y + h * 0.5);
-        cr.scale(s, s);
+        cr.scale(pop_scale, pop_scale);
         cr.translate(-w * 0.5, -h * 0.5);
     }
 
@@ -1716,20 +1769,40 @@ mod tests {
             Some(LampTone::Red)
         );
 
-        assert!(lamp_needs_sheen(
-            "switchyard",
-            Some(&frame("◆", "building"))
-        ));
-        assert!(lamp_needs_sheen("logbook", Some(&frame("◉", "recording"))));
-        assert!(lamp_needs_sheen("broker", Some(&frame("◈", "asking"))));
-        assert!(!lamp_needs_sheen(
-            "waybill",
-            Some(&frame("▤ 1", "needs-you"))
-        ));
-        assert!(!lamp_needs_sheen(
-            "tannoy",
-            Some(&frame("Track", "playing"))
-        ));
+        assert_eq!(
+            lamp_sheen_mode("switchyard", Some(&frame("◆", "building"))),
+            SheenMode::Active
+        );
+        assert_eq!(
+            lamp_sheen_mode("logbook", Some(&frame("◉", "recording"))),
+            SheenMode::Active
+        );
+        assert_eq!(
+            lamp_sheen_mode("broker", Some(&frame("◈", "asking"))),
+            SheenMode::Active
+        );
+        assert_eq!(
+            lamp_sheen_mode("broker", Some(&frame("◈", "open"))),
+            SheenMode::Active
+        );
+        assert_eq!(
+            lamp_sheen_mode("waybill", Some(&frame("▤ 1", "needs-you"))),
+            SheenMode::Waiting
+        );
+        assert_eq!(
+            lamp_sheen_mode("switchyard", Some(&frame("◆", "overdue"))),
+            SheenMode::Waiting
+        );
+        assert_eq!(
+            lamp_sheen_mode("timetable", Some(&frame("19:16 Standup", "soon"))),
+            SheenMode::Waiting
+        );
+        assert_eq!(
+            lamp_sheen_mode("tannoy", Some(&frame("Track", "playing"))),
+            SheenMode::None
+        );
+        assert!(lamp_needs_pulse("waybill", &frame("▤ 1", "needs-you")));
         assert!(lamp_needs_pulse("tannoy", &frame("Track", "playing")));
+        assert!(!lamp_needs_pulse("switchyard", &frame("◆", "idle")));
     }
 }

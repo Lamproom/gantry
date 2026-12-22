@@ -18,6 +18,29 @@ const CURTAIN_RISE_PER_SEC: f64 = 1.0 / 0.34;
 const CURTAIN_DRAIN_PER_SEC: f64 = 1.0 / 0.22;
 /// Crisp radial ripple duration (exact Option 4 timing, 640 ms).
 const RIPPLE_DURATION_SECS: f64 = 0.64;
+/// Option A spring pop duration (520 ms).
+const POP_DURATION_SECS: f64 = 0.52;
+
+fn smoothstep(t: f64) -> f64 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Returns `(dy_px, scale)` for the Option A arrival pop (`0.0..=1.0`).
+/// Positive `dy_px` pushes toward the anchored edge (down on a bottom bar).
+pub fn pop_curve(progress: f64) -> (f64, f64) {
+    let p = progress.clamp(0.0, 1.0);
+    if p < 0.45 {
+        let u = ease_out_cubic(p / 0.45);
+        (4.0 + (-3.2 - 4.0) * u, 0.90 + (1.12 - 0.90) * u)
+    } else if p < 0.75 {
+        let u = smoothstep((p - 0.45) / 0.30);
+        (-3.2 + (0.9 + 3.2) * u, 1.12 + (0.98 - 1.12) * u)
+    } else {
+        let u = smoothstep((p - 0.75) / 0.25);
+        (0.9 * (1.0 - u), 0.98 + (1.0 - 0.98) * u)
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CurtainState {
@@ -25,6 +48,7 @@ pub struct CurtainState {
     pub target: f64,
     pub tone: LampTone,
     pub ripple_age: Option<f64>,
+    pub pop_age: Option<f64>,
 }
 
 /// Shared animated state for one monitor surface.
@@ -32,7 +56,6 @@ pub struct AnimInner {
     pub ws_focus_x: SpringState,
     pub ws_focus_w: SpringState,
     pub ws_initialized: bool,
-    pub nudge: HashMap<String, SpringState>,
     pub curtains: HashMap<String, CurtainState>,
     pub flip_x: HashMap<String, SpringState>,
     pub pulse_phase: f64,
@@ -51,7 +74,6 @@ impl Default for AnimInner {
             ws_focus_x: SpringState::at(0.0),
             ws_focus_w: SpringState::at(0.0),
             ws_initialized: false,
-            nudge: HashMap::new(),
             curtains: HashMap::new(),
             flip_x: HashMap::new(),
             pulse_phase: 0.0,
@@ -68,7 +90,7 @@ impl Default for AnimInner {
 
 impl AnimInner {
     /// Advances all pure animation state by `dt` seconds.
-    /// Returns `(still_active, nudge_moving)`.
+    /// Returns `(still_active, pop_moving)`.
     fn advance(&mut self, dt: f64) -> (bool, bool) {
         let mut active = false;
 
@@ -81,15 +103,6 @@ impl AnimInner {
             }
         }
 
-        let nudge_moving = !self.nudge.is_empty();
-        self.nudge.retain(|_, s| {
-            let settled = s.step(SpringSpec::NUDGE, dt);
-            if !settled {
-                active = true;
-            }
-            !settled
-        });
-
         self.flip_x.retain(|_, s| {
             let settled = s.step(SpringSpec::ROW, dt);
             if !settled {
@@ -98,6 +111,7 @@ impl AnimInner {
             !settled
         });
 
+        let mut pop_moving = false;
         self.curtains.retain(|_, c| {
             if c.fill < c.target {
                 c.fill = (c.fill + CURTAIN_RISE_PER_SEC * dt).min(c.target);
@@ -114,7 +128,16 @@ impl AnimInner {
                     active = true;
                 }
             }
-            c.target > 0.0 || c.fill > 0.001 || c.ripple_age.is_some()
+            if let Some(age) = &mut c.pop_age {
+                pop_moving = true;
+                *age += dt;
+                if *age >= POP_DURATION_SECS {
+                    c.pop_age = None;
+                } else {
+                    active = true;
+                }
+            }
+            c.target > 0.0 || c.fill > 0.001 || c.ripple_age.is_some() || c.pop_age.is_some()
         });
 
         if self.has_active_pulse {
@@ -125,18 +148,7 @@ impl AnimInner {
             self.motion_secs = 0.0;
         }
 
-        (active, nudge_moving)
-    }
-
-    fn apply_nudge(&mut self, id: &str) {
-        let s = self
-            .nudge
-            .entry(id.to_owned())
-            .or_insert_with(|| SpringState::at(0.0));
-        s.target = 0.0;
-        s.value = 2.0;
-        s.velocity = 0.0;
-        s.impulse(-95.0);
+        (active, pop_moving)
     }
 }
 
@@ -227,9 +239,9 @@ impl AnimClock {
                             target: 1.0,
                             tone,
                             ripple_age: Some(0.0),
+                            pop_age: Some(0.0),
                         },
                     );
-                    inner.apply_nudge(id);
                     true
                 }
                 Some(tone) => {
@@ -245,6 +257,7 @@ impl AnimClock {
                                 target: 1.0,
                                 tone,
                                 ripple_age: None,
+                                pop_age: None,
                             },
                         );
                         false
@@ -255,10 +268,12 @@ impl AnimClock {
                         if entry.fill > 0.001 {
                             entry.target = 0.0;
                             entry.ripple_age = None;
+                            entry.pop_age = None;
                             true
                         } else {
                             entry.target = 0.0;
                             entry.ripple_age = None;
+                            entry.pop_age = None;
                             false
                         }
                     } else {
@@ -284,6 +299,7 @@ impl AnimClock {
                 target: 1.0,
                 tone,
                 ripple_age: None,
+                pop_age: None,
             });
     }
 
@@ -328,12 +344,13 @@ impl AnimClock {
         }
     }
 
-    pub fn nudge_offset(&self, id: &str) -> f64 {
+    pub fn pop_transform(&self, id: &str) -> (f64, f64) {
         self.inner
             .borrow()
-            .nudge
+            .curtains
             .get(id)
-            .map_or(0.0, |s| s.value.clamp(-6.0, 6.0))
+            .and_then(|c| c.pop_age)
+            .map_or((0.0, 1.0), |age| pop_curve(age / POP_DURATION_SECS))
     }
 
     pub fn flip_offset(&self, id: &str) -> f64 {
@@ -416,6 +433,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pop_curve_matches_option_a_keypoints() {
+        let (y0, s0) = pop_curve(0.0);
+        assert!((y0 - 4.0).abs() < 1e-6);
+        assert!((s0 - 0.90).abs() < 1e-6);
+
+        let (y45, s45) = pop_curve(0.45);
+        assert!((y45 - -3.2).abs() < 1e-6);
+        assert!((s45 - 1.12).abs() < 1e-6);
+
+        let (y75, s75) = pop_curve(0.75);
+        assert!((y75 - 0.9).abs() < 1e-6);
+        assert!((s75 - 0.98).abs() < 1e-6);
+
+        let (y1, s1) = pop_curve(1.0);
+        assert!((y1 - 0.0).abs() < 1e-6);
+        assert!((s1 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn curtain_rises_ripple_clears_and_clock_settles_idle() {
         let mut inner = AnimInner::default();
         inner.curtains.insert(
@@ -425,35 +461,39 @@ mod tests {
                 target: 1.0,
                 tone: LampTone::Yellow,
                 ripple_age: Some(0.0),
+                pop_age: Some(0.0),
             },
         );
-        inner.apply_nudge("waybill");
 
         let mut settled = false;
         let dt = 1.0 / 60.0;
-        let mut saw_nudge = false;
+        let mut pop_frames = 0usize;
+        let mut last_pop_moving = false;
         for step in 0..120 {
-            let (active, nudge_moving) = inner.advance(dt);
-            if nudge_moving {
-                saw_nudge = true;
+            let (active, pop_moving) = inner.advance(dt);
+            if pop_moving {
+                pop_frames += 1;
             }
             if step == 25 {
                 let c = inner.curtains["waybill"];
                 assert_eq!(c.fill, 1.0);
                 assert!(c.ripple_age.is_some());
+                assert!(c.pop_age.is_some());
             }
             if !active {
+                last_pop_moving = pop_moving;
                 settled = true;
                 break;
             }
         }
-        assert!(saw_nudge);
+        assert!(pop_frames > 25);
+        assert!(!last_pop_moving);
         assert!(settled);
         let c = inner.curtains["waybill"];
         assert_eq!(c.fill, 1.0);
         assert_eq!(c.ripple_age, None);
+        assert_eq!(c.pop_age, None);
         assert_eq!(c.tone, LampTone::Yellow);
-        assert!(inner.nudge.is_empty());
         assert_eq!(inner.motion_secs, 0.0);
     }
 
@@ -467,12 +507,13 @@ mod tests {
                 target: 0.0,
                 tone: LampTone::Red,
                 ripple_age: None,
+                pop_age: None,
             },
         );
 
-        let (mid_active, mid_nudge) = inner.advance(0.10);
+        let (mid_active, mid_pop) = inner.advance(0.10);
         assert!(mid_active);
-        assert!(!mid_nudge);
+        assert!(!mid_pop);
         let mid = inner.curtains["logbook"];
         assert_eq!(mid.tone, LampTone::Red);
         assert!(mid.fill > 0.4 && mid.fill < 0.7);
