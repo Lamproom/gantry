@@ -1000,7 +1000,7 @@ pub fn build_tray_pill(
     }
 
     let icon_px = (bar_height - 16).clamp(18, 22);
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
     pill.add_css_class("gantry-pill");
     pill.set_valign(match position {
         BarPosition::Top => gtk::Align::Start,
@@ -1010,7 +1010,9 @@ pub fn build_tray_pill(
     if cfg.steam_friends && snapshot.steam_running {
         let btn = gtk::Button::with_label("\u{f1b6}");
         btn.add_css_class("gantry-mod");
+        btn.add_css_class("gantry-tray-btn");
         btn.add_css_class("gantry-icon");
+        btn.set_valign(gtk::Align::Center);
         btn.set_tooltip_text(Some("Steam\nLeft: toggle Friends List · Right: menu"));
         btn.connect_clicked(|_| {
             toggle_steam_friends();
@@ -1028,6 +1030,8 @@ pub fn build_tray_pill(
     for item in visible_items {
         let btn = gtk::Button::new();
         btn.add_css_class("gantry-mod");
+        btn.add_css_class("gantry-tray-btn");
+        btn.set_valign(gtk::Align::Center);
         btn.set_tooltip_text(Some(&item.tooltip));
         if let Some(w) = render_tray_icon(item, icon_px) {
             btn.set_child(Some(&w));

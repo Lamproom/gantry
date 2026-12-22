@@ -84,10 +84,15 @@ impl Palette {
             BarForm::Rail => "transparent",
             BarForm::Pills | BarForm::Island => self.pill_border.as_str(),
         };
+        let pill_pad_x = match cfg.form {
+            BarForm::Island => 8,
+            BarForm::Pills | BarForm::Rail => 4,
+        };
         let font = cfg.font.replace('"', "");
         let font_size = cfg.font_size.max(9);
         let pill_min_h = (cfg.height - 2).max(20);
         let slot_min_h = (cfg.height - 8).clamp(24, 32);
+        let slot_min_w = slot_min_h + 2;
         let icon_size = (font_size + 3).max(16);
         format!(
             r#"
@@ -103,7 +108,7 @@ window.gantry-bar {{
   border: 1px solid {pill_border};
   border-radius: {radius}px;
   min-height: {pill_min_h}px;
-  padding: 0 6px;
+  padding: 0 {pill_pad_x}px;
 }}
 
 .gantry-mod {{
@@ -125,10 +130,15 @@ window.gantry-bar {{
 .gantry-lamp-btn {{
   padding: 0;
   min-height: {slot_min_h}px;
+  min-width: {slot_min_w}px;
 }}
 
 .gantry-lamp-row {{
   padding: 0 7px;
+}}
+
+.gantry-lamp-btn.gantry-lamp-icon .gantry-lamp-row {{
+  padding: 0 5px;
 }}
 
 .gantry-icon {{
@@ -141,7 +151,7 @@ window.gantry-bar {{
 
 .gantry-window {{
   color: {bright};
-  padding: 0 8px;
+  padding: 0 7px;
 }}
 
 .tone-dim {{ color: {dim}; }}
@@ -157,6 +167,14 @@ window.gantry-bar {{
 .gantry-quiet-handle {{
   color: {dim};
   padding: 0 5px;
+  min-height: {slot_min_h}px;
+  min-width: 20px;
+}}
+
+.gantry-tray-btn {{
+  padding: 0 5px;
+  min-height: {slot_min_h}px;
+  min-width: {slot_min_w}px;
 }}
 
 tooltip {{
@@ -248,7 +266,9 @@ progressbar.gantry-peek-bar progress {{
             font = font,
             font_size = font_size,
             pill_min_h = pill_min_h,
+            pill_pad_x = pill_pad_x,
             slot_min_h = slot_min_h,
+            slot_min_w = slot_min_w,
             icon_size = icon_size,
             pill_bg = pill_bg,
             pill_border = pill_border,
@@ -341,10 +361,13 @@ mod tests {
         assert!(css.contains("border-radius: 0px"));
         assert!(css.contains("#fabd2f"));
         assert!(css.contains(".gantry-lamp-btn"));
+        assert!(css.contains(".gantry-lamp-icon"));
+        assert!(css.contains(".gantry-tray-btn"));
         assert!(css.contains(".tone-inverted"));
         cfg.form = BarForm::Island;
         let css2 = Palette::for_id(PaletteId::Paper).to_css(&cfg);
         assert!(css2.contains("border-radius: 18px"));
+        assert!(css2.contains("padding: 0 8px"));
         assert!(css2.contains("#235b6e"));
         assert!(css2.contains("#faf7f0"));
     }

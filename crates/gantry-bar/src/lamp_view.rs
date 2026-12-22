@@ -168,10 +168,13 @@ impl LampWidget {
                         BarPosition::Top => -raw_y,
                     };
                     if pop_y.abs() > 0.25 && ov.width() > 0 && ov.height() > 0 {
+                        let (_, nat_w, _, _) = child.measure(gtk::Orientation::Horizontal, -1);
+                        let alloc_w = nat_w.min(ov.width()).max(1);
+                        let alloc_x = (ov.width() - alloc_w) / 2;
                         Some(gdk::Rectangle::new(
-                            0,
+                            alloc_x,
                             pop_y.round() as i32,
-                            ov.width(),
+                            alloc_w,
                             ov.height(),
                         ))
                     } else {
@@ -358,6 +361,7 @@ impl LampWidget {
             *self.cached_art.borrow_mut() = None;
             self.art.set_visible(false);
         }
+        let has_art = self.art.is_visible();
 
         // Determine micro-instrument canvas width + visible label per style.
         let canvas_h = (self.state.borrow().bar_height - 8).clamp(24, 32);
@@ -414,6 +418,12 @@ impl LampWidget {
             self.label.add_css_class("gantry-icon");
         } else {
             self.label.remove_css_class("gantry-icon");
+        }
+        let is_icon_slot = !has_art && !has_alnum_label && (!has_visible_label || is_icon_only);
+        if is_icon_slot {
+            self.btn.add_css_class("gantry-lamp-icon");
+        } else {
+            self.btn.remove_css_class("gantry-lamp-icon");
         }
         // Keep active numeric/device text readable instead of dim #616e88.
         let keep_fg = tone == LampTone::Dim
@@ -590,13 +600,13 @@ fn logbook_active(frame: Option<&LampFrame>) -> bool {
 
 fn instrument_width(id: &str, _frame: Option<&LampFrame>) -> i32 {
     match id {
-        "roundhouse" => 30,
-        "switchyard" => 20,
-        "broker" => 24,
-        "logbook" => 28,
-        "tender" => 30,
-        "points" => 34,
-        "coupler" => 36,
+        "roundhouse" => 22,
+        "switchyard" => 16,
+        "broker" => 22,
+        "logbook" => 22,
+        "tender" => 22,
+        "points" => 30,
+        "coupler" => 22,
         _ => 0,
     }
 }
@@ -979,6 +989,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 .and_then(LampFrame::inferred_roundhouse_rings)
                 .unwrap_or([0.14, 0.30, 0.22]);
             let cx = w * 0.5;
+            let arc_cy = cy + 1.3;
             let calm_colors = [
                 (pal.fg.as_str(), 0.65),
                 (pal.frost.as_str(), 0.85),
@@ -987,14 +998,14 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             for (idx, (&ratio, &(base_c, base_a))) in
                 rings.iter().zip(calm_colors.iter()).enumerate()
             {
-                let r = 11.2 - idx as f64 * 3.35;
-                cr.arc(cx, cy, r, -PI * 0.75, PI * 0.75);
+                let r = 9.6 - idx as f64 * 3.0;
+                cr.arc(cx, arc_cy, r, PI * 0.75, PI * 2.25);
                 if inverted {
                     set_hex(cr, &pal.ink, 0.26);
                 } else {
                     set_hex(cr, &pal.dim, 0.30);
                 }
-                cr.set_line_width(2.2);
+                cr.set_line_width(2.0);
                 let _ = cr.stroke();
                 let span = (PI * 1.5) * ratio.clamp(0.05, 1.0);
                 let (rc, ra) = if inverted {
@@ -1008,9 +1019,9 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 } else {
                     (base_c, base_a)
                 };
-                cr.arc(cx, cy, r, -PI * 0.75, -PI * 0.75 + span);
+                cr.arc(cx, arc_cy, r, PI * 0.75, PI * 0.75 + span);
                 set_hex(cr, rc, ra);
-                cr.set_line_width(2.2);
+                cr.set_line_width(2.0);
                 let _ = cr.stroke();
             }
         }
@@ -1024,9 +1035,11 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     LampTone::Yellow | LampTone::Orange => "amber",
                     _ => "green",
                 });
-            let hx = (w - 14.0) * 0.5;
-            let hy = cy - 12.0;
-            rounded_rect(cr, hx, hy, 14.0, 24.0, 6.0);
+            let hw = 13.0;
+            let hh = 22.0;
+            let hx = (w - hw) * 0.5;
+            let hy = cy - hh * 0.5;
+            rounded_rect(cr, hx, hy, hw, hh, 5.5);
             if inverted {
                 set_hex(cr, &pal.ink, 0.92);
                 let _ = cr.fill_preserve();
@@ -1038,6 +1051,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             }
             cr.set_line_width(1.1);
             let _ = cr.stroke();
+            let lx = w * 0.5;
             for (idx, (name, col)) in [
                 ("red", &pal.red),
                 ("amber", &pal.yellow),
@@ -1046,14 +1060,14 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             .into_iter()
             .enumerate()
             {
-                let ly = hy + 4.8 + idx as f64 * 7.2;
+                let ly = hy + 4.4 + idx as f64 * 6.6;
                 let lit = active_aspect == name;
                 if lit && !inverted && name != "green" {
-                    cr.arc(hx + 7.0, ly, 5.2, 0.0, 2.0 * PI);
+                    cr.arc(lx, ly, 4.6, 0.0, 2.0 * PI);
                     set_hex(cr, col, 0.26);
                     let _ = cr.fill();
                 }
-                cr.arc(hx + 7.0, ly, if lit { 3.0 } else { 1.9 }, 0.0, 2.0 * PI);
+                cr.arc(lx, ly, if lit { 2.7 } else { 1.7 }, 0.0, 2.0 * PI);
                 let alpha = if lit {
                     if name == "green" && tone == LampTone::Green {
                         0.78
@@ -1080,19 +1094,19 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                         .or_else(|| f.percentage.map(|p| p / 100.0))
                 })
                 .unwrap_or(0.0);
-            cr.arc(cx, cy, 9.5, 0.0, 2.0 * PI);
+            cr.arc(cx, cy, 9.0, 0.0, 2.0 * PI);
             set_hex(
                 cr,
                 if inverted { &pal.ink } else { &pal.dim },
                 if inverted { 0.26 } else { 0.32 },
             );
-            cr.set_line_width(2.4);
+            cr.set_line_width(2.2);
             let _ = cr.stroke();
             if fill > 0.01 {
                 cr.arc(
                     cx,
                     cy,
-                    9.5,
+                    9.0,
                     -PI / 2.0,
                     -PI / 2.0 + 2.0 * PI * fill.clamp(0.0, 1.0),
                 );
@@ -1101,14 +1115,14 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     if inverted { &pal.ink } else { &pal.frost },
                     if inverted { 0.94 } else { 0.95 },
                 );
-                cr.set_line_width(2.4);
+                cr.set_line_width(2.2);
                 let _ = cr.stroke();
             }
             let asking = st
                 .frame
                 .as_ref()
                 .is_some_and(|f| f.asking || f.has_class("asking"));
-            cr.arc(cx, cy, 3.2, 0.0, 2.0 * PI);
+            cr.arc(cx, cy, 3.0, 0.0, 2.0 * PI);
             set_hex(
                 cr,
                 if inverted {
@@ -1138,6 +1152,9 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     .frame
                     .as_ref()
                     .is_some_and(|f| f.has_class("recording") || f.has_class("dictating"));
+                let bar_w = 2.8;
+                let step = 4.5;
+                let x0 = (w - 20.8) * 0.5;
                 for i in 0..5 {
                     let lv = st
                         .frame
@@ -1150,8 +1167,8 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                                 0.28 + 0.25 * (i % 2) as f64
                             }
                         });
-                    let bh = (lv.clamp(0.18, 1.0) * 22.0).max(4.0);
-                    rounded_rect(cr, 1.8 + i as f64 * 5.2, cy - bh * 0.5, 3.4, bh, 1.4);
+                    let bh = (lv.clamp(0.18, 1.0) * 20.0).max(4.0);
+                    rounded_rect(cr, x0 + i as f64 * step, cy - bh * 0.5, bar_w, bh, 1.3);
                     let col = if inverted {
                         &pal.ink
                     } else if rec {
@@ -1163,20 +1180,20 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     let _ = cr.fill();
                 }
             } else {
-                // Crisp centered idle microphone glyph inside fixed 28 px slot.
+                // Crisp centered idle microphone glyph inside fixed 22 px slot.
                 let cx = w * 0.5;
                 set_hex(cr, &pal.dim, 0.85);
-                cr.set_line_width(1.5);
-                rounded_rect(cr, cx - 3.0, cy - 7.5, 6.0, 9.0, 3.0);
+                cr.set_line_width(1.6);
+                rounded_rect(cr, cx - 3.2, cy - 8.0, 6.4, 9.8, 3.2);
                 let _ = cr.stroke();
                 cr.new_sub_path();
-                cr.arc(cx, cy - 0.5, 5.5, 0.0, PI);
+                cr.arc(cx, cy - 0.8, 6.0, 0.0, PI);
                 let _ = cr.stroke();
-                cr.move_to(cx, cy + 5.0);
-                cr.line_to(cx, cy + 7.8);
+                cr.move_to(cx, cy + 5.2);
+                cr.line_to(cx, cy + 8.2);
                 let _ = cr.stroke();
-                cr.move_to(cx - 2.8, cy + 7.8);
-                cr.line_to(cx + 2.8, cy + 7.8);
+                cr.move_to(cx - 3.2, cy + 8.2);
+                cr.line_to(cx + 3.2, cy + 8.2);
                 let _ = cr.stroke();
             }
         }
@@ -1210,16 +1227,21 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                         },
                     ]
                 });
+            let tank_w = 4.0;
+            let step = 5.6;
+            let x0 = (w - 20.8) * 0.5;
+            let tank_h = 19.0;
+            let y0 = cy - 9.5;
             for (i, tank) in tanks.iter().take(4).enumerate() {
-                let bx = 2.4 + i as f64 * 6.8;
-                rounded_rect(cr, bx, cy - 10.0, 4.8, 20.0, 1.5);
+                let bx = x0 + i as f64 * step;
+                rounded_rect(cr, bx, y0, tank_w, tank_h, 1.4);
                 if inverted {
                     set_hex(cr, &pal.ink, 0.26);
                 } else {
                     set_hex(cr, &pal.dim, 0.28);
                 }
                 let _ = cr.fill();
-                let fh = (20.0 * tank.fill.clamp(0.08, 1.0)).max(3.0);
+                let fh = (tank_h * tank.fill.clamp(0.08, 1.0)).max(3.0);
                 let (c, a) = if inverted {
                     (&pal.ink, 0.94)
                 } else if tank.fill < 0.08 {
@@ -1229,7 +1251,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 } else {
                     (&pal.fg, 0.62)
                 };
-                rounded_rect(cr, bx, cy + 10.0 - fh, 4.8, fh, 1.5);
+                rounded_rect(cr, bx, y0 + tank_h - fh, tank_w, fh, 1.4);
                 set_hex(cr, c, a);
                 let _ = cr.fill();
             }
@@ -1245,9 +1267,9 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 .frame
                 .as_ref()
                 .is_some_and(|f| f.has_class("muted") || f.has_class("warn"));
-            let track_x = 2.0;
-            let track_w = (w - 4.0).max(8.0);
-            rounded_rect(cr, track_x, cy - 2.6, track_w, 5.2, 2.6);
+            let track_x = 1.0;
+            let track_w = (w - 2.0).max(8.0);
+            rounded_rect(cr, track_x, cy - 2.5, track_w, 5.0, 2.5);
             if inverted {
                 set_hex(cr, &pal.ink, 0.26);
             } else {
@@ -1255,7 +1277,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             }
             let _ = cr.fill();
             let fw = (track_w * vol).max(3.0);
-            rounded_rect(cr, track_x, cy - 2.6, fw, 5.2, 2.6);
+            rounded_rect(cr, track_x, cy - 2.5, fw, 5.0, 2.5);
             set_hex(
                 cr,
                 if inverted {
@@ -1268,8 +1290,8 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 if inverted { 0.85 } else { 0.92 },
             );
             let _ = cr.fill();
-            let knob_r = 3.6;
-            let knob_x = (track_x + fw).clamp(track_x + knob_r, w - 2.0 - knob_r);
+            let knob_r = 3.5;
+            let knob_x = (track_x + fw).clamp(track_x + knob_r, w - 1.0 - knob_r);
             cr.arc(knob_x, cy, knob_r, 0.0, 2.0 * PI);
             set_hex(
                 cr,
@@ -1295,11 +1317,11 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 .as_ref()
                 .is_some_and(LampFrame::inferred_coupler_lights_on);
             let outline = if inverted { &pal.ink } else { &pal.dim };
-            rounded_rect(cr, 2.0, cy - 6.0, 20.0, 12.0, 2.5);
+            rounded_rect(cr, 1.2, cy - 5.5, 16.8, 11.0, 2.3);
             set_hex(cr, outline, if inverted { 0.94 } else { 0.78 });
             cr.set_line_width(1.4);
             let _ = cr.stroke();
-            rounded_rect(cr, 22.6, cy - 2.75, 2.0, 5.5, 0.8);
+            rounded_rect(cr, 19.0, cy - 2.5, 2.0, 5.0, 0.8);
             set_hex(cr, outline, if inverted { 0.94 } else { 0.78 });
             let _ = cr.fill();
             let (bc, ba) = if inverted {
@@ -1311,19 +1333,17 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             } else {
                 (&pal.fg, 0.72)
             };
-            let bw = (16.0 * bat.clamp(0.08, 1.0)).max(2.5);
-            rounded_rect(cr, 4.0, cy - 4.0, bw, 8.0, 1.4);
+            let bw = (12.8 * bat.clamp(0.08, 1.0)).max(2.4);
+            rounded_rect(cr, 3.2, cy - 3.5, bw, 7.0, 1.2);
             set_hex(cr, bc, ba);
             let _ = cr.fill();
             if lights_on {
-                cr.arc(31.0, cy, 3.2, 0.0, 2.0 * PI);
-                set_hex(cr, if inverted { &pal.ink } else { &pal.yellow }, 0.95);
+                cr.arc(18.6, cy - 5.8, 3.1, 0.0, 2.0 * PI);
+                set_hex(cr, if inverted { &pal.red } else { &pal.well_bg }, 0.95);
                 let _ = cr.fill();
-            } else {
-                cr.arc(31.0, cy, 2.4, 0.0, 2.0 * PI);
-                set_hex(cr, outline, 0.35);
-                cr.set_line_width(1.1);
-                let _ = cr.stroke();
+                cr.arc(18.6, cy - 5.8, 2.1, 0.0, 2.0 * PI);
+                set_hex(cr, if inverted { &pal.ink } else { &pal.yellow }, 0.98);
+                let _ = cr.fill();
             }
         }
         _ => {}
@@ -1711,14 +1731,14 @@ mod tests {
             instrument_width("switchyard", Some(&idle)),
             instrument_width("switchyard", Some(&building))
         );
-        assert_eq!(instrument_width("switchyard", Some(&building)), 20);
+        assert_eq!(instrument_width("switchyard", Some(&building)), 16);
 
         let recording = frame("◉", "recording");
         assert_eq!(
             instrument_width("logbook", Some(&idle)),
             instrument_width("logbook", Some(&recording))
         );
-        assert_eq!(instrument_width("logbook", Some(&recording)), 28);
+        assert_eq!(instrument_width("logbook", Some(&recording)), 22);
 
         let lights_on = LampFrame {
             text: "▫ 85%".into(),
@@ -1730,7 +1750,7 @@ mod tests {
             instrument_width("coupler", Some(&idle)),
             instrument_width("coupler", Some(&lights_on))
         );
-        assert_eq!(instrument_width("coupler", Some(&lights_on)), 36);
+        assert_eq!(instrument_width("coupler", Some(&lights_on)), 22);
 
         let playing = frame("Artist - Track", "playing");
         assert_eq!(
@@ -1739,10 +1759,10 @@ mod tests {
         );
         assert_eq!(instrument_width("tannoy", Some(&playing)), 0);
 
-        assert_eq!(instrument_width("roundhouse", Some(&idle)), 30);
-        assert_eq!(instrument_width("broker", Some(&idle)), 24);
-        assert_eq!(instrument_width("tender", Some(&idle)), 30);
-        assert_eq!(instrument_width("points", Some(&idle)), 34);
+        assert_eq!(instrument_width("roundhouse", Some(&idle)), 22);
+        assert_eq!(instrument_width("broker", Some(&idle)), 22);
+        assert_eq!(instrument_width("tender", Some(&idle)), 22);
+        assert_eq!(instrument_width("points", Some(&idle)), 30);
     }
 
     #[test]

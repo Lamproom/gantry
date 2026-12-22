@@ -22,9 +22,9 @@ use gantry_core::workspace::{
     ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title,
 };
 use gtk::prelude::*;
-use gtk::{gdk, glib, graphene};
+use gtk::{cairo, gdk, glib, graphene};
 use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -63,7 +63,7 @@ struct SurfaceSlot {
     prev_x: HashMap<String, f64>,
     pill_widgets: HashMap<String, gtk::Widget>,
     lamp_widgets: HashMap<String, LampWidget>,
-    quiet_controls: Vec<(gtk::Revealer, gtk::Button)>,
+    quiet_controls: Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
     ws_view: Option<WorkspaceView>,
     window_label: Option<gtk::Label>,
     structure_key: String,
@@ -1108,7 +1108,7 @@ fn build_side(
     anim: &AnimClock,
     pill_widgets: &mut HashMap<String, gtk::Widget>,
     lamp_widgets: &mut HashMap<String, LampWidget>,
-    quiet_controls: &mut Vec<(gtk::Revealer, gtk::Button)>,
+    quiet_controls: &mut Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
     ws_view_slot: &mut Option<WorkspaceView>,
     window_label_slot: &mut Option<gtk::Label>,
 ) -> gtk::Box {
@@ -1151,34 +1151,67 @@ fn build_side(
                 revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
                 revealer.set_transition_duration(260);
                 let drawer_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                drawer_box.set_margin_start(2);
                 for qw in quiet_widgets {
                     drawer_box.append(&qw);
                 }
                 revealer.set_child(Some(&drawer_box));
                 revealer.set_reveal_child(quiet_open);
 
-                let handle =
-                    gtk::Button::with_label(if quiet_open { "\u{f054}" } else { "\u{f053}" });
+                let open_cell = Rc::new(Cell::new(quiet_open));
+                let chevron = gtk::DrawingArea::new();
+                chevron.set_content_width(10);
+                chevron.set_content_height((cfg.height - 8).clamp(24, 32));
+                chevron.set_halign(gtk::Align::Center);
+                chevron.set_valign(gtk::Align::Center);
+                let dim_hex = Palette::resolve(&cfg.theme).dim;
+                let (dr, dg, db) = parse_hex_rgb(&dim_hex);
+                let open_draw = Rc::clone(&open_cell);
+                chevron.set_draw_func(move |_, cr, w, h| {
+                    let cx = w as f64 * 0.5;
+                    let cy = h as f64 * 0.5;
+                    let half_w = 2.2;
+                    let half_h = 4.2;
+                    cr.set_source_rgba(dr, dg, db, 0.90);
+                    cr.set_line_width(1.7);
+                    cr.set_line_cap(cairo::LineCap::Round);
+                    cr.set_line_join(cairo::LineJoin::Round);
+                    if open_draw.get() {
+                        cr.move_to(cx - half_w, cy - half_h);
+                        cr.line_to(cx + half_w, cy);
+                        cr.line_to(cx - half_w, cy + half_h);
+                    } else {
+                        cr.move_to(cx + half_w, cy - half_h);
+                        cr.line_to(cx - half_w, cy);
+                        cr.line_to(cx + half_w, cy + half_h);
+                    }
+                    let _ = cr.stroke();
+                });
+
+                let handle = gtk::Button::new();
+                handle.set_child(Some(&chevron));
                 handle.add_css_class("gantry-mod");
                 handle.add_css_class("gantry-quiet-handle");
-                handle.add_css_class("gantry-icon");
+                handle.set_valign(gtk::Align::Center);
                 handle.set_tooltip_text(Some("Quiet lamps"));
                 let st_click = Rc::clone(state);
                 handle.connect_clicked(move |_| {
                     let mut st = st_click.borrow_mut();
                     let next_open = !st.quiet_open;
                     st.quiet_open = next_open;
-                    let label = if next_open { "\u{f054}" } else { "\u{f053}" };
                     for s in &st.surfaces {
-                        for (rev, btn) in &s.quiet_controls {
+                        for (rev, chev, cell) in &s.quiet_controls {
                             rev.set_reveal_child(next_open);
-                            btn.set_label(label);
+                            cell.set(next_open);
+                            chev.queue_draw();
                         }
                     }
                 });
-                quiet_controls.push((revealer.clone(), handle.clone()));
-                pill.append(&handle);
-                pill.append(&revealer);
+                quiet_controls.push((revealer.clone(), chevron, open_cell));
+                let quiet_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                quiet_wrap.append(&handle);
+                quiet_wrap.append(&revealer);
+                pill.append(&quiet_wrap);
             }
 
             if pill.first_child().is_some() {
@@ -1581,6 +1614,19 @@ fn build_lamp_widget(
     }
 
     lw
+}
+
+fn parse_hex_rgb(s: &str) -> (f64, f64, f64) {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(97) as f64 / 255.0;
+        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(110) as f64 / 255.0;
+        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(136) as f64 / 255.0;
+        return (r, g, b);
+    }
+    (0.38, 0.43, 0.53)
 }
 
 fn clamp_chars(s: &str, max: usize) -> String {
