@@ -1471,7 +1471,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
 
     let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     root.set_hexpand(true);
-    root.set_height_request(cfg.height);
+    root.set_size_request(1440, cfg.height);
     root.set_valign(edge_align(cfg.position));
     root.set_overflow(gtk::Overflow::Hidden);
 
@@ -1561,6 +1561,8 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     let max_h = cfg.height;
     let app_quit = app.clone();
     let root_chk = root.clone();
+    let start_chk = start.clone();
+    let end_chk = end.clone();
     glib::timeout_add_local_once(Duration::from_millis(300), move || {
         let rw = root_chk.width();
         let rh = root_chk.height();
@@ -1569,6 +1571,27 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
                 "gantry-bar --shoot geometry assertion failed: root={rw}x{rh} (expected <=1440 x <={max_h})"
             );
             std::process::exit(1);
+        }
+        if start_chk.compute_expand(gtk::Orientation::Horizontal)
+            || end_chk.compute_expand(gtk::Orientation::Horizontal)
+        {
+            eprintln!(
+                "gantry-bar --shoot expand assertion failed: start_hexp={} end_hexp={}",
+                start_chk.compute_expand(gtk::Orientation::Horizontal),
+                end_chk.compute_expand(gtk::Orientation::Horizontal)
+            );
+            std::process::exit(1);
+        }
+        for (id, lw) in &shoot_lamps {
+            let w = lw.widget();
+            let hexp = w.compute_expand(gtk::Orientation::Horizontal);
+            let vexp = w.compute_expand(gtk::Orientation::Vertical);
+            if hexp || vexp {
+                eprintln!(
+                    "gantry-bar --shoot lamp expand assertion failed: {id} hexp={hexp} vexp={vexp}"
+                );
+                std::process::exit(1);
+            }
         }
         let res = save_widget_png(&backdrop, &window, &out_path);
         for lw in shoot_lamps.values() {

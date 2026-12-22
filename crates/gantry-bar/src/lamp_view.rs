@@ -71,8 +71,10 @@ impl LampWidget {
 
         let backdrop = gtk::DrawingArea::new();
         backdrop.set_can_target(false);
-        backdrop.set_hexpand(true);
-        backdrop.set_vexpand(true);
+        // Align::Fill without hexpand/vexpand so Overlay's main child never
+        // propagates expand upward into pills and side boxes.
+        backdrop.set_halign(gtk::Align::Fill);
+        backdrop.set_valign(gtk::Align::Fill);
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         row.add_css_class("gantry-lamp-row");
@@ -109,8 +111,8 @@ impl LampWidget {
 
         let chrome = gtk::DrawingArea::new();
         chrome.set_can_target(false);
-        chrome.set_hexpand(true);
-        chrome.set_vexpand(true);
+        chrome.set_halign(gtk::Align::Fill);
+        chrome.set_valign(gtk::Align::Fill);
 
         overlay.set_child(Some(&btn));
         overlay.add_overlay(&chrome);
