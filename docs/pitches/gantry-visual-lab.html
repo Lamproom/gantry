@@ -1,0 +1,1500 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gantry Visual Lab: Animations, Workspaces &amp; Micro-Instruments</title>
+<style>
+  :root {
+    --g-fg: var(--foreground, #eceeed);
+    --g-muted: var(--muted-foreground, #9ea6b2);
+    --g-card: var(--card, #1e2024);
+    --g-sec: var(--secondary, #2a2d32);
+    --g-border: var(--border, #41464e);
+    --g-info: var(--info, #88c0d0);
+    --g-accent-bg: var(--accent-surface, rgba(136, 192, 208, 0.14));
+    --g-ok: var(--success, #a3be8c);
+    --g-warn: var(--warning, #ebcb8b);
+    --g-bad: var(--destructive, #ea858e);
+    --g-code: var(--code-background, #15171a);
+    --g-radius: var(--radius, 10px);
+    --g-sans: var(--font-sans, "IBM Plex Sans", "Segoe UI", system-ui, sans-serif);
+    --g-mono: var(--font-mono, "PragmataPro Liga", "JetBrains Mono", ui-monospace, monospace);
+
+    /* Always-dark Nord desktop stage palette */
+    --d-wall-a: #181c22;
+    --d-wall-b: #12151a;
+    --d-pill: rgba(40, 42, 46, 0.90);
+    --d-pill-border: rgba(76, 86, 106, 0.62);
+    --d-panel: rgba(29, 31, 35, 0.97);
+    --d-tile: #282c32;
+    --d-well: #15171a;
+    --d-fg: #c5c8c6;
+    --d-bright: #eceeed;
+    --d-dim: #828c9c;
+    --d-frost: #88c0d0;
+    --d-blue: #81a1c1;
+    --d-green: #a3be8c;
+    --d-yellow: #ebcb8b;
+    --d-orange: #d08770;
+    --d-red: #bf616a;
+    --d-red-txt: #ea858e;
+    --d-purple: #b48ead;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: var(--g-sans);
+    color: var(--g-fg);
+    font-size: 13.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    display: grid;
+    gap: 24px;
+    padding-bottom: 14px;
+  }
+
+  h1, h2, h3 { margin: 0; line-height: 1.16; letter-spacing: -0.015em; font-weight: 650; }
+  h1 { font-size: clamp(24px, 4vw, 32px); }
+  h2 { font-size: clamp(18px, 2.8vw, 21px); }
+  h3 { font-size: 12.5px; font-weight: 600; }
+  p { margin: 0; max-width: 74ch; }
+  code {
+    font-family: var(--g-mono);
+    font-size: 0.85em;
+    background: var(--g-code);
+    border: 1px solid var(--g-border);
+    border-radius: 4px;
+    padding: 0 4px;
+    white-space: nowrap;
+  }
+  a { color: var(--g-info); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .eyebrow {
+    font-family: var(--g-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--g-muted);
+  }
+  .muted { color: var(--g-muted); }
+  .small { font-size: 12px; }
+  .mono { font-family: var(--g-mono); }
+
+  /* Header */
+  header.top { display: grid; gap: 10px; }
+  .top-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .badge {
+    font-family: var(--g-mono);
+    font-size: 10.5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--g-accent-bg);
+    color: var(--g-info);
+    border: 1px solid color-mix(in srgb, var(--g-info) 40%, transparent);
+    white-space: nowrap;
+  }
+  nav.jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 0;
+    border-top: 1px solid var(--g-border);
+    border-bottom: 1px solid var(--g-border);
+  }
+  nav.jump a {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--g-border);
+    background: var(--g-card);
+    color: var(--g-muted);
+    white-space: nowrap;
+  }
+  nav.jump a:hover { color: var(--g-fg); border-color: var(--g-info); text-decoration: none; }
+
+  /* Sections */
+  section.studio { display: grid; gap: 10px; scroll-margin-top: 12px; }
+  .sec-head { display: grid; gap: 3px; }
+  hr.sep { border: 0; border-top: 1px solid var(--g-border); margin: 0; }
+
+  /* Controls */
+  .ctrl-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .ctrl-lbl { font-family: var(--g-mono); font-size: 10.5px; color: var(--g-muted); margin-right: 2px; }
+  button.chip {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    color: var(--g-fg);
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: 999px;
+    padding: 3px 9px;
+    cursor: pointer;
+    white-space: nowrap;
+    line-height: 1.35;
+  }
+  button.chip:hover { border-color: var(--g-info); }
+  button.chip[aria-pressed="true"],
+  button.chip[aria-selected="true"] {
+    background: var(--g-info);
+    color: #15171a;
+    border-color: var(--g-info);
+    font-weight: 600;
+  }
+  button.chip.warn[aria-pressed="true"] {
+    background: var(--g-warn);
+    color: #15171a;
+    border-color: var(--g-warn);
+  }
+  button.chip.bad[aria-pressed="true"] {
+    background: var(--g-bad);
+    color: #15171a;
+    border-color: var(--g-bad);
+  }
+  button.chip.act:active { transform: translateY(1px); }
+  button.chip:focus-visible { outline: 2px solid var(--g-info); outline-offset: 2px; }
+
+  /* Dark desktop stage */
+  .stage {
+    position: relative;
+    background:
+      radial-gradient(480px 160px at 86% 0%, rgba(136, 192, 208, 0.13), transparent 65%),
+      radial-gradient(380px 140px at 8% 100%, rgba(180, 142, 173, 0.10), transparent 65%),
+      linear-gradient(180deg, var(--d-wall-a), var(--d-wall-b));
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    padding: 14px 16px;
+    display: grid;
+    gap: 10px;
+    color: var(--d-fg);
+    font-family: var(--g-mono);
+    overflow: hidden;
+  }
+  .stage code {
+    background: var(--d-well);
+    border-color: var(--d-pill-border);
+    color: var(--d-bright);
+    font-size: 10px;
+    padding: 0 4px;
+  }
+  .stage-top {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--d-dim);
+  }
+  .hud-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: rgba(21, 23, 26, 0.80);
+    border: 1px solid rgba(76, 86, 106, 0.5);
+    border-radius: 6px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    color: var(--d-fg);
+    white-space: nowrap;
+  }
+  .hud-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--d-dim); display: inline-block; }
+  .hud-dot.live { background: var(--d-green); box-shadow: 0 0 8px rgba(163, 190, 140, 0.7); }
+
+  /* Bar primitives */
+  .bar-scroll { overflow-x: auto; padding-bottom: 2px; }
+  .bar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 5px;
+    min-height: 34px;
+    width: 100%;
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+  .b-side { display: flex; align-items: center; gap: 4px; }
+  .pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 32px;
+    padding: 0 4px;
+    background: var(--d-pill);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 9px;
+    will-change: transform;
+  }
+  .mod {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 24px;
+    padding: 0 5px;
+    border-radius: 6px;
+    color: var(--d-fg);
+    background: transparent;
+    border: 0;
+    font: inherit;
+    cursor: pointer;
+    line-height: 1;
+    will-change: transform;
+  }
+  .mod:hover { background: rgba(129, 161, 193, 0.16); }
+  .mod svg { width: 12px; height: 12px; display: block; flex: 0 0 auto; }
+
+  .d-dim { color: var(--d-dim); }
+  .d-fg { color: var(--d-fg); }
+  .d-bright { color: var(--d-bright); }
+  .d-frost { color: var(--d-frost); }
+  .d-green { color: var(--d-green); }
+  .d-yellow { color: var(--d-yellow); }
+  .d-orange { color: var(--d-orange); }
+  .d-red { color: var(--d-red-txt); }
+  .d-purple { color: var(--d-purple); }
+
+  /* Studio 1: Motion playground */
+  .motion-stage { position: relative; min-height: 196px; align-content: space-between; }
+  .motion-drawer-zone {
+    position: relative;
+    height: 98px;
+    display: flex;
+    align-items: flex-end;
+    justify-content: flex-end;
+    padding-right: 120px;
+  }
+  .m-zone-hint {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    color: rgba(130, 140, 156, 0.55);
+    border: 1px dashed rgba(76, 86, 106, 0.35);
+    border-radius: 8px;
+    pointer-events: none;
+  }
+  @media (max-width: 560px) { .motion-drawer-zone { padding-right: 8px; } }
+  .m-drawer {
+    position: relative;
+    width: 290px;
+    max-width: 100%;
+    background: var(--d-panel);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 10px;
+    padding: 9px 11px;
+    display: grid;
+    gap: 5px;
+    font-size: 10.5px;
+    box-shadow: 0 14px 30px rgba(0, 0, 0, 0.48);
+    will-change: transform, opacity, clip-path;
+  }
+  .m-drawer-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 3px 7px;
+    background: var(--d-tile);
+    border-radius: 5px;
+    font-size: 10px;
+    will-change: transform, opacity;
+  }
+  .m-ws-wrap { position: relative; display: inline-flex; align-items: center; gap: 2px; padding: 0 2px; }
+  .m-ws-thumb {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 24px;
+    border-radius: 6px;
+    background: rgba(136, 192, 208, 0.24);
+    border: 1px solid rgba(136, 192, 208, 0.55);
+    pointer-events: none;
+    will-change: transform, width;
+  }
+  .m-ws-btn {
+    position: relative;
+    z-index: 1;
+    height: 24px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: transparent;
+    border: 0;
+    color: var(--d-fg);
+    font: inherit;
+    font-size: 10.5px;
+    cursor: pointer;
+    border-radius: 6px;
+  }
+  .m-ws-btn.on { color: var(--d-bright); font-weight: 600; }
+  .nudge-ring {
+    position: absolute;
+    inset: -3px;
+    border-radius: 8px;
+    border: 1.5px solid var(--d-yellow);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .quiet-fan {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    overflow: hidden;
+    width: 0;
+    opacity: 0;
+    will-change: width, opacity;
+  }
+  .m-tannoy { position: relative; overflow: hidden; padding-right: 6px; }
+  .m-tannoy-prog {
+    position: absolute;
+    left: 0; right: 0; bottom: 0; height: 2px;
+    background: rgba(97, 110, 136, 0.4);
+  }
+  .m-tannoy-prog i { display: block; height: 100%; background: var(--d-yellow); }
+  .vu-inline { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 12px; width: 15px; }
+  .vu-inline i { display: block; width: 2px; border-radius: 1px; background: var(--d-red-txt); height: 25%; }
+  .m-note {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 580px) { .m-note { grid-template-columns: 1fr; } }
+  .m-spec {
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 11px;
+    display: grid;
+    gap: 2px;
+  }
+  .m-spec b { font-family: var(--g-mono); font-size: 10.5px; color: var(--g-info); }
+
+  /* Studio 2: Workspaces */
+  .ws-stage-box {
+    display: grid;
+    gap: 10px;
+    min-height: 92px;
+    align-content: center;
+  }
+  .ws-card {
+    background: rgba(21, 23, 26, 0.65);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    display: grid;
+    gap: 7px;
+  }
+  .ws-card-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+  }
+  .ws-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-height: 36px;
+  }
+  .ws-item-btn {
+    background: transparent;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+    display: inline-flex;
+    align-items: center;
+  }
+  .ws-why {
+    font-size: 11px;
+    color: var(--d-dim);
+    border-top: 1px solid rgba(76, 86, 106, 0.35);
+    padding-top: 6px;
+  }
+  .ws-why b { color: var(--d-frost); font-weight: 600; }
+
+  /* Compare-all mini stack */
+  .ws-all-grid {
+    display: grid;
+    gap: 8px;
+  }
+  .ws-mini-row {
+    display: grid;
+    grid-template-columns: 128px 1fr;
+    gap: 8px;
+    align-items: center;
+    background: rgba(21, 23, 26, 0.62);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 8px;
+    padding: 7px 10px;
+  }
+  @media (max-width: 560px) { .ws-mini-row { grid-template-columns: 1fr; } }
+
+  /* Studio 3: Lamp gallery */
+  .lamp-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+  }
+  @media (max-width: 580px) { .lamp-grid { grid-template-columns: 1fr; } }
+  .lamp-card {
+    background: var(--d-panel);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 9px;
+    padding: 10px 11px;
+    display: grid;
+    gap: 7px;
+    cursor: pointer;
+    text-align: left;
+    color: var(--d-fg);
+    font: inherit;
+    width: 100%;
+  }
+  .lamp-card:hover { border-color: var(--d-frost); }
+  .lc-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+  }
+  .lc-head b { color: var(--d-bright); font-size: 11px; }
+  .lc-state {
+    font-size: 9.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(136, 192, 208, 0.14);
+    color: var(--d-frost);
+  }
+  .lc-state.yellow { background: rgba(235, 203, 139, 0.18); color: var(--d-yellow); }
+  .lc-state.red { background: rgba(191, 97, 106, 0.24); color: var(--d-red-txt); }
+  .lc-state.green { background: rgba(163, 190, 140, 0.18); color: var(--d-green); }
+  .lc-state.orange { background: rgba(208, 135, 112, 0.20); color: var(--d-orange); }
+  .lc-state.purple { background: rgba(180, 142, 173, 0.20); color: var(--d-purple); }
+  .lc-compare {
+    display: grid;
+    grid-template-columns: 1fr 1.25fr;
+    gap: 6px;
+    align-items: center;
+  }
+  .lc-slot {
+    height: 34px;
+    border-radius: 7px;
+    padding: 0 7px;
+    background: var(--d-tile);
+    border: 1px solid rgba(76, 86, 106, 0.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 10.5px;
+    overflow: hidden;
+  }
+  .lc-slot.old { background: #202328; color: var(--d-dim); }
+  .lc-slot.new { border-color: rgba(136, 192, 208, 0.4); }
+  .lc-json {
+    font-size: 9.5px;
+    color: var(--d-dim);
+    background: var(--d-well);
+    border: 1px solid rgba(76, 86, 106, 0.35);
+    border-radius: 5px;
+    padding: 3px 6px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .lc-sub {
+    display: flex;
+    justify-content: space-between;
+    font-size: 9px;
+    color: var(--d-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: -4px;
+  }
+
+  /* Cover swatch */
+  .art-sq {
+    width: 18px; height: 18px; border-radius: 3px; flex: 0 0 auto;
+    background:
+      radial-gradient(circle at 72% 72%, #b48ead 0 4.5px, transparent 5px),
+      radial-gradient(circle at 26% 24%, #eceeed 0 1px, transparent 1.5px),
+      linear-gradient(135deg, #5e81ac, #2e3440);
+  }
+  .art-sq.glow { box-shadow: 0 0 10px rgba(180, 142, 173, 0.55); }
+
+  /* Full-bar mode flipper */
+  .flip-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-height: 36px;
+    width: 100%;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .fresnel-lens {
+    width: 12px; height: 12px; border-radius: 50%;
+    display: inline-block;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+
+  @keyframes pulse-ring {
+    0% { transform: scale(0.8); opacity: 0.85; }
+    100% { transform: scale(1.75); opacity: 0; }
+  }
+  .yk-pulse { animation: pulse-ring 1.3s ease-out infinite; transform-origin: center; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .yk-pulse { animation: none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HEADER -->
+  <header class="top">
+    <div class="top-row">
+      <span class="eyebrow">LR-19 · Gantry Visual Lab · FROSTYARCH · Dec 2026</span>
+      <span class="badge">bar-anchor motion · GSK vector · 0 PUA glyphs</span>
+    </div>
+    <h1>Beyond Waybar's text box</h1>
+    <p class="small muted">Waybar hands GTK3 a string of text and CSS classes. Gantry renders every pixel on GTK4's frame clock, which unlocks three things Waybar cannot fake: damped-spring motion, shape-based workspace maps for Hyprland's scrolling layout, and micro-instrument lamps.</p>
+    <nav class="jump" aria-label="Lab studios">
+      <a href="#s-motion">1. Animations</a>
+      <a href="#s-workspaces">2. Workspace shapes</a>
+      <a href="#s-lamps">3. Lamp instruments</a>
+    </nav>
+  </header>
+
+  <hr class="sep">
+
+  <!-- ================= STUDIO 1: ANIMATIONS ================= -->
+  <section class="studio" id="s-motion">
+    <div class="sec-head">
+      <span class="eyebrow">Studio 1 · Real damped-spring physics loop</span>
+      <h2>Motion from bar-anchor's own constants</h2>
+      <p class="small muted">The controls below run a live <code>requestAnimationFrame</code> spring integrator using the exact constants from <code>bar-anchor/src/motion.rs</code>. Flip to <b>Waybar snap</b> or <b>0.25x slow-mo</b> to inspect the difference.</p>
+    </div>
+
+    <div class="ctrl-row">
+      <span class="ctrl-lbl">Mode:</span>
+      <button type="button" class="chip" id="m-mode-spring" aria-pressed="true">Gantry spring (GSK)</button>
+      <button type="button" class="chip bad" id="m-mode-snap" aria-pressed="false">Waybar snap (instant CSS)</button>
+      <span class="ctrl-lbl" style="margin-left:6px">Speed:</span>
+      <button type="button" class="chip" id="m-spd-1" aria-pressed="true">1x Real-time</button>
+      <button type="button" class="chip warn" id="m-spd-slow" aria-pressed="false">0.25x Slow-mo</button>
+    </div>
+    <div class="ctrl-row">
+      <span class="ctrl-lbl">Trigger:</span>
+      <button type="button" class="chip act" id="tr-ws">Workspace glide</button>
+      <button type="button" class="chip act" id="tr-reflow">Pill reflow (Tannoy / Layover)</button>
+      <button type="button" class="chip act" id="tr-nudge">State nudge (Switchyard)</button>
+      <button type="button" class="chip act" id="tr-drawer">Drawer unfold</button>
+      <button type="button" class="chip act" id="tr-quiet">Quiet accordion</button>
+      <button type="button" class="chip" id="tr-live" aria-pressed="true">60 fps VU / progress</button>
+    </div>
+
+    <div class="stage motion-stage" id="motion-stage">
+      <div class="stage-top">
+        <span class="hud-pill"><span class="hud-dot live" id="fps-dot"></span><span id="fps-readout">60 fps active (signal)</span></span>
+        <span id="motion-event-label" class="d-dim">Try any trigger above, or click ws 1/4/5/6 and Yard directly</span>
+      </div>
+
+      <div class="motion-drawer-zone">
+        <div class="m-zone-hint" id="m-zone-hint">Click "Drawer unfold" or "Yard" to spring open (clip-path 0.45 -> 1.0, zero scale)</div>
+        <div class="m-drawer" id="m-drawer" style="display:none; opacity:0">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <b class="d-yellow" style="font-size:10.5px;letter-spacing:0.08em">SWITCHYARD · MAIN LINE</b>
+            <span class="d-dim" style="font-size:9.5px">clip-reveal 0.45 -> 1.0 (no scale)</span>
+          </div>
+          <div class="m-drawer-row"><span>dxt: skill-clips</span><span class="d-yellow">rime · 64%</span></div>
+          <div class="m-drawer-row"><span>det33: web tests</span><span class="d-frost">queued #1</span></div>
+          <div class="m-drawer-row"><span>readme-drift</span><span class="d-green">green · 4.9s</span></div>
+        </div>
+      </div>
+
+      <div class="bar-scroll">
+        <div class="bar" id="m-bar">
+          <div class="b-side">
+            <div class="pill" id="m-pill-ws">
+              <div class="m-ws-wrap" id="m-ws-wrap">
+                <span class="m-ws-thumb" id="m-ws-thumb"></span>
+                <button type="button" class="m-ws-btn" data-mws="0">1 web</button>
+                <button type="button" class="m-ws-btn on" data-mws="1">4 code</button>
+                <button type="button" class="m-ws-btn" data-mws="2">5 notes</button>
+                <button type="button" class="m-ws-btn" data-mws="3">6 tasks</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="b-side" id="m-right-side">
+            <div class="pill" id="m-pill-tannoy">
+              <span class="mod m-tannoy" id="m-tannoy-mod">
+                <span class="art-sq" style="width:14px;height:14px"></span>
+                <span class="d-yellow" style="font-size:10px">Lanterns</span>
+                <span class="m-tannoy-prog"><i id="m-tannoy-bar" style="width:49%"></i></span>
+              </span>
+            </div>
+
+            <div class="pill" id="m-pill-lamps">
+              <span class="mod d-green" title="Roundhouse">
+                <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="4" fill="currentColor"/></svg>
+              </span>
+              <button type="button" class="mod d-yellow" id="m-yard-btn" title="Switchyard: click to unfold drawer">
+                <span class="nudge-ring" id="m-nudge-ring"></span>
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="5" y="1.5" width="6" height="10" rx="3"/><circle cx="8" cy="4.7" r="1.2" fill="currentColor" stroke="none"/><circle cx="8" cy="8.3" r="1.2" fill="currentColor" stroke="none"/><path d="M8 11.5v3"/></svg>
+                <span>Yard</span>
+              </button>
+              <span class="mod d-red" title="Logbook live VU">
+                <span class="vu-inline" id="m-vu"><i></i><i></i><i></i><i></i><i></i></span>
+              </span>
+            </div>
+
+            <div class="pill" id="m-pill-layover" style="display:none">
+              <span class="mod d-yellow" style="font-size:10px">
+                <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 9.8A5.5 5.5 0 0 1 6.2 2.5a4.6 4.6 0 1 0 7.3 7.3z"/></svg>
+                <span>59m</span>
+              </span>
+            </div>
+
+            <div class="pill" id="m-pill-desk">
+              <button type="button" class="mod d-dim" id="m-chev-btn" title="Toggle quiet lamps">
+                <svg id="m-chev-svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M10 4L6 8l4 4"/></svg>
+              </button>
+              <span class="quiet-fan" id="m-quiet-fan">
+                <span class="mod d-dim" style="padding:0 3px" title="Layover">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M13.5 9.8A5.5 5.5 0 0 1 6.2 2.5a4.6 4.6 0 1 0 7.3 7.3z"/></svg>
+                </span>
+                <span class="mod d-dim" style="padding:0 3px" title="Daypress">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3.5 12.5C3.5 6.5 7.5 3.5 13 3.5c0 5.5-3 9-9.5 9z"/></svg>
+                </span>
+                <span class="mod d-dim" style="padding:0 3px" title="Clipboard">
+                  <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="3.5" width="8" height="10" rx="1.5"/><path d="M6 3.5a2 2 0 0 1 4 0"/></svg>
+                </span>
+              </span>
+              <span class="mod d-purple" style="font-size:10px">19:16</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="m-note">
+      <div class="m-spec"><b>Motion::PANEL (340 / 24)</b><span class="muted">Reveal clip 0.45 -> 1.0, rise 26px. Zero scale, avoiding Pango font-cache bloat (~15 MB/open in Switchyard).</span></div>
+      <div class="m-spec"><b>Motion::ROW (420 / 26)</b><span class="muted">Rows slide 12px and fade in at <code>70 + n*26 ms</code> stagger after the drawer frame settles.</span></div>
+      <div class="m-spec"><b>Motion::NUDGE (600 / 18)</b><span class="muted">4px kick + ring bloom settles in ~320 ms. Frame clock drops to <b>0 Hz idle</b> once settled.</span></div>
+    </div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= STUDIO 2: WORKSPACE SHAPES ================= -->
+  <section class="studio" id="s-workspaces">
+    <div class="sec-head">
+      <span class="eyebrow">Studio 2 · Five non-Waybar workspace concepts</span>
+      <h2>Shape-based workspaces for Hyprland's scrolling layout</h2>
+      <p class="small muted">FROSTYARCH runs Hyprland's scrolling tape across G9 PBP (<code>DP-3</code> left: ws 1, 4, 5, 6; <code>DP-2</code> right: ws 2, 3, 7, plus silent agent playpen <code>ws 10</code>). Waybar can only print text tokens.</p>
+    </div>
+
+    <div class="ctrl-row" role="tablist" aria-label="Workspace design concepts">
+      <button type="button" class="chip" role="tab" data-wstab="tape" aria-selected="true">1. Scrolling tape</button>
+      <button type="button" class="chip" role="tab" data-wstab="rail" aria-selected="false">2. Signal block</button>
+      <button type="button" class="chip" role="tab" data-wstab="shapes" aria-selected="false">3. Shape grammar</button>
+      <button type="button" class="chip" role="tab" data-wstab="blueprint" aria-selected="false">4. G9 blueprint</button>
+      <button type="button" class="chip" role="tab" data-wstab="heat" aria-selected="false">5. Heat &amp; trail</button>
+      <button type="button" class="chip" role="tab" data-wstab="all" aria-selected="false">Compare all 5</button>
+    </div>
+
+    <div class="ctrl-row">
+      <span class="ctrl-lbl">Tape (ws 4):</span>
+      <button type="button" class="chip act" id="ws-pan-l">Super+H</button>
+      <button type="button" class="chip act" id="ws-pan-r">Super+L</button>
+      <button type="button" class="chip act" id="ws-col-w">Col width: 0.50</button>
+      <span class="ctrl-lbl" style="margin-left:4px">Events:</span>
+      <button type="button" class="chip bad" id="ws-ev-urgent" aria-pressed="false">Slack urgent (ws 2)</button>
+      <button type="button" class="chip warn" id="ws-ev-agent" aria-pressed="true">Agent shot (ws 10)</button>
+      <button type="button" class="chip" id="ws-ev-mute" aria-pressed="false">Mute ws 4</button>
+    </div>
+
+    <div class="stage" id="ws-stage"></div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= STUDIO 3: ALTERNATIVE LAMP REPRESENTATIONS ================= -->
+  <section class="studio" id="s-lamps">
+    <div class="sec-head">
+      <span class="eyebrow">Studio 3 · Micro-instruments inside a 34px bar</span>
+      <h2>Alternative lamp renderings</h2>
+      <p class="small muted">Keep <code>text</code> and <code>class</code> for Waybar, add optional JSON telemetry (<code>ring</code>, <code>levels</code>, <code>tanks</code>, <code>strip</code>), and let Gantry draw crisp GSK vectors. Click any lamp card below to cycle its live state.</p>
+    </div>
+
+    <div class="ctrl-row">
+      <span class="ctrl-lbl">Full-bar style:</span>
+      <button type="button" class="chip" data-bstyle="waybar" aria-pressed="false">Waybar text today</button>
+      <button type="button" class="chip" data-bstyle="instruments" aria-pressed="true">Gantry Micro-Instruments</button>
+      <button type="button" class="chip" data-bstyle="fresnel" aria-pressed="false">Fresnel Minimal</button>
+    </div>
+
+    <div class="stage">
+      <div class="stage-top">
+        <span class="d-bright" id="flip-label">Gantry Micro-Instruments · gauges, arcs, VU bars, day ribbon inside 34px</span>
+        <span class="d-dim">click any card below to test states</span>
+      </div>
+      <div class="bar-scroll">
+        <div class="flip-bar" id="flip-bar"></div>
+      </div>
+    </div>
+
+    <div class="stage" style="padding:12px">
+      <div class="lamp-grid" id="lamp-grid"></div>
+    </div>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  // ==================== SHARED SPRING INTEGRATOR ====================
+  // Real semi-implicit Euler spring matching bar-anchor/src/motion.rs
+  function stepSpring(s, k, c, dt) {
+    const sub = 4;
+    const h = dt / sub;
+    for (let i = 0; i < sub; i++) {
+      const f = -k * (s.x - s.target) - c * s.v;
+      s.v += f * h;
+      s.x += s.v * h;
+    }
+    if (Math.abs(s.x - s.target) < 0.002 && Math.abs(s.v) < 0.002) {
+      s.x = s.target;
+      s.v = 0;
+      return true;
+    }
+    return false;
+  }
+
+  // ==================== STUDIO 1: MOTION LAB ====================
+  const mState = {
+    mode: 'spring', // 'spring' | 'snap'
+    speed: 1.0,
+    wsIdx: 1,
+    reflowAlt: false,
+    drawerOpen: false,
+    quietOpen: false,
+    liveActive: true,
+    t: 0,
+    drawerCloseStart: null
+  };
+
+  const sp = {
+    wsX: { x: 0, v: 0, target: 0 },
+    wsW: { x: 52, v: 0, target: 52 },
+    drawer: { x: 0, v: 0, target: 0 },
+    rows: [
+      { x: 0, v: 0, target: 0, delay: 0 },
+      { x: 0, v: 0, target: 0, delay: 0 },
+      { x: 0, v: 0, target: 0, delay: 0 }
+    ],
+    nudge: { x: 0, v: 0, target: 0 },
+    ring: { x: 0, v: 0, target: 0 },
+    quiet: { x: 0, v: 0, target: 0 },
+    tannoyShift: { x: 0, v: 0, target: 0 },
+    lampsShift: { x: 0, v: 0, target: 0 }
+  };
+
+  const mWsWrap = document.getElementById('m-ws-wrap');
+  const mWsThumb = document.getElementById('m-ws-thumb');
+  const mWsBtns = Array.from(document.querySelectorAll('[data-mws]'));
+  const mDrawer = document.getElementById('m-drawer');
+  const mDrawerRows = Array.from(mDrawer.querySelectorAll('.m-drawer-row'));
+  const mYardBtn = document.getElementById('m-yard-btn');
+  const mNudgeRing = document.getElementById('m-nudge-ring');
+  const mQuietFan = document.getElementById('m-quiet-fan');
+  const mChevSvg = document.getElementById('m-chev-svg');
+  const mPillTannoy = document.getElementById('m-pill-tannoy');
+  const mPillLayover = document.getElementById('m-pill-layover');
+  const mPillLamps = document.getElementById('m-pill-lamps');
+  const mVuBars = Array.from(document.querySelectorAll('#m-vu i'));
+  const mTannoyBar = document.getElementById('m-tannoy-bar');
+  const fpsReadout = document.getElementById('fps-readout');
+  const fpsDot = document.getElementById('fps-dot');
+  const mEventLabel = document.getElementById('motion-event-label');
+
+  let mRaf = null;
+  let mLast = 0;
+
+  function syncWsTarget(instant) {
+    const btn = mWsBtns[mState.wsIdx];
+    if (!btn) return;
+    const x = btn.offsetLeft;
+    const w = btn.offsetWidth;
+    sp.wsX.target = x;
+    sp.wsW.target = w;
+    if (instant || mState.mode === 'snap') {
+      sp.wsX.x = x; sp.wsX.v = 0;
+      sp.wsW.x = w; sp.wsW.v = 0;
+    }
+    mWsBtns.forEach((b, i) => b.classList.toggle('on', i === mState.wsIdx));
+  }
+
+  function ensureLoop() {
+    if (mRaf !== null) return;
+    mLast = performance.now();
+    mRaf = requestAnimationFrame(tickMotion);
+  }
+
+  function tickMotion(now) {
+    const rawDt = Math.min(0.05, (now - mLast) / 1000);
+    mLast = now;
+    const dt = rawDt * mState.speed;
+    mState.t += dt;
+
+    let allSettled = true;
+    const snap = mState.mode === 'snap';
+
+    if (snap) {
+      sp.wsX.x = sp.wsX.target; sp.wsX.v = 0;
+      sp.wsW.x = sp.wsW.target; sp.wsW.v = 0;
+      sp.quiet.x = sp.quiet.target; sp.quiet.v = 0;
+      sp.nudge.x = 0; sp.nudge.v = 0;
+      sp.ring.x = 0; sp.ring.v = 0;
+      sp.tannoyShift.x = 0; sp.tannoyShift.v = 0;
+      sp.lampsShift.x = 0; sp.lampsShift.v = 0;
+      sp.drawer.x = sp.drawer.target; sp.drawer.v = 0;
+      sp.rows.forEach(r => { r.x = r.target; r.v = 0; });
+    } else {
+      allSettled = stepSpring(sp.wsX, 340, 24, dt) && allSettled;
+      allSettled = stepSpring(sp.wsW, 340, 24, dt) && allSettled;
+      allSettled = stepSpring(sp.quiet, 340, 26, dt) && allSettled;
+      allSettled = stepSpring(sp.nudge, 600, 18, dt) && allSettled;
+      allSettled = stepSpring(sp.ring, 260, 22, dt) && allSettled;
+      allSettled = stepSpring(sp.tannoyShift, 340, 24, dt) && allSettled;
+      allSettled = stepSpring(sp.lampsShift, 340, 24, dt) && allSettled;
+
+      if (mState.drawerOpen) {
+        allSettled = stepSpring(sp.drawer, 340, 24, dt) && allSettled;
+        sp.rows.forEach(r => {
+          if (r.delay > 0) {
+            r.delay -= dt * 1000;
+            allSettled = false;
+          } else {
+            allSettled = stepSpring(r, 420, 26, dt) && allSettled;
+          }
+        });
+      } else if (sp.drawer.x > 0.002) {
+        // 170 ms close ease from motion.rs
+        sp.drawer.x = Math.max(0, sp.drawer.x - dt / 0.17);
+        sp.rows.forEach(r => { r.x = sp.drawer.x; });
+        allSettled = false;
+      } else {
+        sp.drawer.x = 0;
+      }
+    }
+
+    // Apply workspace thumb
+    mWsThumb.style.transform = `translateX(${sp.wsX.x.toFixed(1)}px)`;
+    mWsThumb.style.width = `${Math.max(12, sp.wsW.x).toFixed(1)}px`;
+
+    // Apply quiet accordion
+    const q = Math.max(0, Math.min(1.06, sp.quiet.x));
+    mQuietFan.style.width = `${Math.max(0, q * 66).toFixed(1)}px`;
+    mQuietFan.style.opacity = `${Math.max(0, Math.min(1, q)).toFixed(2)}`;
+    mChevSvg.style.transform = `rotate(${(q * 180).toFixed(1)}deg)`;
+
+    // Apply nudge (Motion::NUDGE: 4px lift + Fresnel bloom)
+    mYardBtn.style.transform = `translateY(${(-sp.nudge.x * 4.5).toFixed(2)}px)`;
+    mNudgeRing.style.opacity = `${Math.max(0, Math.min(1, sp.ring.x)).toFixed(2)}`;
+    mNudgeRing.style.transform = `scale(${(1 + (1 - sp.ring.x) * 0.25).toFixed(3)})`;
+
+    // Apply FLIP pill reflow offsets
+    mPillTannoy.style.transform = `translateX(${sp.tannoyShift.x.toFixed(1)}px)`;
+    mPillLamps.style.transform = `translateX(${sp.lampsShift.x.toFixed(1)}px)`;
+
+    // Apply drawer unfold (CLIP REVEAL + Y translate, NEVER scale)
+    const dp = Math.max(0, sp.drawer.x);
+    const zHint = document.getElementById('m-zone-hint');
+    if (dp <= 0.004 && !mState.drawerOpen) {
+      mDrawer.style.display = 'none';
+      if (zHint) zHint.style.opacity = '1';
+    } else {
+      mDrawer.style.display = 'grid';
+      if (zHint) zHint.style.opacity = '0';
+      const rev = 0.45 + Math.min(1.03, dp) * 0.55;
+      const topPct = Math.max(0, (1 - rev) * 100);
+      const dy = (1 - dp) * 26;
+      mDrawer.style.clipPath = `inset(${topPct.toFixed(1)}% 0 0 0 round 10px)`;
+      mDrawer.style.transform = `translateY(${dy.toFixed(1)}px)`;
+      mDrawer.style.opacity = `${Math.max(0, Math.min(1, dp * 1.15)).toFixed(2)}`;
+      mDrawerRows.forEach((row, i) => {
+        const rp = sp.rows[i].x;
+        row.style.transform = `translateY(${((1 - rp) * 12).toFixed(1)}px)`;
+        row.style.opacity = `${Math.max(0, Math.min(1, rp)).toFixed(2)}`;
+      });
+    }
+
+    // Apply live VU + progress needle
+    if (mState.liveActive) {
+      allSettled = false;
+      mVuBars.forEach((b, i) => {
+        const h = 22 + Math.abs(Math.sin(mState.t * 4.2 + i * 1.15)) * 72;
+        b.style.height = `${h.toFixed(0)}%`;
+      });
+      const pct = 20 + ((mState.t * 4.5) % 65);
+      mTannoyBar.style.width = `${pct.toFixed(1)}%`;
+    } else {
+      mVuBars.forEach(b => { b.style.height = '18%'; });
+    }
+
+    if (allSettled) {
+      fpsDot.classList.remove('live');
+      fpsReadout.textContent = '0 Hz idle (frame clock paused)';
+      mRaf = null;
+    } else {
+      fpsDot.classList.add('live');
+      const modeTag = snap ? 'snap' : `${mState.speed === 1 ? '1x' : '0.25x'} spring`;
+      fpsReadout.textContent = `60 fps active (${modeTag})`;
+      mRaf = requestAnimationFrame(tickMotion);
+    }
+  }
+
+  function triggerWs(idx) {
+    mState.wsIdx = idx;
+    syncWsTarget(false);
+    mEventLabel.textContent = `Workspace glide -> ws ${['1 web', '4 code', '5 notes', '6 tasks'][idx]} (340/24 spring)`;
+    ensureLoop();
+  }
+
+  function triggerDrawer(forceState) {
+    mState.drawerOpen = forceState !== undefined ? forceState : !mState.drawerOpen;
+    if (mState.drawerOpen) {
+      sp.drawer.target = 1;
+      sp.rows.forEach((r, i) => { r.x = 0; r.v = 0; r.target = 1; r.delay = 70 + i * 26; });
+      mEventLabel.textContent = 'Motion::PANEL unfold (clip-path 0.45 -> 1.0, zero scale)';
+    } else {
+      sp.drawer.target = 0;
+      mEventLabel.textContent = 'Drawer closed (170 ms linear ease)';
+    }
+    ensureLoop();
+  }
+
+  function triggerNudge() {
+    sp.nudge.x = 1.0; sp.nudge.v = 3.2; sp.nudge.target = 0;
+    sp.ring.x = 1.0; sp.ring.v = 0; sp.ring.target = 0;
+    mEventLabel.textContent = 'Motion::NUDGE (600/18 kick + ring bloom)';
+    ensureLoop();
+  }
+
+  function triggerReflow() {
+    const tFirst = mPillTannoy.getBoundingClientRect().left;
+    const lFirst = mPillLamps.getBoundingClientRect().left;
+    mState.reflowAlt = !mState.reflowAlt;
+    mPillLayover.style.display = mState.reflowAlt ? 'inline-flex' : 'none';
+    const tLast = mPillTannoy.getBoundingClientRect().left;
+    const lLast = mPillLamps.getBoundingClientRect().left;
+    if (mState.mode === 'spring') {
+      sp.tannoyShift.x = tFirst - tLast; sp.tannoyShift.v = 0; sp.tannoyShift.target = 0;
+      sp.lampsShift.x = lFirst - lLast; sp.lampsShift.v = 0; sp.lampsShift.target = 0;
+    }
+    mEventLabel.textContent = mState.reflowAlt ? 'FLIP reflow: Layover promoted in-place' : 'FLIP reflow: Layover returned to drawer';
+    ensureLoop();
+  }
+
+  function triggerQuiet() {
+    mState.quietOpen = !mState.quietOpen;
+    sp.quiet.target = mState.quietOpen ? 1 : 0;
+    mEventLabel.textContent = mState.quietOpen ? 'Quiet accordion opened' : 'Quiet accordion folded';
+    ensureLoop();
+  }
+
+  mWsBtns.forEach((b, i) => b.addEventListener('click', () => triggerWs(i)));
+  mYardBtn.addEventListener('click', () => triggerDrawer());
+  document.getElementById('m-chev-btn').addEventListener('click', triggerQuiet);
+  document.getElementById('tr-ws').addEventListener('click', () => triggerWs((mState.wsIdx + 1) % 4));
+  document.getElementById('tr-reflow').addEventListener('click', triggerReflow);
+  document.getElementById('tr-nudge').addEventListener('click', triggerNudge);
+  document.getElementById('tr-drawer').addEventListener('click', () => triggerDrawer());
+  document.getElementById('tr-quiet').addEventListener('click', triggerQuiet);
+  document.getElementById('tr-live').addEventListener('click', e => {
+    mState.liveActive = !mState.liveActive;
+    e.currentTarget.setAttribute('aria-pressed', String(mState.liveActive));
+    mEventLabel.textContent = mState.liveActive ? 'Signal active: 60 fps canvas' : 'Signal stopped: spring settles to 0 Hz';
+    ensureLoop();
+  });
+  document.getElementById('m-mode-spring').addEventListener('click', () => {
+    mState.mode = 'spring';
+    document.getElementById('m-mode-spring').setAttribute('aria-pressed', 'true');
+    document.getElementById('m-mode-snap').setAttribute('aria-pressed', 'false');
+    mEventLabel.textContent = 'Gantry spring physics active';
+    ensureLoop();
+  });
+  document.getElementById('m-mode-snap').addEventListener('click', () => {
+    mState.mode = 'snap';
+    document.getElementById('m-mode-spring').setAttribute('aria-pressed', 'false');
+    document.getElementById('m-mode-snap').setAttribute('aria-pressed', 'true');
+    mEventLabel.textContent = 'Waybar snap mode: zero spring, instant jumps';
+    ensureLoop();
+  });
+  document.getElementById('m-spd-1').addEventListener('click', () => {
+    mState.speed = 1.0;
+    document.getElementById('m-spd-1').setAttribute('aria-pressed', 'true');
+    document.getElementById('m-spd-slow').setAttribute('aria-pressed', 'false');
+  });
+  document.getElementById('m-spd-slow').addEventListener('click', () => {
+    mState.speed = 0.25;
+    document.getElementById('m-spd-1').setAttribute('aria-pressed', 'false');
+    document.getElementById('m-spd-slow').setAttribute('aria-pressed', 'true');
+  });
+  // Initial position after layout
+  requestAnimationFrame(() => { syncWsTarget(true); ensureLoop(); });
+
+  // ==================== STUDIO 2: WORKSPACE SHAPES ====================
+  const W_PRESETS = [0.33, 0.50, 0.67, 1.00];
+  const wsState = {
+    tab: 'tape',
+    active: 4,
+    tapeOffset: 0, // 0 shows [T3, Neovide], 1 shows [Neovide, Kitty]
+    colWIdx: 1,
+    slackUrgent: false,
+    agentShot: true,
+    ws4Muted: false,
+    trail: [1, 5, 4]
+  };
+
+  const WS_DEFS = [
+    { id: 1, mon: 'dp3', label: 'web', heat: 0.22, mic: false, wins: [{ cls: 'browser', col: '#88c0d0', w: 1.0, name: 'Chrome' }] },
+    { id: 4, mon: 'dp3', label: 'code', heat: 0.68, mic: false, wins: [
+      { cls: 'agent', col: '#b48ead', w: 0.5, name: 'T3 Code' },
+      { cls: 'code', col: '#81a1c1', w: 0.5, name: 'Neovide' },
+      { cls: 'term', col: '#a3be8c', w: 0.33, name: 'kitty' }
+    ]},
+    { id: 5, mon: 'dp3', label: 'notes', heat: 0.14, mic: false, wins: [{ cls: 'code', col: '#81a1c1', w: 0.67, name: 'Notes' }] },
+    { id: 6, mon: 'dp3', label: 'tasks', heat: 0.18, mic: false, wins: [{ cls: 'term', col: '#ebcb8b', w: 0.5, name: 'Waybill' }] },
+    { id: 2, mon: 'dp2', label: 'comms', heat: 0.31, mic: true, wins: [
+      { cls: 'comms', col: '#88c0d0', w: 0.5, name: 'Slack' },
+      { cls: 'comms', col: '#a3be8c', w: 0.5, name: 'Zoom' }
+    ]},
+    { id: 3, mon: 'dp2', label: 'disc', heat: 0.25, mic: false, wins: [{ cls: 'comms', col: '#b48ead', w: 0.5, name: 'Discord' }] },
+    { id: 7, mon: 'dp2', label: 'godot', heat: 0.91, mic: false, wins: [{ cls: 'game', col: '#d08770', w: 1.0, name: 'Godot' }] }
+  ];
+
+  function selectWs(id) {
+    wsState.active = id;
+    wsState.trail = wsState.trail.filter(x => x !== id).slice(-2);
+    wsState.trail.push(id);
+    renderWs();
+  }
+
+  function appShapeSvg(cls, col, sz) {
+    const s = sz || 10;
+    if (cls === 'browser') return `<svg width="${s}" height="${s}" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5" fill="${col}"/></svg>`;
+    if (cls === 'code' || cls === 'term') return `<svg width="${s}" height="${s}" viewBox="0 0 12 12"><rect x="1.8" y="1.8" width="8.4" height="8.4" rx="2.2" fill="${col}"/></svg>`;
+    if (cls === 'comms') return `<svg width="${s}" height="${s}" viewBox="0 0 12 12"><polygon points="6,1 11,6 6,11 1,6" fill="${col}"/></svg>`;
+    if (cls === 'game') return `<svg width="${s}" height="${s}" viewBox="0 0 12 12"><polygon points="6,1.2 11.2,10.2 0.8,10.2" fill="${col}"/></svg>`;
+    return `<svg width="${s}" height="${s}" viewBox="0 0 12 12"><polygon points="6,1 10.6,3.5 10.6,8.5 6,11 1.4,8.5 1.4,3.5" fill="${col}"/></svg>`;
+  }
+
+  function buildTapeView(mini) {
+    const activeW = W_PRESETS[wsState.colWIdx];
+    const items = WS_DEFS.map(w => {
+      const isAct = wsState.active === w.id;
+      const isUrg = w.id === 2 && wsState.slackUrgent;
+      const wCount = w.id === 4 ? 3 : w.wins.length;
+      const vpW = w.id === 4 ? 46 : 30;
+      const h = mini ? 22 : 28;
+      let colsSvg = '';
+      if (w.id === 4) {
+        const cw = [activeW * 36, 18, 12];
+        const totalX = [0, cw[0] + 2, cw[0] + cw[1] + 4];
+        const shift = wsState.tapeOffset === 0 ? 0 : -(cw[0] + 2);
+        const vpX = 4;
+        colsSvg = `
+          <rect x="${vpX + shift}" y="4" width="${cw[0]}" height="${h - 8}" rx="2" fill="#b48ead" opacity="0.92"/>
+          <rect x="${vpX + totalX[1] + shift}" y="4" width="${cw[1]}" height="${h - 8}" rx="2" fill="#81a1c1" opacity="${wsState.tapeOffset === 0 ? '0.88' : '0.92'}"/>
+          <rect x="${vpX + totalX[2] + shift}" y="4" width="${cw[2]}" height="${h - 8}" rx="2" fill="#a3be8c" opacity="${wsState.tapeOffset === 0 ? '0.35' : '0.9'}"/>
+          <rect x="2" y="2" width="${vpW - 4}" height="${h - 4}" rx="3.5" fill="none" stroke="${isAct ? '#88c0d0' : '#4c566a'}" stroke-width="${isAct ? '1.6' : '1'}"/>
+        `;
+      } else {
+        const gap = 2;
+        const unit = (vpW - 6 - gap * (w.wins.length - 1)) / w.wins.length;
+        colsSvg = w.wins.map((c, idx) =>
+          `<rect x="${3 + idx * (unit + gap)}" y="4" width="${Math.max(4, unit)}" height="${h - 8}" rx="1.8" fill="${c.col}" opacity="${isAct ? '0.95' : '0.52'}"/>`
+        ).join('');
+      }
+      const border = isUrg ? '#bf616a' : (isAct ? '#88c0d0' : 'rgba(76,86,106,0.55)');
+      const bg = isUrg ? 'rgba(191,97,106,0.2)' : (isAct ? 'rgba(136,192,208,0.12)' : 'rgba(40,42,46,0.85)');
+      const muteDot = (w.id === 4 && wsState.ws4Muted) ? `<circle cx="${vpW - 4}" cy="4" r="2.5" fill="#ebcb8b"/>` : '';
+      return `<button type="button" class="ws-item-btn" data-ws-pick="${w.id}" title="ws ${w.id} (${w.label}, ${wCount} windows)">
+        <svg width="${vpW}" height="${h}" viewBox="0 0 ${vpW} ${h}" style="background:${bg};border:1px solid ${border};border-radius:5px">
+          ${colsSvg}${muteDot}
+        </svg>
+      </button>`;
+    }).join('');
+    const agentBadge = wsState.agentShot ? `<span style="display:inline-flex;align-items:center;gap:3px;padding:2px 6px;border-radius:5px;border:1px dashed #ebcb8b;color:#ebcb8b;font-size:9.5px">ws10 cam</span>` : '';
+    return `<div class="ws-strip">${items}${agentBadge}</div>`;
+  }
+
+  function buildRailView(mini) {
+    const h = mini ? 24 : 34;
+    const nodes = WS_DEFS.map((w, idx) => {
+      const cx = idx < 4 ? 26 + idx * 54 : 52 + idx * 54;
+      const isAct = wsState.active === w.id;
+      const isUrg = w.id === 2 && wsState.slackUrgent;
+      const capW = 14 + w.wins.length * 7;
+      const fill = isUrg ? '#bf616a' : (isAct ? '#88c0d0' : '#4c566a');
+      const node = isAct
+        ? `<polygon points="${cx},${h / 2 - 8} ${cx + 9},${h / 2} ${cx},${h / 2 + 8} ${cx - 9},${h / 2}" fill="#88c0d0" stroke="#15171a" stroke-width="1.5"/>`
+        : `<rect x="${cx - capW / 2}" y="${h / 2 - 5}" width="${capW}" height="10" rx="5" fill="${fill}"/>`;
+      const lbl = mini ? '' : `<text x="${cx}" y="${h - 1}" text-anchor="middle" fill="${isAct ? '#eceeed' : '#828c9c'}" font-size="8" font-family="var(--g-mono)">${w.id}</text>`;
+      return `<g style="cursor:pointer" data-ws-pick="${w.id}">${node}${lbl}</g>`;
+    }).join('');
+    const sidingX = 432;
+    const siding = `<path d="M ${sidingX - 18} ${h / 2} L ${sidingX} ${h / 2 - 8} L ${sidingX + 34} ${h / 2 - 8}" fill="none" stroke="${wsState.agentShot ? '#ebcb8b' : '#4c566a'}" stroke-width="1.5" stroke-dasharray="3 2"/>
+      <circle cx="${sidingX + 38}" cy="${h / 2 - 8}" r="4.5" fill="${wsState.agentShot ? '#ebcb8b' : '#2a2d32'}" stroke="${wsState.agentShot ? '#ebcb8b' : '#4c566a'}" stroke-width="1.2"/>`;
+    return `<svg viewBox="0 0 490 ${h}" width="100%" height="${h}" style="max-width:490px;display:block">
+      <line x1="12" y1="${h / 2}" x2="210" y2="${h / 2}" stroke="#4c566a" stroke-width="2"/>
+      <line x1="226" y1="4" x2="226" y2="${h - 6}" stroke="#88c0d0" stroke-width="1" stroke-dasharray="2 2" opacity="0.6"/>
+      <line x1="242" y1="${h / 2}" x2="424" y2="${h / 2}" stroke="#4c566a" stroke-width="2"/>
+      ${siding}${nodes}
+    </svg>`;
+  }
+
+  function buildShapesView() {
+    const items = WS_DEFS.map(w => {
+      const isAct = wsState.active === w.id;
+      const isUrg = w.id === 2 && wsState.slackUrgent;
+      if (isAct) {
+        return `<button type="button" class="ws-item-btn" data-ws-pick="${w.id}" style="padding:3px 9px;border-radius:999px;background:rgba(136,192,208,0.18);border:1px solid #88c0d0;gap:5px">
+          ${w.wins.map(c => appShapeSvg(c.cls, c.col, 10)).join('')}
+        </button>`;
+      }
+      const h = 10 + w.wins.length * 5;
+      const col = isUrg ? '#bf616a' : (w.wins[0] ? w.wins[0].col : '#4c566a');
+      return `<button type="button" class="ws-item-btn" data-ws-pick="${w.id}" title="ws ${w.id} (${w.label})">
+        <span style="display:block;width:6px;height:${h}px;border-radius:999px;background:${col};opacity:${isUrg ? '1' : '0.68'}"></span>
+      </button>`;
+    }).join('');
+    const agent = wsState.agentShot ? `<span title="ws 10 agent playpen" style="display:inline-flex;padding:3px 6px;border-radius:999px;border:1px dashed #ebcb8b">${appShapeSvg('game', '#ebcb8b', 9)}</span>` : '';
+    return `<div class="ws-strip" style="gap:7px">${items}${agent}</div>`;
+  }
+
+  function buildBlueprintView() {
+    const drawHalf = (monKey, name) => {
+      const list = WS_DEFS.filter(w => w.mon === monKey);
+      const tiles = list.map(w => {
+        const isAct = wsState.active === w.id;
+        const isUrg = w.id === 2 && wsState.slackUrgent;
+        const panes = w.wins.map(c => `<span style="flex:${c.w};height:100%;border-radius:2px;background:${c.col};opacity:${isAct ? '0.9' : '0.35'}"></span>`).join('');
+        const badges = [];
+        if (w.mic) badges.push(`<span title="Mic active (Logbook)" style="width:5px;height:5px;border-radius:50%;background:#88c0d0;display:inline-block"></span>`);
+        if (w.id === 4 && wsState.ws4Muted) badges.push(`<span title="Muted (Points)" style="width:5px;height:5px;border-radius:50%;background:#ebcb8b;display:inline-block"></span>`);
+        if (isUrg) badges.push(`<span title="Urgent" style="width:5px;height:5px;border-radius:50%;background:#bf616a;display:inline-block"></span>`);
+        return `<button type="button" class="ws-item-btn" data-ws-pick="${w.id}" style="position:relative;flex-direction:column;gap:2px;padding:3px;width:44px;height:28px;border-radius:5px;background:rgba(40,42,46,0.9);border:1px solid ${isUrg ? '#bf616a' : (isAct ? '#88c0d0' : '#4c566a')}">
+          <span style="display:flex;gap:2px;width:100%;height:14px">${panes}</span>
+          <span style="display:flex;width:100%;justify-content:space-between;align-items:center;font-size:8px;color:#828c9c"><span>${w.id}</span><span style="display:inline-flex;gap:2px">${badges.join('')}</span></span>
+        </button>`;
+      }).join('');
+      return `<div style="display:inline-flex;align-items:center;gap:4px;padding:3px 6px;border-radius:7px;border:1px solid rgba(76,86,106,0.45);background:rgba(30,32,36,0.7)">
+        <span style="font-size:8.5px;color:#828c9c">${name}</span>${tiles}
+      </div>`;
+    };
+    return `<div class="ws-strip">${drawHalf('dp3', 'DP-3')}${drawHalf('dp2', 'DP-2')}</div>`;
+  }
+
+  function buildHeatView(mini) {
+    const h = mini ? 28 : 38;
+    const xs = WS_DEFS.map((_, i) => 22 + i * 50);
+    const pills = WS_DEFS.map((w, i) => {
+      const x = xs[i];
+      const isAct = wsState.active === w.id;
+      const fillH = Math.max(4, Math.round(w.heat * (h - 14)));
+      const col = w.heat > 0.78 ? '#bf616a' : (w.heat > 0.5 ? '#ebcb8b' : '#88c0d0');
+      return `<g style="cursor:pointer" data-ws-pick="${w.id}">
+        <rect x="${x - 10}" y="2" width="20" height="${h - 12}" rx="5" fill="#282c32" stroke="${isAct ? '#eceeed' : '#4c566a'}" stroke-width="${isAct ? '1.5' : '0.8'}"/>
+        <rect x="${x - 8}" y="${h - 12 - fillH + 2}" width="16" height="${fillH}" rx="3" fill="${col}" opacity="0.88"/>
+        <text x="${x}" y="${h - 1}" text-anchor="middle" fill="${isAct ? '#eceeed' : '#828c9c'}" font-size="8" font-family="var(--g-mono)">${w.id}</text>
+      </g>`;
+    }).join('');
+    // Breadcrumb curve across last 3 visited workspaces
+    const tIdxs = wsState.trail.map(id => WS_DEFS.findIndex(w => w.id === id)).filter(i => i >= 0);
+    let arc = '';
+    for (let i = 0; i < tIdxs.length - 1; i++) {
+      const x1 = xs[tIdxs[i]], x2 = xs[tIdxs[i + 1]];
+      const mx = (x1 + x2) / 2;
+      arc += `<path d="M ${x1} 4 Q ${mx} -4 ${x2} 4" fill="none" stroke="#88c0d0" stroke-width="1.2" stroke-dasharray="2 2" opacity="0.75"/>`;
+    }
+    return `<svg viewBox="0 0 360 ${h}" width="100%" height="${h}" style="max-width:360px;display:block;overflow:visible">${arc}${pills}</svg>`;
+  }
+
+  const WS_META = {
+    tape: ['Scrolling-tape mini-maps', 'Real column widths (0.33/0.5/0.67/1.0), viewport bracket, dimmed off-screen columns.', 'Waybar cannot read Hyprland scrolling-column geometry or pan a cropped viewport per workspace.'],
+    rail: ['Railway signal-block track', 'Stations split at the G9 PBP seam, sliding frost diamond, dashed siding for ws 10 agent playpen.', 'Waybar has no cross-module canvas, dashed branching rails, or sliding vector focus cursor.'],
+    shapes: ['Geometric shape grammar', 'Zero text: circle = browser, square = code/term, diamond = comms, triangle = Godot, hex = agent.', 'Waybar relies on proprietary Nerd Font PUA glyphs that clip or turn into boxes across machines.'],
+    blueprint: ['Dual-monitor G9 blueprint', 'Side-by-side screen tiles with Points mute dots and Logbook mic dots attached to the workspace.', 'Waybar cannot fuse Hyprland window trees with PipeWire mic state and Points workspace mutes.'],
+    heat: ['Activity heat & focus trail', 'Vertical meters filled by cgroup CPU/GPU load (Roundhouse) plus breadcrumb arc for last 3 visited.', 'Waybar has no live cgroup-per-workspace feed or SVG curve drawing across buttons.']
+  };
+
+  function renderWs() {
+    const st = document.getElementById('ws-stage');
+    document.getElementById('ws-col-w').textContent = `Col width: ${W_PRESETS[wsState.colWIdx].toFixed(2)}`;
+    document.getElementById('ws-ev-urgent').setAttribute('aria-pressed', String(wsState.slackUrgent));
+    document.getElementById('ws-ev-agent').setAttribute('aria-pressed', String(wsState.agentShot));
+    document.getElementById('ws-ev-mute').setAttribute('aria-pressed', String(wsState.ws4Muted));
+
+    if (wsState.tab === 'all') {
+      st.innerHTML = `<div class="ws-all-grid">
+        <div class="ws-mini-row"><span class="small d-frost">1. Scrolling tape</span>${buildTapeView(true)}</div>
+        <div class="ws-mini-row"><span class="small d-frost">2. Signal block</span>${buildRailView(true)}</div>
+        <div class="ws-mini-row"><span class="small d-frost">3. Shape grammar</span>${buildShapesView()}</div>
+        <div class="ws-mini-row"><span class="small d-frost">4. G9 blueprint</span>${buildBlueprintView()}</div>
+        <div class="ws-mini-row"><span class="small d-frost">5. Heat &amp; trail</span>${buildHeatView(true)}</div>
+      </div>`;
+    } else {
+      const [title, desc, why] = WS_META[wsState.tab];
+      const body = wsState.tab === 'tape' ? buildTapeView(false)
+        : wsState.tab === 'rail' ? buildRailView(false)
+        : wsState.tab === 'shapes' ? buildShapesView()
+        : wsState.tab === 'blueprint' ? buildBlueprintView()
+        : buildHeatView(false);
+      st.innerHTML = `<div class="ws-card">
+        <div class="ws-card-head">
+          <b class="d-bright">${title}</b>
+          <span class="d-dim">active: ws ${wsState.active} · tape pan: ${wsState.tapeOffset ? 'right' : 'left'}</span>
+        </div>
+        <div class="d-dim" style="font-size:10.5px">${desc}</div>
+        <div class="ws-stage-box">${body}</div>
+        <div class="ws-why"><b>Why Waybar cannot do this:</b> ${why}</div>
+      </div>`;
+    }
+
+    st.querySelectorAll('[data-ws-pick]').forEach(el => {
+      el.addEventListener('click', () => selectWs(+el.getAttribute('data-ws-pick')));
+    });
+  }
+
+  document.querySelectorAll('[data-wstab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      wsState.tab = btn.dataset.wstab;
+      document.querySelectorAll('[data-wstab]').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+      renderWs();
+    });
+  });
+  document.getElementById('ws-pan-l').addEventListener('click', () => { wsState.tapeOffset = 0; wsState.active = 4; renderWs(); });
+  document.getElementById('ws-pan-r').addEventListener('click', () => { wsState.tapeOffset = 1; wsState.active = 4; renderWs(); });
+  document.getElementById('ws-col-w').addEventListener('click', () => { wsState.colWIdx = (wsState.colWIdx + 1) % W_PRESETS.length; renderWs(); });
+  document.getElementById('ws-ev-urgent').addEventListener('click', () => { wsState.slackUrgent = !wsState.slackUrgent; renderWs(); });
+  document.getElementById('ws-ev-agent').addEventListener('click', () => { wsState.agentShot = !wsState.agentShot; renderWs(); });
+  document.getElementById('ws-ev-mute').addEventListener('click', () => { wsState.ws4Muted = !wsState.ws4Muted; renderWs(); });
+  renderWs();
+
+  // ==================== STUDIO 3: ALTERNATIVE LAMP INSTRUMENTS ====================
+  let barStyle = 'instruments';
+
+  const LAMPS = [
+    {
+      id: 'rh', name: 'Roundhouse', code: 'LR-01', sIdx: 1,
+      states: [
+        { chip: 'calm', cls: 'green', old: '● ok', json: '{"rings":[0.14,0.34,0.48],"psi":[2,3,2,4,3]}',
+          draw: () => `<svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="11" fill="none" stroke="#3a3e45" stroke-width="2"/><circle cx="14" cy="14" r="11" fill="none" stroke="#a3be8c" stroke-width="2" stroke-dasharray="18 69" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#3a3e45" stroke-width="2"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#88c0d0" stroke-width="2" stroke-dasharray="16 47" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="4" fill="#a3be8c" opacity="0.85"/></svg><svg width="32" height="16" viewBox="0 0 32 16"><polyline points="0,13 8,11 16,12 24,9 32,11" fill="none" stroke="#a3be8c" stroke-width="1.5"/></svg>` },
+        { chip: 'mem pressure', cls: 'yellow', old: '▲ mem', json: '{"rings":[0.38,0.82,0.56],"psi":[6,11,18,22,19]}',
+          draw: () => `<svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="11" fill="none" stroke="#3a3e45" stroke-width="2"/><circle cx="14" cy="14" r="11" fill="none" stroke="#88c0d0" stroke-width="2" stroke-dasharray="28 69" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#3a3e45" stroke-width="2"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#ebcb8b" stroke-width="2" stroke-dasharray="38 47" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="4" fill="#ebcb8b"/></svg><svg width="32" height="16" viewBox="0 0 32 16"><polyline points="0,13 8,10 16,6 24,3 32,5" fill="none" stroke="#ebcb8b" stroke-width="1.5"/></svg>` },
+        { chip: 'GPU 88C', cls: 'red', old: '■ hot', json: '{"rings":[0.76,0.62,0.96],"psi":[18,26,34,40,38]}',
+          draw: () => `<svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="11" fill="none" stroke="#3a3e45" stroke-width="2"/><circle cx="14" cy="14" r="11" fill="none" stroke="#ea858e" stroke-width="2.2" stroke-dasharray="60 69" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#3a3e45" stroke-width="2"/><circle cx="14" cy="14" r="7.5" fill="none" stroke="#d08770" stroke-width="2" stroke-dasharray="31 47" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="4" fill="#bf616a"/></svg><svg width="32" height="16" viewBox="0 0 32 16"><polyline points="0,11 8,7 16,5 24,2 32,2" fill="none" stroke="#ea858e" stroke-width="1.5"/></svg>` }
+      ]
+    },
+    {
+      id: 'yard', name: 'Switchyard', code: 'LR-02', sIdx: 1,
+      states: [
+        { chip: 'idle', cls: '', old: 'yard', json: '{"aspect":"go","steps":[],"places":["H","R"]}',
+          draw: () => `<svg width="16" height="26" viewBox="0 0 16 26"><rect x="3" y="2" width="10" height="22" rx="5" fill="#15171a" stroke="#4c566a"/><circle cx="8" cy="7" r="2.2" fill="#3a3e45"/><circle cx="8" cy="13" r="2.2" fill="#3a3e45"/><circle cx="8" cy="19" r="2.2" fill="#88c0d0"/></svg><span style="font-size:9px;color:#828c9c">H R</span>` },
+        { chip: 'rime 2/3', cls: 'yellow', old: 'yard 2/3', json: '{"aspect":"amber","steps":[1,0.6,0],"place":"R"}',
+          draw: () => `<svg width="16" height="26" viewBox="0 0 16 26"><rect x="3" y="2" width="10" height="22" rx="5" fill="#15171a" stroke="#ebcb8b"/><circle cx="8" cy="7" r="2.2" fill="#3a3e45"/><circle cx="8" cy="13" r="2.4" fill="#ebcb8b"/><circle cx="8" cy="19" r="2.2" fill="#3a3e45"/></svg><div style="display:grid;gap:3px"><div style="display:flex;gap:2px"><i style="width:12px;height:4px;background:#a3be8c;border-radius:1px;display:block"></i><i style="width:12px;height:4px;background:#ebcb8b;border-radius:1px;display:block"></i><i style="width:12px;height:4px;background:#3a3e45;border-radius:1px;display:block"></i></div><span style="font-size:8.5px;color:#ebcb8b">R active</span></div>` },
+        { chip: 'failed', cls: 'red', old: 'yard !', json: '{"aspect":"stop","steps":[1,1,-1],"failed":1}',
+          draw: () => `<svg width="16" height="26" viewBox="0 0 16 26"><rect x="3" y="2" width="10" height="22" rx="5" fill="#15171a" stroke="#bf616a"/><circle cx="8" cy="7" r="2.4" fill="#ea858e"/><circle cx="8" cy="13" r="2.2" fill="#3a3e45"/><circle cx="8" cy="19" r="2.2" fill="#3a3e45"/></svg><div style="display:grid;gap:3px"><div style="display:flex;gap:2px"><i style="width:12px;height:4px;background:#a3be8c;border-radius:1px;display:block"></i><i style="width:12px;height:4px;background:#a3be8c;border-radius:1px;display:block"></i><i style="width:12px;height:4px;background:#bf616a;border-radius:1px;display:block"></i></div><span style="font-size:8.5px;color:#ea858e">1 failed</span></div>` }
+      ]
+    },
+    {
+      id: 'broker', name: 'Signal Box', code: 'LR-04', sIdx: 0,
+      states: [
+        { chip: '2 grants', cls: '', old: 'key 2', json: '{"grants":[0.68,0.31],"asking":false}',
+          draw: () => `<svg width="26" height="26" viewBox="0 0 28 28"><circle cx="14" cy="14" r="10.5" fill="none" stroke="#3a3e45" stroke-width="2.5"/><circle cx="14" cy="14" r="10.5" fill="none" stroke="#88c0d0" stroke-width="2.5" stroke-dasharray="45 66" transform="rotate(-90 14 14)"/><circle cx="14" cy="14" r="6" fill="none" stroke="#3a3e45" stroke-width="2.5"/><circle cx="14" cy="14" r="6" fill="none" stroke="#ebcb8b" stroke-width="2.5" stroke-dasharray="12 38" transform="rotate(-90 14 14)"/></svg><span style="font-size:9.5px;color:#88c0d0">2 live</span>` },
+        { chip: 'asking', cls: 'yellow', old: 'key ?', json: '{"grants":[0.5],"asking":true,"touch":true}',
+          draw: () => `<svg width="28" height="26" viewBox="0 0 30 28"><circle class="yk-pulse" cx="15" cy="14" r="8" fill="none" stroke="#ebcb8b" stroke-width="1.5"/><circle cx="11" cy="16" r="4" fill="none" stroke="#ebcb8b" stroke-width="2"/><path d="M14 13l9-6M20 9l2.5 2.5" stroke="#ebcb8b" stroke-width="2" stroke-linecap="round"/></svg><span style="font-size:9.5px;color:#ebcb8b">touch</span>` },
+        { chip: 'quiet', cls: '', old: 'key', json: '{"grants":[],"asking":false}',
+          draw: () => `<svg width="24" height="24" viewBox="0 0 28 28"><circle cx="14" cy="14" r="9.5" fill="none" stroke="#4c566a" stroke-width="1.8" stroke-dasharray="3 3"/></svg><span style="font-size:9.5px;color:#828c9c">0</span>` }
+      ]
+    },
+    {
+      id: 'logbook', name: 'Logbook', code: 'LR-06', sIdx: 2,
+      states: [
+        { chip: 'off', cls: '', old: 'mic', json: '{"mic":"off","levels":[],"marks":0}',
+          draw: () => `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#828c9c" stroke-width="2"><rect x="9" y="3" width="6" height="10" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/></svg><span style="font-size:9.5px;color:#828c9c">closed</span>` },
+        { chip: 'Zoom mic', cls: '', old: 'mic zoom', json: '{"mic":"passive","app":"zoom","levels":[2,4,3,2,1]}',
+          draw: () => `<svg width="18" height="18" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7" fill="none" stroke="#88c0d0" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="#88c0d0"/></svg><span style="font-size:9.5px;color:#88c0d0">zoom</span>` },
+        { chip: 'rec + mark', cls: 'red', old: 'REC 14:22', json: '{"mic":"rec","levels":[4,8,6,9,5],"marks":[0.3,0.72]}',
+          draw: () => `<div style="display:grid;gap:3px"><div style="display:flex;align-items:flex-end;gap:2px;height:13px"><i style="width:3px;height:45%;background:#ea858e;border-radius:1px;display:block"></i><i style="width:3px;height:95%;background:#ea858e;border-radius:1px;display:block"></i><i style="width:3px;height:68%;background:#ea858e;border-radius:1px;display:block"></i><i style="width:3px;height:100%;background:#ea858e;border-radius:1px;display:block"></i><i style="width:3px;height:55%;background:#ea858e;border-radius:1px;display:block"></i></div><div style="position:relative;width:44px;height:3px;background:#3a3e45;border-radius:2px"><i style="position:absolute;left:30%;top:-2px;width:2px;height:7px;background:#ebcb8b;display:block"></i><i style="position:absolute;left:72%;top:-2px;width:2px;height:7px;background:#ebcb8b;display:block"></i></div></div><span style="font-size:9.5px;color:#ea858e">14:22</span>` }
+      ]
+    },
+    {
+      id: 'tannoy', name: 'Tannoy', code: 'LR-11', sIdx: 0,
+      states: [
+        { chip: 'playing', cls: 'yellow', old: 'Lanterns', json: '{"progress":0.49,"eq":[0.5,0.9,0.6],"glow":"#b48ead"}',
+          draw: () => `<span class="art-sq glow"></span><div style="display:grid;gap:2px;width:54px"><span style="font-size:9.5px;color:#ebcb8b;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Lanterns</span><span style="height:2px;background:#3a3e45;display:block;border-radius:1px;overflow:hidden"><i style="display:block;height:100%;width:49%;background:#ebcb8b"></i></span></div><span style="display:inline-flex;align-items:flex-end;gap:1.5px;height:11px"><i style="width:2px;height:55%;background:#ebcb8b;display:block"></i><i style="width:2px;height:100%;background:#ebcb8b;display:block"></i><i style="width:2px;height:65%;background:#ebcb8b;display:block"></i></span>` },
+        { chip: 'paused', cls: '', old: 'Lanterns', json: '{"progress":0.49,"eq":[0,0,0],"paused":true}',
+          draw: () => `<span class="art-sq" style="opacity:0.55"></span><div style="display:grid;gap:2px;width:54px"><span style="font-size:9.5px;color:#828c9c">Lanterns</span><span style="height:2px;background:#3a3e45;display:block;border-radius:1px;overflow:hidden"><i style="display:block;height:100%;width:49%;background:#828c9c"></i></span></div>` },
+        { chip: 'DND hidden', cls: 'purple', old: '♪', json: '{"dnd":true,"redacted":true}',
+          draw: () => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#b48ead" stroke-width="2"><path d="M9 18V5l11-2v13"/><line x1="3" y1="3" x2="21" y2="21"/></svg><span style="font-size:9.5px;color:#828c9c">hidden</span>` }
+      ]
+    },
+    {
+      id: 'tender', name: 'Tender', code: 'LR-09', sIdx: 1,
+      states: [
+        { chip: 'included ok', cls: '', old: 'AG 64', json: '{"tanks":[0.64,0.86,0.72,0.58],"locked":false}',
+          draw: () => `<div style="display:flex;align-items:flex-end;gap:3px;height:18px">${[['#88c0d0',64],['#a3be8c',86],['#a3be8c',72],['#88c0d0',58]].map(([c,h]) => `<span style="width:7px;height:18px;border-radius:2px;background:#3a3e45;display:flex;align-items:flex-end;overflow:hidden"><i style="width:100%;height:${h}%;background:${c};display:block"></i></span>`).join('')}</div><span style="font-size:9.5px;color:#88c0d0">4 ok</span>` },
+        { chip: 'API active', cls: 'orange', old: '$14/$100', json: '{"tanks":[0,0.86,0.72,0.40],"paid":true}',
+          draw: () => `<div style="display:flex;align-items:flex-end;gap:3px;height:18px">${[['#bf616a',8],['#d08770',86],['#ebcb8b',52],['#88c0d0',40]].map(([c,h]) => `<span style="width:7px;height:18px;border-radius:2px;background:#3a3e45;display:flex;align-items:flex-end;overflow:hidden"><i style="width:100%;height:${h}%;background:${c};display:block"></i></span>`).join('')}</div><span style="font-size:9.5px;color:#d08770">paid</span>` },
+        { chip: 'locked', cls: '', old: 'LOCK', json: '{"tanks":[0,0.86,0.72,0.40],"locked":true}',
+          draw: () => `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#81a1c1" stroke-width="2"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span style="font-size:9.5px;color:#81a1c1">locked</span>` }
+      ]
+    },
+    {
+      id: 'audio', name: 'Points + Coupler', code: 'LR-16/15', sIdx: 1,
+      states: [
+        { chip: 'desk 42%', cls: '', old: '42% · 85%', json: '{"vol":0.42,"bat":0.85,"kelvin":null}',
+          draw: () => `<span style="position:relative;width:36px;height:6px;border-radius:99px;background:#3a3e45;display:inline-block"><i style="position:absolute;left:0;top:0;bottom:0;width:42%;background:#88c0d0;border-radius:99px;display:block"></i></span><span style="position:relative;width:20px;height:10px;border:1px solid #a3be8c;border-radius:2px;display:inline-flex;align-items:center;padding:1px"><i style="width:85%;height:100%;background:#a3be8c;border-radius:1px;display:block"></i></span>` },
+        { chip: 'bat 18% low', cls: 'yellow', old: '42% · 18%', json: '{"vol":0.42,"bat":0.18,"charging":false}',
+          draw: () => `<span style="position:relative;width:36px;height:6px;border-radius:99px;background:#3a3e45;display:inline-block"><i style="position:absolute;left:0;top:0;bottom:0;width:42%;background:#88c0d0;border-radius:99px;display:block"></i></span><span style="position:relative;width:20px;height:10px;border:1px solid #ebcb8b;border-radius:2px;display:inline-flex;align-items:center;padding:1px"><i style="width:20%;height:100%;background:#ebcb8b;border-radius:1px;display:block"></i></span><span style="font-size:9px;color:#ebcb8b">18%</span>` },
+        { chip: 'lights 3200K', cls: 'orange', old: '42% · 3200K', json: '{"vol":0.42,"bat":0.64,"kelvin":3200}',
+          draw: () => `<span style="position:relative;width:30px;height:6px;border-radius:99px;background:#3a3e45;display:inline-block"><i style="position:absolute;left:0;top:0;bottom:0;width:42%;background:#88c0d0;border-radius:99px;display:block"></i></span><span style="position:relative;width:18px;height:10px;border:1px solid #88c0d0;border-radius:2px;display:inline-flex;align-items:center;padding:1px"><i style="width:64%;height:100%;background:#88c0d0;border-radius:1px;display:block"></i></span><span style="width:10px;height:10px;border-radius:50%;background:#ffd29a;box-shadow:0 0 8px rgba(255,210,154,0.85);display:inline-block" title="Key lights 3200K"></span>` }
+      ]
+    },
+    {
+      id: 'timetable', name: 'Timetable', code: 'LR-10', sIdx: 1,
+      states: [
+        { chip: 'free', cls: 'purple', old: '19:16', json: '{"now":0.52,"events":[[0.1,0.22],[0.72,0.85]]}',
+          draw: () => `<div style="display:grid;gap:2px;align-items:center"><span style="font-size:10px;color:#b48ead;line-height:1">19:16</span><svg width="68" height="6" viewBox="0 0 68 6"><rect x="0" y="1" width="68" height="4" rx="2" fill="#3a3e45"/><rect x="7" y="1" width="9" height="4" rx="1" fill="#81a1c1"/><rect x="49" y="1" width="10" height="4" rx="1" fill="#81a1c1"/><line x1="35" y1="0" x2="35" y2="6" stroke="#ea858e" stroke-width="1.5"/></svg></div>` },
+        { chip: 'Standup 7m', cls: 'yellow', old: '19:16 · 7m', json: '{"now":0.52,"next":[0.56,0.68],"soon":true}',
+          draw: () => `<div style="display:grid;gap:2px;align-items:center"><div style="display:flex;justify-content:space-between;font-size:9.5px;line-height:1"><span style="color:#b48ead">19:16</span><span style="color:#ebcb8b">7m</span></div><svg width="68" height="6" viewBox="0 0 68 6"><rect x="0" y="1" width="68" height="4" rx="2" fill="#3a3e45"/><rect x="7" y="1" width="10" height="4" rx="1" fill="#81a1c1"/><rect x="38" y="1" width="10" height="4" rx="1" fill="#ebcb8b"/><rect x="52" y="1" width="10" height="4" rx="1" fill="#81a1c1"/><line x1="35" y1="0" x2="35" y2="6" stroke="#ea858e" stroke-width="1.5"/></svg></div>` },
+        { chip: 'focus 22:10', cls: 'green', old: 'F 22:10', json: '{"now":0.42,"focus":[0.42,0.72]}',
+          draw: () => `<div style="display:grid;gap:2px;align-items:center"><div style="display:flex;justify-content:space-between;font-size:9.5px;line-height:1"><span style="color:#a3be8c">22:10</span><span style="color:#828c9c">focus</span></div><svg width="68" height="6" viewBox="0 0 68 6"><rect x="0" y="1" width="68" height="4" rx="2" fill="#3a3e45"/><rect x="28" y="1" width="21" height="4" rx="1" fill="#a3be8c"/><rect x="51" y="1" width="9" height="4" rx="1" fill="#ebcb8b"/><line x1="29" y1="0" x2="29" y2="6" stroke="#eceeed" stroke-width="1.5"/></svg></div>` }
+      ]
+    }
+  ];
+
+  function renderFlipBar() {
+    const fb = document.getElementById('flip-bar');
+    const lbl = document.getElementById('flip-label');
+    if (barStyle === 'waybar') {
+      lbl.textContent = 'Waybar text today · plain font glyphs and strings';
+      fb.innerHTML = `
+        <div class="b-side"><div class="pill"><span class="mod d-bright">1  4*  5  6</span></div><div class="pill"><span class="mod d-fg">dot-files</span></div></div>
+        <div class="b-side">
+          <div class="pill"><span class="mod d-yellow">Lanterns</span></div>
+          <div class="pill"><span class="mod d-green">●</span><span class="mod d-yellow">yard 2/3</span><span class="mod d-frost">key 2</span><span class="mod d-red">REC</span><span class="mod d-orange">$14</span></div>
+          <div class="pill"><span class="mod d-frost">42%</span><span class="mod d-yellow">18%</span></div>
+          <div class="pill"><span class="mod d-purple">19:16 7m</span></div>
+        </div>`;
+      return;
+    }
+    if (barStyle === 'fresnel') {
+      lbl.textContent = 'Fresnel Minimal · pure signal lenses, zero text until something needs you';
+      fb.innerHTML = `
+        <div class="b-side"><div class="pill" style="gap:5px;padding:0 8px">
+          <span style="width:6px;height:6px;border-radius:50%;background:#4c566a"></span>
+          <span style="width:16px;height:6px;border-radius:99px;background:#88c0d0"></span>
+          <span style="width:6px;height:6px;border-radius:50%;background:#4c566a"></span>
+          <span style="width:6px;height:6px;border-radius:50%;background:#4c566a"></span>
+        </div></div>
+        <div class="b-side">
+          <div class="pill" style="gap:7px;padding:0 10px">
+            <span class="fresnel-lens" style="background:#a3be8c;box-shadow:0 0 8px rgba(163,190,140,0.6)"></span>
+            <span class="fresnel-lens" style="background:#ebcb8b;box-shadow:0 0 8px rgba(235,203,139,0.75)"></span>
+            <span class="fresnel-lens" style="background:#88c0d0;box-shadow:0 0 8px rgba(136,192,208,0.6)"></span>
+            <span class="fresnel-lens" style="background:#ea858e;box-shadow:0 0 9px rgba(234,133,142,0.8)"></span>
+            <span class="fresnel-lens" style="background:#d08770"></span>
+            <span class="fresnel-lens" style="background:#4c566a"></span>
+            <span class="fresnel-lens" style="background:#b48ead"></span>
+          </div>
+          <div class="pill" style="padding:0 8px"><span class="d-purple" style="font-size:10.5px">19:16</span></div>
+        </div>`;
+      return;
+    }
+    lbl.textContent = 'Gantry Micro-Instruments · gauges, arcs, VU bars, day ribbon inside 34px';
+    fb.innerHTML = `
+      <div class="b-side">
+        <div class="pill" style="gap:4px;padding:0 6px">
+          <span style="width:20px;height:14px;border-radius:3px;border:1px solid #4c566a;display:inline-flex;padding:2px"><i style="flex:1;background:#88c0d0;opacity:0.5;border-radius:1px"></i></span>
+          <span style="width:26px;height:14px;border-radius:3px;border:1.5px solid #88c0d0;display:inline-flex;gap:1.5px;padding:2px"><i style="flex:1;background:#b48ead;border-radius:1px"></i><i style="flex:1;background:#81a1c1;border-radius:1px"></i></span>
+        </div>
+      </div>
+      <div class="b-side">
+        <div class="pill" style="gap:4px;padding:0 6px">${LAMPS[4].states[0].draw()}</div>
+        <div class="pill" style="gap:7px;padding:0 7px">
+          <span style="display:inline-flex;align-items:center">${LAMPS[0].states[LAMPS[0].sIdx].draw().split('</svg>')[0]}</svg></span>
+          <span style="display:inline-flex;align-items:center;gap:3px">${LAMPS[1].states[LAMPS[1].sIdx].draw()}</span>
+          <span style="display:inline-flex;align-items:center">${LAMPS[2].states[LAMPS[2].sIdx].draw().split('</svg>')[0]}</svg></span>
+          <span style="display:inline-flex;align-items:center;gap:3px">${LAMPS[3].states[LAMPS[3].sIdx].draw()}</span>
+          <span style="display:inline-flex;align-items:center;gap:3px">${LAMPS[5].states[LAMPS[5].sIdx].draw()}</span>
+        </div>
+        <div class="pill" style="gap:5px;padding:0 7px">${LAMPS[7].states[LAMPS[7].sIdx].draw()}</div>
+      </div>`;
+  }
+
+  function renderLampGrid() {
+    const grid = document.getElementById('lamp-grid');
+    grid.innerHTML = LAMPS.map(l => {
+      const st = l.states[l.sIdx];
+      return `<button type="button" class="lamp-card" data-lcard="${l.id}">
+        <div class="lc-head">
+          <span><b>${l.name}</b> <span class="d-dim" style="font-size:9.5px">${l.code}</span></span>
+          <span class="lc-state ${st.cls}">${st.chip}</span>
+        </div>
+        <div class="lc-sub"><span>Waybar text</span><span>Gantry GSK</span></div>
+        <div class="lc-compare">
+          <div class="lc-slot old">${st.old}</div>
+          <div class="lc-slot new">${st.draw()}</div>
+        </div>
+        <div class="lc-json">${st.json}</div>
+      </button>`;
+    }).join('');
+    grid.querySelectorAll('[data-lcard]').forEach(card => {
+      card.addEventListener('click', () => {
+        const l = LAMPS.find(x => x.id === card.dataset.lcard);
+        l.sIdx = (l.sIdx + 1) % l.states.length;
+        renderLampGrid();
+        renderFlipBar();
+      });
+    });
+  }
+
+  document.querySelectorAll('[data-bstyle]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      barStyle = btn.dataset.bstyle;
+      document.querySelectorAll('[data-bstyle]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+      renderFlipBar();
+    });
+  });
+
+  renderLampGrid();
+  renderFlipBar();
+})();
+</script>
+</body>
+</html>

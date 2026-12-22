@@ -1,0 +1,2201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gantry: A Lamproom Bar Host</title>
+<style>
+  /* Theme bridge: inherits T3 Code CSS variables when rendered inline, falls back cleanly standalone. */
+  :root {
+    --g-fg: var(--foreground, #eceeed);
+    --g-muted: var(--muted-foreground, #9ea6b2);
+    --g-card: var(--card, #1e2024);
+    --g-sec: var(--secondary, #2a2d32);
+    --g-border: var(--border, #41464e);
+    --g-accent: var(--accent, #88c0d0);
+    --g-accent-bg: var(--accent-surface, rgba(136, 192, 208, 0.14));
+    --g-ok: var(--success, #a3be8c);
+    --g-warn: var(--warning, #ebcb8b);
+    --g-warn-bg: var(--warning-surface, rgba(235, 203, 139, 0.14));
+    --g-bad: var(--destructive, #ea858e);
+    --g-bad-bg: var(--destructive-surface, rgba(191, 97, 106, 0.16));
+    --g-info: var(--info, #88c0d0);
+    --g-code: var(--code-background, #15171a);
+    --g-radius: var(--radius, 10px);
+    --g-sans: var(--font-sans, "IBM Plex Sans", "Segoe UI", system-ui, -apple-system, sans-serif);
+    --g-mono: var(--font-mono, "PragmataPro Liga", "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace);
+    --g-c1: var(--chart-1, #bf616a);
+    --g-c2: var(--chart-2, #d08770);
+    --g-c3: var(--chart-3, #ebcb8b);
+    --g-c4: var(--chart-4, #88c0d0);
+    --g-c5: var(--chart-5, #a3be8c);
+    --g-c6: var(--chart-6, #b48ead);
+
+    /* Desktop stage defaults (Nord, matching bar-anchor and Lamproom/brand). */
+    --d-wall-a: #181c22;
+    --d-wall-b: #13161b;
+    --d-glow-a: rgba(136, 192, 208, 0.14);
+    --d-glow-b: rgba(180, 142, 173, 0.10);
+    --d-pill: rgba(40, 42, 46, 0.88);
+    --d-pill-border: rgba(76, 86, 106, 0.58);
+    --d-panel: rgba(30, 32, 36, 0.96);
+    --d-tile: #2a2d32;
+    --d-well: #15171a;
+    --d-fg: #c5c8c6;
+    --d-bright: #eceeed;
+    --d-dim: #7f8999;
+    --d-frost: #88c0d0;
+    --d-green: #a3be8c;
+    --d-yellow: #ebcb8b;
+    --d-orange: #d08770;
+    --d-red: #bf616a;
+    --d-red-txt: #ea858e;
+    --d-purple: #b48ead;
+    --d-blue: #81a1c1;
+    --d-bar-h: 34px;
+    --d-bar-fs: 12px;
+    --d-pill-r: 9px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: var(--g-sans);
+    color: var(--g-fg);
+    font-size: 14.5px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    display: grid;
+    gap: 34px;
+    padding-bottom: 18px;
+  }
+
+  h1, h2, h3 { margin: 0; line-height: 1.18; letter-spacing: -0.015em; font-weight: 650; }
+  h1 { font-size: clamp(28px, 4.8vw, 38px); }
+  h2 { font-size: clamp(20px, 3vw, 24px); }
+  h3 { font-size: 15px; font-weight: 600; }
+  p { margin: 0; max-width: 72ch; }
+  code, pre, .mono { font-family: var(--g-mono); }
+  code {
+    font-size: 0.85em;
+    background: var(--g-code);
+    border: 1px solid var(--g-border);
+    border-radius: 5px;
+    padding: 1px 5px;
+  }
+  a { color: var(--g-info); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .eyebrow {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--g-muted);
+  }
+  .muted { color: var(--g-muted); }
+  .small { font-size: 12.5px; }
+
+  /* Header & track strip */
+  header.hero { display: grid; gap: 14px; }
+  .hero-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+  .badge {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--g-accent-bg);
+    color: var(--g-info);
+    border: 1px solid color-mix(in srgb, var(--g-info) 38%, transparent);
+    white-space: nowrap;
+  }
+  .lede { font-size: 15.5px; color: var(--g-fg); max-width: 68ch; }
+
+  /* Signal gantry schematic */
+  .gantry-diagram {
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    padding: 16px;
+    display: grid;
+    gap: 10px;
+  }
+  .track-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+  .t-lamp {
+    font-family: var(--g-mono);
+    font-size: 10.5px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--g-border);
+    background: var(--g-sec);
+    color: var(--g-fg);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .t-lamp i {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .gantry-beam {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: var(--g-code);
+    border: 1px solid color-mix(in srgb, var(--g-info) 55%, var(--g-border));
+    font-family: var(--g-mono);
+    font-size: 11.5px;
+  }
+  .gantry-beam b { color: var(--g-info); }
+  .gantry-beam .beam-line { flex: 1; height: 2px; background: color-mix(in srgb, var(--g-info) 45%, transparent); }
+
+  /* KPI tiles */
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 620px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stat {
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    padding: 13px 12px;
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+  }
+  .stat .num {
+    font-family: var(--g-mono);
+    font-size: clamp(13.5px, 2vw, 15.5px);
+    font-weight: 600;
+    color: var(--g-fg);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    letter-spacing: -0.02em;
+  }
+  .stat .num em { font-style: normal; color: var(--g-ok); }
+  .stat .lbl { font-size: 11.5px; color: var(--g-muted); line-height: 1.3; }
+
+  /* Jump nav */
+  nav.jump {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 7px 0;
+    border-top: 1px solid var(--g-border);
+    border-bottom: 1px solid var(--g-border);
+  }
+  nav.jump a {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--g-border);
+    color: var(--g-muted);
+    background: var(--g-card);
+    white-space: nowrap;
+  }
+  nav.jump a:hover { color: var(--g-fg); border-color: var(--g-info); text-decoration: none; }
+
+  /* Sections */
+  section.blk {
+    display: grid;
+    gap: 14px;
+    scroll-margin-top: 16px;
+  }
+  .sec-head { display: grid; gap: 4px; }
+  hr.sep { border: 0; border-top: 1px solid var(--g-border); margin: 0; }
+
+  /* Surface boxes */
+  .panel-box {
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    padding: 16px;
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+
+  /* Controls */
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .ctrl-lbl {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    color: var(--g-muted);
+    margin-right: 2px;
+  }
+  button.chip {
+    font-family: var(--g-mono);
+    font-size: 11.5px;
+    color: var(--g-fg);
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: 999px;
+    padding: 4px 10px;
+    cursor: pointer;
+    transition: border-color 120ms, background 120ms, color 120ms;
+    white-space: nowrap;
+  }
+  button.chip:hover { border-color: var(--g-info); }
+  button.chip[aria-pressed="true"],
+  button.chip[aria-selected="true"] {
+    background: var(--g-info);
+    color: #15171a;
+    border-color: var(--g-info);
+    font-weight: 600;
+  }
+  button.chip.warn[aria-pressed="true"] {
+    background: var(--g-warn);
+    color: #15171a;
+    border-color: var(--g-warn);
+  }
+  button.chip.bad[aria-pressed="true"] {
+    background: var(--g-bad);
+    color: #15171a;
+    border-color: var(--g-bad);
+  }
+  button.chip:focus-visible { outline: 2px solid var(--g-info); outline-offset: 2px; }
+
+  /* Tabs */
+  .tablist {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  /* Desktop Stage (Mock containers) */
+  .stage {
+    position: relative;
+    background:
+      radial-gradient(520px 180px at 84% 0%, var(--d-glow-a), transparent 65%),
+      radial-gradient(420px 160px at 10% 100%, var(--d-glow-b), transparent 65%),
+      linear-gradient(180deg, var(--d-wall-a), var(--d-wall-b));
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    padding: 16px;
+    display: grid;
+    gap: 10px;
+    color: var(--d-fg);
+    font-family: var(--g-mono);
+    overflow: hidden;
+  }
+  /* Keep inline <code> inside always-dark desktop stages readable in T3 light mode. */
+  .stage code {
+    background: var(--d-well);
+    border-color: var(--d-pill-border);
+    color: var(--d-bright);
+  }
+  .stage.compact-pad { padding: 16px; }
+  .stage-meta {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 10.5px;
+    color: var(--d-dim);
+  }
+  .stage-pill-info {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 6px;
+    background: rgba(21, 23, 26, 0.78);
+    border: 1px solid rgba(76, 86, 106, 0.5);
+    border-radius: 6px;
+    padding: 3px 8px;
+    color: var(--d-fg);
+  }
+  .stage-pill-info b { color: var(--d-green); font-weight: 600; white-space: nowrap; }
+  .stage-pill-info .nowrap { white-space: nowrap; }
+
+  /* Simulated Gantry floating bar */
+  .bar-zone {
+    position: relative;
+    display: grid;
+    gap: 8px;
+  }
+  .drawer-host {
+    position: relative;
+    min-height: 12px;
+    display: flex;
+    align-items: flex-end;
+  }
+  .g-drawer {
+    position: relative;
+    width: 320px;
+    max-width: 100%;
+    background: var(--d-panel);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 10px;
+    padding: 12px;
+    display: grid;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--d-fg);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.48);
+    transition: margin-left 180ms ease;
+  }
+  .g-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .g-drawer-head b {
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: var(--d-bright);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .g-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: currentColor; }
+  .g-tag {
+    font-size: 10px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: rgba(136, 192, 208, 0.16);
+    color: var(--d-frost);
+  }
+  .g-tag.green { background: rgba(163, 190, 140, 0.18); color: var(--d-green); }
+  .g-tag.yellow { background: rgba(235, 203, 139, 0.18); color: var(--d-yellow); }
+  .g-tag.red { background: rgba(191, 97, 106, 0.22); color: var(--d-red-txt); }
+  .g-tag.purple { background: rgba(180, 142, 173, 0.20); color: var(--d-purple); }
+  .g-well {
+    background: var(--d-tile);
+    border-radius: 7px;
+    padding: 8px 10px;
+    display: grid;
+    gap: 4px;
+    font-size: 11px;
+  }
+  .g-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .g-close {
+    background: transparent;
+    border: 1px solid var(--d-pill-border);
+    color: var(--d-dim);
+    border-radius: 5px;
+    font: 10px var(--g-mono);
+    padding: 1px 6px;
+    cursor: pointer;
+  }
+  .g-close:hover { color: var(--d-bright); border-color: var(--d-frost); }
+
+  /* Geometry callout connector */
+  .rect-tag {
+    position: absolute;
+    bottom: -7px;
+    font-size: 9.5px;
+    background: var(--d-frost);
+    color: #15171a;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 4px;
+    white-space: nowrap;
+    pointer-events: none;
+    z-index: 4;
+  }
+
+  .bar-scroll { overflow-x: auto; padding-bottom: 4px; }
+  .g-bar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 3px;
+    min-height: var(--d-bar-h);
+    font-size: 10.5px;
+    white-space: nowrap;
+    width: 100%;
+    min-width: 590px;
+  }
+  .g-bar.form-rail {
+    background: var(--d-pill);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 0;
+    padding: 0 6px;
+    gap: 8px;
+  }
+  .g-bar.form-rail .g-pill {
+    background: transparent;
+    border-color: transparent;
+    padding: 0 2px;
+  }
+  .g-bar.form-island {
+    justify-content: center;
+    gap: 4px;
+  }
+  .g-bar.form-island .g-pill {
+    border-radius: 999px;
+    padding: 0 6px;
+  }
+  .g-side { display: flex; align-items: center; gap: 3px; }
+  .g-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0;
+    height: var(--d-bar-h);
+    padding: 0 2px;
+    background: var(--d-pill);
+    border: 1px solid var(--d-pill-border);
+    border-radius: var(--d-pill-r);
+  }
+  .g-mod {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: calc(var(--d-bar-h) - 8px);
+    padding: 0 3px;
+    border-radius: 6px;
+    color: var(--d-fg);
+    background: transparent;
+    border: 1px solid transparent;
+    font: inherit;
+    cursor: pointer;
+    line-height: 1;
+  }
+  .g-mod:hover { background: rgba(129, 161, 193, 0.18); }
+  .g-mod.is-active {
+    background: rgba(136, 192, 208, 0.18);
+    border-color: rgba(136, 192, 208, 0.52);
+  }
+  .g-mod.geo-outline {
+    outline: 1.5px dashed var(--d-frost);
+    outline-offset: 2px;
+  }
+  .g-mod.geo-guess {
+    outline: 1.5px dashed var(--d-yellow);
+    outline-offset: 2px;
+  }
+  .g-mod svg { width: 12px; height: 12px; display: block; flex: 0 0 auto; }
+  .g-ws { display: inline-flex; align-items: center; gap: 1px; }
+  .g-ws span {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 5px;
+    height: calc(var(--d-bar-h) - 8px);
+    border-radius: 6px;
+    color: var(--d-fg);
+  }
+  .g-ws span.on { background: rgba(129, 161, 193, 0.28); color: var(--d-bright); }
+  .g-ws span .n { opacity: 0.55; font-size: 10px; }
+  .g-cover {
+    width: 15px;
+    height: 15px;
+    border-radius: 3px;
+    flex: 0 0 auto;
+    background:
+      radial-gradient(circle at 72% 70%, #b48ead 0 4px, transparent 4.5px),
+      radial-gradient(circle at 26% 24%, #eceeed 0 1px, transparent 1.5px),
+      linear-gradient(135deg, #5e81ac, #2e3440);
+  }
+  .g-tannoy { position: relative; padding-right: 7px; padding-left: 4px; overflow: hidden; }
+  .g-tannoy .prog-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 2px;
+    background: rgba(97, 110, 136, 0.45);
+  }
+  .g-tannoy .prog-bar i {
+    display: block;
+    height: 100%;
+    background: var(--d-yellow);
+    transition: width 160ms linear;
+  }
+  .g-tray-dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 3px;
+    display: inline-block;
+    flex: 0 0 auto;
+  }
+  .g-quiet-items {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    overflow: hidden;
+    max-width: 0;
+    opacity: 0;
+    transition: max-width 220ms ease, opacity 180ms ease;
+  }
+  .g-quiet-items.open { max-width: 180px; opacity: 1; }
+  .promoted-tag {
+    border: 1px solid rgba(235, 203, 139, 0.45);
+    background: rgba(235, 203, 139, 0.12);
+    color: var(--d-yellow);
+  }
+  .d-dim { color: var(--d-dim); }
+  .d-fg { color: var(--d-fg); }
+  .d-bright { color: var(--d-bright); }
+  .d-frost { color: var(--d-frost); }
+  .d-green { color: var(--d-green); }
+  .d-yellow { color: var(--d-yellow); }
+  .d-orange { color: var(--d-orange); }
+  .d-red { color: var(--d-red-txt); }
+  .d-purple { color: var(--d-purple); }
+  .d-blue { color: var(--d-blue); }
+
+  /* Two-column utility */
+  .grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
+  .grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 640px) { .grid-3 { grid-template-columns: 1fr; } }
+
+  /* Feature comparison panels */
+  .cmp-card {
+    background: var(--d-panel);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 8px;
+    padding: 12px;
+    display: grid;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--d-fg);
+  }
+  .cmp-card.bad-side { border-color: rgba(191, 97, 106, 0.55); }
+  .cmp-card.good-side { border-color: rgba(163, 190, 140, 0.55); }
+  .cmp-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+  .cmp-bar-demo {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    height: 36px;
+    padding: 0 8px;
+    border-radius: 8px;
+    background: var(--d-pill);
+    border: 1px solid var(--d-pill-border);
+    overflow: hidden;
+    font-size: 11.5px;
+  }
+
+  /* Tables */
+  .tbl-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    background: var(--g-card);
+  }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: 580px;
+    font-size: 12.5px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--g-border);
+    vertical-align: top;
+  }
+  tr:last-child td { border-bottom: 0; }
+  th {
+    font-family: var(--g-mono);
+    font-size: 10.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--g-muted);
+    background: var(--g-sec);
+    font-weight: 600;
+  }
+  td.yes { color: var(--g-ok); font-weight: 600; }
+  td.part { color: var(--g-warn); }
+  td.no { color: var(--g-bad); }
+
+  /* Sliders */
+  .slider-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 580px) { .slider-grid { grid-template-columns: 1fr; } }
+  .sl-box {
+    display: grid;
+    gap: 4px;
+    font-size: 12px;
+    color: var(--g-muted);
+  }
+  .sl-box .top { display: flex; justify-content: space-between; align-items: center; }
+  .sl-box output { font-family: var(--g-mono); color: var(--g-fg); font-weight: 600; }
+  input[type="range"] { width: 100%; accent-color: var(--g-info); margin: 0; cursor: pointer; }
+
+  /* Code blocks */
+  pre.code {
+    margin: 0;
+    padding: 12px;
+    background: var(--d-well);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--d-fg);
+    overflow-x: auto;
+    white-space: pre;
+  }
+  pre.code .k { color: var(--d-frost); }
+  pre.code .s { color: var(--d-green); }
+  pre.code .c { color: var(--d-dim); }
+  pre.code .n { color: var(--d-yellow); }
+
+  /* File list for Waybar config sprawl */
+  .file-list { display: grid; gap: 5px; }
+  .file-row {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 4px 10px;
+    align-items: center;
+    padding: 6px 9px;
+    border-radius: 6px;
+    background: var(--d-tile);
+    font-size: 11.5px;
+  }
+  .file-row .desc { grid-column: 1 / -1; color: var(--d-dim); font-size: 10.5px; }
+  .file-row .loc { font-family: var(--g-mono); color: var(--d-yellow); font-size: 11px; white-space: nowrap; }
+
+  /* Theme swatches */
+  .swatch-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .swatch {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-family: var(--g-mono);
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: rgba(21, 23, 26, 0.45);
+    border: 1px solid var(--d-pill-border);
+    color: var(--d-bright);
+  }
+  .swatch i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+  /* Phase cards */
+  .phase {
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-radius: var(--g-radius);
+    padding: 16px;
+    display: grid;
+    gap: 6px;
+    align-content: start;
+  }
+  .phase .p-tag {
+    font-family: var(--g-mono);
+    font-size: 11px;
+    color: var(--g-info);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+  }
+  .phase ul { margin: 0; padding-left: 16px; display: grid; gap: 4px; font-size: 13px; color: var(--g-fg); }
+  .phase li::marker { color: var(--g-info); }
+
+  /* Callout */
+  .callout {
+    background: var(--g-card);
+    border: 1px solid var(--g-border);
+    border-left: 3px solid var(--g-warn);
+    border-radius: var(--g-radius);
+    padding: 16px;
+    display: grid;
+    gap: 6px;
+  }
+  .callout.info { border-left-color: var(--g-info); }
+
+  ul.clean { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: 13.5px; }
+  ul.clean li::marker { color: var(--g-info); }
+
+  /* Edit overlay buttons */
+  .ed-actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .ed-btn {
+    font: 11px var(--g-mono);
+    padding: 4px 9px;
+    border-radius: 6px;
+    background: var(--d-tile);
+    color: var(--d-bright);
+    border: 1px solid var(--d-pill-border);
+    cursor: pointer;
+  }
+  .ed-btn:hover { border-color: var(--d-frost); color: var(--d-frost); }
+  .ed-btn.primary { background: var(--d-frost); color: #15171a; border-color: var(--d-frost); font-weight: 600; }
+
+  /* Tooltip pop preview */
+  .tt-preview {
+    background: var(--d-panel);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 9px;
+    padding: 10px 12px;
+    display: grid;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--d-fg);
+    box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
+  }
+  .tt-keys {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 10px;
+    font-size: 10.5px;
+    color: var(--d-dim);
+  }
+  .tt-keys kbd {
+    font: 10px var(--g-mono);
+    background: var(--d-tile);
+    color: var(--d-bright);
+    padding: 0 5px;
+    border-radius: 3px;
+    border: 1px solid var(--d-pill-border);
+  }
+
+  /* Overflow ruler */
+  .overflow-frame {
+    position: relative;
+    border: 1px dashed var(--d-pill-border);
+    border-radius: 8px;
+    padding: 8px;
+    background: rgba(21, 23, 26, 0.55);
+    overflow: hidden;
+    display: grid;
+    gap: 6px;
+  }
+  .overflow-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 30px;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .ov-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 6px;
+    background: var(--d-pill);
+    border: 1px solid var(--d-pill-border);
+    border-radius: 6px;
+    flex: 0 0 auto;
+  }
+  .ov-pill.shrink { flex: 0 1 auto; min-width: 24px; overflow: hidden; text-overflow: ellipsis; }
+
+  .legend-row { display: flex; flex-wrap: wrap; gap: 10px; font-family: var(--g-mono); font-size: 11px; color: var(--g-muted); }
+  .legend-row span { display: inline-flex; align-items: center; gap: 5px; }
+  .legend-row i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- ================= HEADER ================= -->
+  <header class="hero">
+    <div class="hero-top">
+      <span class="eyebrow">LR-19 · Lamproom proposal · FROSTYARCH · Dec 2026</span>
+      <span class="badge">GTK4 · Rust · Waybar JSON compatible</span>
+    </div>
+    <h1>Gantry</h1>
+    <p class="lede">Sixteen of the eighteen widgets in my bar are already Lamproom apps. Waybar sits underneath them mostly as a pipe multiplexer now, and I am carrying 1,426 lines of glue and 63 running processes to keep it cooperating. <strong>Gantry</strong> is a single GTK4 layer-shell bar in Rust built to carry those lamps natively, while still keeping every Lamproom app Waybar-compatible for everyone else.</p>
+
+    <div class="gantry-diagram" aria-label="16 Lamproom lamps hanging from the Gantry beam">
+      <div class="track-strip">
+        <span class="t-lamp"><i style="background:#a3be8c"></i>Roundhouse</span>
+        <span class="t-lamp"><i style="background:#ebcb8b"></i>Switchyard</span>
+        <span class="t-lamp"><i style="background:#ebcb8b"></i>Waybill</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Signal Box</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Tablet</span>
+        <span class="t-lamp"><i style="background:#bf616a"></i>Logbook</span>
+        <span class="t-lamp"><i style="background:#d08770"></i>Tender</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Tannoy</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Points</span>
+        <span class="t-lamp"><i style="background:#a3be8c"></i>Coupler</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Telegraph</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Lineside</span>
+        <span class="t-lamp"><i style="background:#88c0d0"></i>Layover</span>
+        <span class="t-lamp"><i style="background:#a3be8c"></i>Daypress</span>
+        <span class="t-lamp"><i style="background:#b48ead"></i>Concourse</span>
+        <span class="t-lamp"><i style="background:#b48ead"></i>Timetable</span>
+      </div>
+      <div class="gantry-beam">
+        <b>GANTRY</b>
+        <span class="beam-line"></span>
+        <span class="muted">1 host · exact rects · shared exec · native SNI · live themes</span>
+      </div>
+    </div>
+
+    <div class="stats">
+      <div class="stat">
+        <span class="num">63 -> <em>17</em> -> <em>1</em></span>
+        <span class="lbl">Processes (Waybar today, Day 1 shared exec, Day 2 socket bus)</span>
+      </div>
+      <div class="stat">
+        <span class="num">471 -> <em>189</em> -> <em>35</em></span>
+        <span class="lbl">MiB RSS on 2 monitors (measured Waybar vs projected Gantry)</span>
+      </div>
+      <div class="stat">
+        <span class="num">1,426 -> <em>~45</em></span>
+        <span class="lbl">Config lines (7 files in 5 formats vs one gantry.toml)</span>
+      </div>
+      <div class="stat">
+        <span class="num"><em>0</em> hacks</span>
+        <span class="lbl">No lamp.sh, jq, tray-activate.py, steam-friends.sh, or step CSS</span>
+      </div>
+    </div>
+
+    <nav class="jump" aria-label="Proposal sections">
+      <a href="#live-bar">Live bar</a>
+      <a href="#beyond">Beyond Waybar</a>
+      <a href="#perf">Performance</a>
+      <a href="#ease">Ease of use</a>
+      <a href="#themes">Themes &amp; polish</a>
+      <a href="#usability">Usability</a>
+      <a href="#value">Value</a>
+      <a href="#complexity">Complexity</a>
+    </nav>
+  </header>
+
+  <hr class="sep">
+
+  <!-- ================= 1. LIVE BAR MOCK ================= -->
+  <section class="blk" id="live-bar">
+    <div class="sec-head">
+      <span class="eyebrow">Mock 1 · Interactive desktop bar</span>
+      <h2>One bar process, exact anchoring, native quiet promotion</h2>
+      <p class="muted small">Click any lamp to open its anchored drawer right above its computed bar rect. Toggle a quiet lamp to watch it step out of the desk drawer without spawning a duplicate binary, <code>lamp.sh</code>, or <code>jq</code>.</p>
+    </div>
+
+    <div class="controls">
+      <span class="ctrl-lbl">Quiet lamps:</span>
+      <button type="button" class="chip warn" id="tog-layover" aria-pressed="false">Layover: Hold 1h</button>
+      <button type="button" class="chip warn" id="tog-daypress" aria-pressed="false">Daypress: Pinned</button>
+      <button type="button" class="chip warn" id="tog-concourse" aria-pressed="false">Concourse: Screen share</button>
+    </div>
+    <div class="controls">
+      <span class="ctrl-lbl">Inspect:</span>
+      <button type="button" class="chip" id="tog-geo" aria-pressed="false">Show bar-anchor rect vs Waybar guess</button>
+      <span class="ctrl-lbl" style="margin-left:6px">Monitor:</span>
+      <button type="button" class="chip" data-mon="dp3" aria-pressed="true">DP-3 Left</button>
+      <button type="button" class="chip" data-mon="dp2" aria-pressed="false">DP-2 Right</button>
+      <button type="button" class="chip" data-mon="both" aria-pressed="false">Both PBP</button>
+    </div>
+
+    <div class="stage" id="live-stage" aria-label="Interactive mock of the Gantry bar">
+      <div class="stage-meta">
+        <span class="stage-pill-info" id="live-counter">Gantry Day 1: <b>17 procs</b> · 0 lamp.sh · 0 jq · 0 duplicate execs</span>
+        <span id="live-geo-label">Click a lamp (Roundhouse, Switchyard, Waybill, Tannoy, Timetable, Steam)</span>
+      </div>
+
+      <div class="bar-zone">
+        <div class="drawer-host" id="live-drawer-host"></div>
+        <div class="bar-scroll" id="live-bars-container"></div>
+      </div>
+    </div>
+
+    <p class="small muted">Today <code>lamp.sh</code> runs twice per quiet lamp per monitor (once with <code>quiet</code>, once with <code>lit</code>). On 2 monitors, 3 quiet lamps create <strong>36 processes and 153.3 MiB</strong> just to move icons across one arrow. Gantry renders the same single stream in both slots.</p>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 2. BEYOND WAYBAR ================= -->
+  <section class="blk" id="beyond">
+    <div class="sec-head">
+      <span class="eyebrow">Mock 2 · Features Waybar cannot do cleanly</span>
+      <h2>What Gantry has that Waybar does not</h2>
+      <p class="muted small">Each tab below isolates one limitation baked into Waybar's GTK3 design and shows how a Lamproom-native GTK4 bar fixes it at the root.</p>
+    </div>
+
+    <div class="tablist" role="tablist" aria-label="Waybar vs Gantry feature demos">
+      <button type="button" class="chip" role="tab" data-btab="progress" aria-selected="true">1. Progress &amp; rings</button>
+      <button type="button" class="chip" role="tab" data-btab="overflow" aria-selected="false">2. Priority overflow</button>
+      <button type="button" class="chip" role="tab" data-btab="tray" aria-selected="false">3. Native SNI + Steam</button>
+      <button type="button" class="chip" role="tab" data-btab="tooltip" aria-selected="false">4. Live hover-peeks</button>
+    </div>
+
+    <div class="stage" id="beyond-stage"></div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Capability</th>
+            <th>Waybar (0.16)</th>
+            <th>AGS / Quickshell</th>
+            <th>Gantry (LR-19)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Multi-monitor exec fan-out</td>
+            <td class="no">No (1 proc per output)</td>
+            <td class="yes">Yes (custom code)</td>
+            <td class="yes">Yes (built in, 1x exec)</td>
+          </tr>
+          <tr>
+            <td>Exact icon rect for <code>bar-anchor</code></td>
+            <td class="no">No (cursor guess / BarHint)</td>
+            <td class="part">Manual wiring</td>
+            <td class="yes">Yes (passed on every click)</td>
+          </tr>
+          <tr>
+            <td>Quiet-to-lit drawer promotion</td>
+            <td class="no">No (<code>lamp.sh</code> x2 + <code>jq</code>)</td>
+            <td class="yes">Yes (write JS/QML)</td>
+            <td class="yes">Yes (one TOML field)</td>
+          </tr>
+          <tr>
+            <td>Progress lines, pie arcs, meters</td>
+            <td class="no">51 CSS step rules</td>
+            <td class="yes">Canvas / SVG</td>
+            <td class="yes">GSK vector from JSON</td>
+          </tr>
+          <tr>
+            <td>Priority-weighted overflow</td>
+            <td class="no">Clips or shrinks clock</td>
+            <td class="part">Hand-rolled</td>
+            <td class="yes">Budgeted shrink order</td>
+          </tr>
+          <tr>
+            <td>SNI <code>xdg_activation_v1</code> + Steam</td>
+            <td class="no">Needs <code>tray-activate.py</code></td>
+            <td class="part">Varies by widget</td>
+            <td class="yes">Native + themed menu</td>
+          </tr>
+          <tr>
+            <td>Hot-reload without lamp restart</td>
+            <td class="no">Kills every child proc</td>
+            <td class="part">Reloads JS/QML tree</td>
+            <td class="yes">0 ms lamp downtime</td>
+          </tr>
+          <tr>
+            <td>Zero-config Lamproom discovery</td>
+            <td class="no">Hand-write 451 lines</td>
+            <td class="no">Write a shell app</td>
+            <td class="yes"><code>suite = "auto"</code></td>
+          </tr>
+          <tr>
+            <td>Runtime &amp; package footprint</td>
+            <td class="part">GTK3/gtkmm3 (20 deps)</td>
+            <td class="part">GJS/Qt6/QML runtime</td>
+            <td class="yes">Rust + GTK4 (already installed)</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 3. PERFORMANCE ================= -->
+  <section class="blk" id="perf">
+    <div class="sec-head">
+      <span class="eyebrow">Mock 3 · Measured FROSTYARCH baseline &amp; scaling model</span>
+      <h2>Performance and memory</h2>
+      <p class="muted small">All Waybar numbers below were measured live on <code>pid 4049887</code> (2 monitors: G9 PBP <code>DP-3</code> + <code>DP-2</code>). Day 1 projects 1x of those exact measured binaries plus a ~35 MiB GTK4 host (matching Waybar's 37.3 MiB). Day 2 reads already-running Lamproom daemons over Unix sockets with zero child lamp processes.</p>
+    </div>
+
+    <div class="panel-box">
+      <div class="grid-2">
+        <div>
+          <div class="eyebrow" style="margin-bottom:6px">Process count (2 monitors, 16 lamps, 3 quiet)</div>
+          <svg viewBox="0 0 320 112" width="100%" height="112" role="img" aria-label="Process count comparison: Waybar 63, Gantry Day 1 17, Gantry Day 2 1">
+            <text x="0" y="16" fill="currentColor" font-family="var(--g-mono)" font-size="11">Waybar today</text>
+            <rect x="0" y="22" width="268" height="16" rx="4" fill="var(--g-c1)"/>
+            <text x="275" y="34" fill="currentColor" font-family="var(--g-mono)" font-size="11" font-weight="600">63</text>
+
+            <text x="0" y="54" fill="currentColor" font-family="var(--g-mono)" font-size="11">Gantry Day 1 (shared exec)</text>
+            <rect x="0" y="60" width="72" height="16" rx="4" fill="var(--g-c4)"/>
+            <text x="79" y="72" fill="currentColor" font-family="var(--g-mono)" font-size="11" font-weight="600">17 (-73%)</text>
+
+            <text x="0" y="92" fill="currentColor" font-family="var(--g-mono)" font-size="11">Gantry Day 2 (socket bus)</text>
+            <rect x="0" y="98" width="5" height="14" rx="3" fill="var(--g-c5)"/>
+            <text x="12" y="109" fill="currentColor" font-family="var(--g-mono)" font-size="11" font-weight="600">1 (-98%)</text>
+          </svg>
+        </div>
+        <div>
+          <div class="eyebrow" style="margin-bottom:6px">Total RSS in MiB (same 2-monitor desktop)</div>
+          <svg viewBox="0 0 320 112" width="100%" height="112" role="img" aria-label="RSS comparison: Waybar 470.9 MiB, Gantry Day 1 189 MiB, Gantry Day 2 35 MiB">
+            <text x="0" y="16" fill="currentColor" font-family="var(--g-mono)" font-size="11">Waybar today</text>
+            <rect x="0" y="22" width="256" height="16" rx="4" fill="var(--g-c1)"/>
+            <text x="263" y="34" fill="currentColor" font-family="var(--g-mono)" font-size="11" font-weight="600">470.9M</text>
+
+            <text x="0" y="54" fill="currentColor" font-family="var(--g-mono)" font-size="11">Gantry Day 1 (~35M + 154M)</text>
+            <rect x="0" y="60" width="103" height="16" rx="4" fill="var(--g-c4)"/>
+            <text x="110" y="72" fill="currentColor" font-family="var(--g-mono)" font-size="11" font-weight="600">~189M (-60%)</text>
+
+            <text x="0" y="92" fill="currentColor" font-family="var(--g-mono)" font-size="11">Gantry Day 2 (host only)</text>
+            <rect x="0" y="98" width="19" height="14" rx="3" fill="var(--g-c5)"/>
+            <text x="26" y="109" fill="currentColor" font-family="var(--g-mono)" font-size="11" font-weight="600">~35M (-93%)</text>
+          </svg>
+        </div>
+      </div>
+
+      <div>
+        <div class="eyebrow" style="margin-bottom:6px">Where FROSTYARCH's 470.9 MiB actually goes right now</div>
+        <svg viewBox="0 0 680 34" width="100%" height="34" role="img" aria-label="Stacked breakdown of 470.9 MiB Waybar tree">
+          <!-- Fixed Nord hues so dark ink stays crisp in both light and dark T3 themes -->
+          <rect x="0" y="4" width="54" height="24" rx="3" fill="#b48ead"/>
+          <rect x="56" y="4" width="190" height="24" rx="3" fill="#d08770"/>
+          <rect x="248" y="4" width="212" height="24" rx="3" fill="#88c0d0"/>
+          <rect x="462" y="4" width="218" height="24" rx="3" fill="#ea858e"/>
+          <text x="27" y="20" text-anchor="middle" fill="#15171a" font-family="var(--g-mono)" font-size="10" font-weight="700">37M</text>
+          <text x="151" y="20" text-anchor="middle" fill="#15171a" font-family="var(--g-mono)" font-size="10" font-weight="700">2x broker: 132.5M</text>
+          <text x="354" y="20" text-anchor="middle" fill="#15171a" font-family="var(--g-mono)" font-size="10" font-weight="700">2x 12 Rust lamps: 147.7M</text>
+          <text x="571" y="20" text-anchor="middle" fill="#15171a" font-family="var(--g-mono)" font-size="10" font-weight="700">3 quiet lamps: 153.3M</text>
+        </svg>
+        <div class="legend-row" style="margin-top:6px">
+          <span><i style="background:#b48ead"></i>waybar (37.3M)</span>
+          <span><i style="background:#d08770"></i>2x Signal Box (Go runtime, 66.3M ea)</span>
+          <span><i style="background:#88c0d0"></i>24x Rust lamp procs (147.7M)</span>
+          <span><i style="background:#ea858e"></i>12 lamp.sh + 12 jq + 12 dup lamps (153.3M)</span>
+        </div>
+      </div>
+
+      <div style="border-top:1px solid var(--g-border); padding-top:12px; display:grid; gap:10px">
+        <div class="eyebrow">Scaling calculator (drag to test another desk)</div>
+        <div class="slider-grid">
+          <label class="sl-box">
+            <span class="top"><span>Monitors</span><output id="sc-mon-o">2</output></span>
+            <input type="range" id="sc-mon" min="1" max="4" value="2">
+          </label>
+          <label class="sl-box">
+            <span class="top"><span>Lamproom lamps</span><output id="sc-lamps-o">16</output></span>
+            <input type="range" id="sc-lamps" min="4" max="20" value="16">
+          </label>
+          <label class="sl-box">
+            <span class="top"><span>Quiet-drawer lamps</span><output id="sc-quiet-o">3</output></span>
+            <input type="range" id="sc-quiet" min="0" max="6" value="3">
+          </label>
+        </div>
+        <div class="grid-3" id="sc-results"></div>
+        <p class="small muted">Formula uses measured FROSTYARCH averages: 66.3 MiB for Signal Box (counted when lamps &ge; 4), 6.15 MiB per regular Rust lamp, 4.63 MiB per quiet Rust lamp (each spawned twice per monitor by <code>lamp.sh</code> + <code>jq</code>), 3.84 MiB per <code>lamp.sh</code>, 4.30 MiB per <code>jq</code>, and 35 MiB host estimate for Gantry. <code>tray-activate.py</code> is one more daemon outside the Waybar tree. Waybar also carries 7 unused extra libs (<code>jack</code>, <code>libmpdclient</code>, <code>libmm-glib</code>, <code>sndio</code>, <code>playerctl</code>, <code>jsoncpp</code>, <code>spdlog</code>).</p>
+      </div>
+    </div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 4. EASE OF USE ================= -->
+  <section class="blk" id="ease">
+    <div class="sec-head">
+      <span class="eyebrow">Mock 4 · Config sprawl vs zero-config discovery</span>
+      <h2>Ease of use</h2>
+      <p class="muted small">Right now adding one lamp means touching <code>config.jsonc</code>, <code>style.css</code>, sometimes <code>lamp.sh</code>, and updating <code>docs/bar/widgets.py</code>. Gantry swaps 7 files in 5 formats for one short TOML file and automatic suite discovery.</p>
+    </div>
+
+    <div class="controls">
+      <button type="button" class="chip" id="cfg-today" aria-pressed="true">Today: 7 files, 1,426 lines</button>
+      <button type="button" class="chip" id="cfg-gantry" aria-pressed="false">Gantry: 1 file, ~42 lines</button>
+      <button type="button" class="chip" id="run-init" aria-pressed="false">Simulate <code>gantry init</code></button>
+    </div>
+
+    <div class="stage" id="ease-stage"></div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 5. THEMES & POLISH ================= -->
+  <section class="blk" id="themes">
+    <div class="sec-head">
+      <span class="eyebrow">Mock 5 · Unified Daypress + bar-anchor token studio</span>
+      <h2>Professional polish and theming</h2>
+      <p class="muted small">Today, colors live separately in <code>waybar/style.css</code>, <code>tannoy-progress.css</code>, <code>bar-anchor/src/palette.rs</code>, and Daypress. Gantry reads one token table, so flipping a palette updates the bar pills, signal colors, tray menus, and every open drawer together.</p>
+    </div>
+
+    <div class="controls">
+      <span class="ctrl-lbl">Palette:</span>
+      <button type="button" class="chip" data-pal="nord" aria-pressed="true">Nord</button>
+      <button type="button" class="chip" data-pal="gruvbox" aria-pressed="false">Gruvbox</button>
+      <button type="button" class="chip" data-pal="catppuccin" aria-pressed="false">Catppuccin</button>
+      <button type="button" class="chip" data-pal="paper" aria-pressed="false">Warm Paper</button>
+    </div>
+    <div class="controls">
+      <span class="ctrl-lbl">Form:</span>
+      <button type="button" class="chip" data-form="pills" aria-pressed="true">Floating pills</button>
+      <button type="button" class="chip" data-form="rail" aria-pressed="false">Full-width rail</button>
+      <button type="button" class="chip" data-form="island" aria-pressed="false">Compact island</button>
+      <span class="ctrl-lbl" style="margin-left:6px">Height:</span>
+      <button type="button" class="chip" data-dens="34" aria-pressed="true">34px</button>
+      <button type="button" class="chip" data-dens="28" aria-pressed="false">28px</button>
+    </div>
+
+    <div class="stage" id="theme-stage">
+      <div class="stage-meta">
+        <span class="stage-pill-info" id="theme-sync-status">Daypress sync: <b>active</b> · bar + drawer + menu share 1 token file</span>
+        <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;color:var(--d-fg)">
+          <input type="checkbox" id="daypress-sync" checked style="accent-color:#88c0d0"> Sync with Daypress plate
+        </label>
+      </div>
+      <div class="drawer-host" style="justify-content:flex-end">
+        <div class="g-drawer" id="theme-drawer" style="width:300px"></div>
+      </div>
+      <div class="bar-scroll">
+        <div class="g-bar" id="theme-bar"></div>
+      </div>
+      <div class="swatch-row" id="theme-swatches"></div>
+    </div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 6. USABILITY ================= -->
+  <section class="blk" id="usability">
+    <div class="sec-head">
+      <span class="eyebrow">Mock 6 · Live bar customizer &amp; inspector</span>
+      <h2>Usability and hot reload</h2>
+      <p class="muted small">Waybar makes you edit JSONC, kill or reload the bar (tearing down every lamp process), and guess which CSS selector hit a pixel. <code>gantry edit</code> opens an inspector directly on the live bar.</p>
+    </div>
+
+    <div class="stage" id="edit-stage">
+      <div class="stage-meta">
+        <span class="stage-pill-info"><code>gantry edit</code> · click any lamp to inspect, reorder, or park it</span>
+        <span id="ed-toast" class="d-green">0 ms lamp downtime · hot apply</span>
+      </div>
+      <div class="bar-scroll">
+        <div class="g-bar" id="ed-bar"></div>
+      </div>
+      <div class="cmp-card" id="ed-inspector"></div>
+    </div>
+
+    <div class="grid-3">
+      <div class="panel-box" style="gap:6px">
+        <h3>Per-monitor rules</h3>
+        <p class="small muted">Put the tray or full Timetable string on <code>DP-2</code> only, and keep <code>DP-3</code> clean for full-width editors and game builds, with one shared process per lamp.</p>
+      </div>
+      <div class="panel-box" style="gap:6px">
+        <h3>Keyboard lamp jump</h3>
+        <p class="small muted"><code>Super+B</code> toggles the bar, and <code>gantry focus</code> lets keyboard users cycle pills and activate any lamp drawer with arrows and Enter, no mouse required.</p>
+      </div>
+      <div class="panel-box" style="gap:6px">
+        <h3>One source for docs</h3>
+        <p class="small muted"><code>docs/bar/build.py</code> and <code>herokit</code> can read <code>gantry.toml</code> directly instead of reverse-engineering 689 lines of Waybar CSS selectors.</p>
+      </div>
+    </div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 7. VALUE ================= -->
+  <section class="blk" id="value">
+    <div class="sec-head">
+      <span class="eyebrow">Who benefits</span>
+      <h2>Concrete value for me and for everyone else</h2>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel-box">
+        <h3>For FROSTYARCH (me)</h3>
+        <ul class="clean">
+          <li><strong>Retires 1,426 lines of glue.</strong> Deletes <code>lamp.sh</code>, <code>steam-friends.sh</code>, <code>steam-menu.xml</code>, <code>tannoy-progress.css</code>, and <code>tray-activate.py</code>.</li>
+          <li><strong>Stops glibc breakage.</strong> No more <code>waybar-git</code> AUR conflict prompts, Electron SNI patches, or mid-week segfaults after library upgrades.</li>
+          <li><strong>Drops 46 to 62 processes.</strong> Cuts ~282 MiB on Day 1 (and ~436 MiB on Day 2) without changing how any lamp computes state.</li>
+          <li><strong>Fixes <code>bar-anchor</code> everywhere.</strong> Gantry passes exact <code>(x, y, w, h)</code> on click, so sway and niri stop falling back to <code>BarHint</code> guesses.</li>
+          <li><strong>Closes the suite loop.</strong> Theme tokens flow from Daypress to the bar and every drawer; one <code>gantry doctor</code> replaces chasing bar quirks across 4 repos.</li>
+        </ul>
+      </div>
+      <div class="panel-box">
+        <h3>For other Lamproom users</h3>
+        <ul class="clean">
+          <li><strong>One command to a full bar.</strong> <code>paru -S lamproom && gantry init</code> turns 16 standalone CLIs into a finished desktop bar in 10 seconds.</li>
+          <li><strong>No JS or QML runtime tax.</strong> Unlike AGS or Quickshell, Gantry compiles to one Rust binary using the GTK4 stack every Lamproom drawer already links.</li>
+          <li><strong>Zero lock-in.</strong> Existing Waybar configs keep working untouched because every Lamproom app continues emitting standard Waybar JSON.</li>
+          <li><strong>Bring your own scripts.</strong> Any custom shell module using Waybar's <code>exec</code> + JSON contract drops right into <code>gantry.toml</code> and gains fan-out plus overflow budgets.</li>
+          <li><strong>Readable screenshots.</strong> Consistent pill rhythm, continuous progress underlines, and Daypress palettes give people a bar they can actually copy and theme in 4 lines.</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <hr class="sep">
+
+  <!-- ================= 8. COMPLEXITY & PLAN ================= -->
+  <section class="blk" id="complexity">
+    <div class="sec-head">
+      <span class="eyebrow">Engineering honesty</span>
+      <h2>Complexity, reuse, and phased build order</h2>
+      <p class="muted small">Writing a Wayland bar from scratch is mostly compositor and tray edge cases, not drawing rounded boxes. The trick is reusing <code>bar-anchor</code>'s 2,657 lines where they already work, and isolating the genuinely hard parts into Phase 2.</p>
+    </div>
+
+    <div class="grid-2">
+      <div class="panel-box">
+        <h3>Already built in Lamproom</h3>
+        <ul class="clean">
+          <li><code>bar-anchor</code> already ships <code>palette.rs</code>, <code>look.css</code>, Hyprland/sway/niri IPC, <code>drawers</code> one-open rule, and click-outside handling.</li>
+          <li><code>gtk4-layer-shell</code> and <code>zbus</code> are already standard across 15 Rust repos here.</li>
+          <li>Every lamp already streams structured JSON (<code>text</code>, <code>tooltip</code>, <code>class</code>, <code>percentage</code>).</li>
+          <li><code>Lamproom/brand</code> already defines the mark slots, palette tokens, and typography up to <code>LR-18</code>.</li>
+        </ul>
+      </div>
+      <div class="panel-box">
+        <h3>New complexity Gantry owns</h3>
+        <ul class="clean">
+          <li><strong>Multi-monitor layer-shell churn.</strong> Hotplug, G9 PBP wakes, and scale changes without leaking GTK surfaces or leaving orphaned margins.</li>
+          <li><strong>Compositor workspace adapters.</strong> Listening cleanly to Hyprland Lua/IPC, sway, and niri for workspaces, urgency, and focused titles.</li>
+          <li><strong>Third-party SNI quirks.</strong> Implementing <code>StatusNotifierWatcher</code> plus <code>com.canonical.dbusmenu</code> (Electron's combined bus-path string, missing <code>Activate</code> handlers, unread dots).</li>
+          <li><strong>GTK4 CSS &amp; GSK styling.</strong> Keeping custom drawing crisp without turning <code>gantry</code> into a fragile theme engine.</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="grid-3">
+      <div class="phase">
+        <span class="p-tag">Phase 1 · MVP (2 to 3 sessions)</span>
+        <h3>Replace Waybar's core</h3>
+        <ul>
+          <li>Multi-monitor GTK4 layer-shell pills</li>
+          <li>Shared single-exec Waybar JSON runner</li>
+          <li>Native quiet-drawer promotion</li>
+          <li>Exact rect handoff to <code>bar-anchor</code></li>
+          <li>Hyprland workspaces + window title</li>
+        </ul>
+        <span class="small muted">Result: 63 -> 17 procs, deletes <code>lamp.sh</code> and <code>tannoy-progress.css</code>.</span>
+      </div>
+      <div class="phase">
+        <span class="p-tag">Phase 2 · Parity (2 sessions)</span>
+        <h3>Retire every glue script</h3>
+        <ul>
+          <li>Native SNI watcher + <code>xdg_activation_v1</code></li>
+          <li>Built-in Steam module + themed menu</li>
+          <li>Priority-weighted overflow engine</li>
+          <li>sway + niri workspace adapters</li>
+          <li>GSK progress bars, arcs, and hover-peeks</li>
+        </ul>
+        <span class="small muted">Result: deletes <code>tray-activate.py</code>, <code>steam-friends.sh</code>, and <code>waybar-git</code>.</span>
+      </div>
+      <div class="phase">
+        <span class="p-tag">Phase 3 · Polish (2 sessions)</span>
+        <h3>Suite finish and Day 2 bus</h3>
+        <ul>
+          <li>4 built-in Daypress palette presets</li>
+          <li><code>gantry init</code> auto-discovery + <code>doctor</code></li>
+          <li><code>gantry edit</code> live inspector + hot reload</li>
+          <li>Optional Unix-socket lamp bus for daemons</li>
+          <li><code>bar-anchor</code> keeps Waybar fallback</li>
+        </ul>
+        <span class="small muted">Result: 17 -> 1 proc (~35 MiB), zero restart downtime.</span>
+      </div>
+    </div>
+
+    <div class="callout">
+      <span class="eyebrow" style="color:var(--g-warn)">Honest reason to wait</span>
+      <p class="small">Waybar works right now. Even with 63 processes and 470.9 MiB, FROSTYARCH has 64 GB of RAM, so Gantry does not buy back frame time. Build it for the three things Waybar cannot give you: deleting the 1,426 lines of glue across 4 repos, getting exact <code>bar-anchor</code> coordinates on every compositor, and turning Lamproom into a single-command install. One rule keeps it safe: <strong>never drop Waybar JSON output from any Lamproom app.</strong></p>
+    </div>
+
+    <p class="small muted">Want this next to <code>waybar-pitch-book.html</code>? It already uses the same palette and honest-numbers format. Next question is whether Phase 1 ships as its own <code>Lamproom/gantry</code> repo (<code>LR-19</code>) or starts with a small <code>bar-anchor</code> PR defining the click-rect env/IPC contract first.</p>
+  </section>
+
+</div>
+
+<script>
+(function () {
+  // Crisp 24px stroke icons (no emojis).
+  const IC = {
+    search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.8-3.8"/>',
+    browser: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5"/>',
+    slack: '<path d="M6 15a2 2 0 1 1-2-2h2v2zm1 0a2 2 0 1 1 4 0v5a2 2 0 1 1-4 0v-5zM9 6a2 2 0 1 1 2-2v2H9zm0 1a2 2 0 1 1 0 4H4a2 2 0 1 1 0-4h5zM18 9a2 2 0 1 1 2 2h-2V9zm-1 0a2 2 0 1 1-4 0V4a2 2 0 1 1 4 0v5zM15 18a2 2 0 1 1-2 2v-2h2zm0-1a2 2 0 1 1 0-4h5a2 2 0 1 1 0 4h-5z"/>',
+    robot: '<rect x="5" y="8" width="14" height="10" rx="3"/><path d="M12 4v4"/><circle cx="9.5" cy="13" r="1.2" fill="currentColor" stroke="none"/><circle cx="14.5" cy="13" r="1.2" fill="currentColor" stroke="none"/>',
+    code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>',
+    term: '<path d="M4 17l6-5-6-5M12 19h8"/>',
+    dot: '<circle cx="12" cy="12" r="6" fill="currentColor" stroke="none"/>',
+    signal: '<rect x="8" y="3" width="8" height="12" rx="4"/><circle cx="12" cy="7" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="11" r="1.5" fill="currentColor" stroke="none"/><path d="M12 15v6M9 21h6"/>',
+    list: '<path d="M9 6h11M9 12h11M9 18h11M4 6h1M4 12h1M4 18h1"/>',
+    key: '<circle cx="8" cy="15" r="3.5"/><path d="M10.5 12.5L20 3M16.5 6.5L19 9"/>',
+    shield: '<path d="M12 3l7 3v5c0 5-3.2 8-7 10-3.8-2-7-5-7-10V6l7-3z"/>',
+    mic: '<rect x="9" y="3" width="6" height="10" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+    spark: '<path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/>',
+    vol: '<path d="M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6"/>',
+    mouse: '<rect x="7" y="3" width="10" height="18" rx="5"/><path d="M12 7v4"/>',
+    bell: '<path d="M6 16v-5a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/>',
+    cam: '<path d="M4 8h3l2-2h6l2 2h3v11H4z"/><circle cx="12" cy="13.5" r="3"/>',
+    moon: '<path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a7 7 0 1 0 10.5 10.5z"/>',
+    leaf: '<path d="M6 18C6 9 12 4 20 4c0 8-5 14-14 14z"/><path d="M6 18l8-8"/>',
+    clip: '<rect x="6" y="5" width="12" height="16" rx="2"/><path d="M9 5a3 3 0 0 1 6 0"/>',
+    power: '<path d="M12 3v8M6.3 6.3a8 8 0 1 0 11.4 0"/>',
+    chev: '<path d="M15 6l-6 6 6 6"/>',
+    chevR: '<path d="M9 6l6 6-6 6"/>',
+    steam: '<circle cx="12" cy="12" r="8"/><circle cx="15" cy="9.5" r="2.2"/><path d="M6 14l4.5 1.8a2 2 0 1 0 3.2-2.2l1.8-2"/>',
+    pin: '<path d="M12 17v5M8 4h8l-1 6 3 3H6l3-3-1-6z"/>',
+    cal: '<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'
+  };
+  const svg = (name, cls) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="${cls || ''}" aria-hidden="true">${IC[name]}</svg>`;
+
+  function setPressed(selector, attr, val) {
+    document.querySelectorAll(selector).forEach(el => {
+      el.setAttribute('aria-pressed', String(el.getAttribute(attr) === val));
+    });
+  }
+
+  // ==================== MOCK 1: LIVE GANTRY BAR ====================
+  const liveState = {
+    quietOpen: false,
+    layover: false,
+    daypress: false,
+    concourse: false,
+    geo: false,
+    mon: 'dp3',
+    activeDrawer: null
+  };
+
+  const DRAWERS = {
+    roundhouse: {
+      title: 'ROUNDHOUSE', tone: 'green', chip: 'calm',
+      sub: 'FROSTYARCH · uptime 5d 11h',
+      rows: [
+        ['CPU · 9800X3D', '14% · 54/95 C'],
+        ['GPU · RTX 3080', '11% · 46/83 C'],
+        ['Memory', '21.4 / 64.0 GiB'],
+        ['Waybar overhead', '17 procs (Gantry Day 1)']
+      ],
+      foot: 'exact rect passed via GANTRY_ANCHOR · zero cursor guess'
+    },
+    switchyard: {
+      title: 'SWITCHYARD', tone: 'yellow', chip: 'building',
+      sub: 'main line · 1 active, 1 queued',
+      rows: [
+        ['Running', 'dxt: skill-clips (rime)'],
+        ['Queued', 'det33: web tests'],
+        ['Places', 'hoarfrost idle · rime busy'],
+        ['Last check', 'readme-drift: green']
+      ],
+      foot: 'Super+Y opens centered · right-click acks failures'
+    },
+    waybill: {
+      title: 'WAYBILL', tone: 'yellow', chip: '1 decision',
+      sub: 'waiting on you',
+      rows: [
+        ['Decision #312', 'Ship Gantry Phase 1 as LR-19?'],
+        ['Option A', 'New repo Lamproom/gantry'],
+        ['Option B', 'Prototype rect IPC in bar-anchor'],
+        ['Completed (7d)', '28 tasks closed']
+      ],
+      foot: 'click option to rule · dims lamp immediately'
+    },
+    tannoy: {
+      title: 'TANNOY', tone: 'yellow', chip: 'playing',
+      sub: 'Spotify · 3 MPRIS players',
+      rows: [
+        ['Track', 'Marlow Fen - Paper Lanterns'],
+        ['Progress', '02:14 / 04:32 (49.3% GSK)'],
+        ['Output', 'Headset (Points · 42%)'],
+        ['DND privacy', 'hides title on screen share']
+      ],
+      foot: 'smooth progress bar · no 51-rule CSS file'
+    },
+    timetable: {
+      title: 'TIMETABLE', tone: 'purple', chip: 'next 18m',
+      sub: 'Mon Dec 21 · refreshed 1m ago',
+      rows: [
+        ['Chicago (CST)', '19:02'],
+        ['EET (+8h)', '03:02'],
+        ['Next', 'Design sync · 19:20'],
+        ['Focus gap', '18 min (stops at 19:18)']
+      ],
+      foot: 'middle-click joins on ws 2 · right-click month'
+    },
+    steam: {
+      title: 'STEAM (NATIVE)', tone: 'frost', chip: 'running',
+      sub: 'replaces steam-friends.sh + steam-menu.xml',
+      rows: [
+        ['Left-click', 'Toggle floating Friends List'],
+        ['Library', 'steam://open/games'],
+        ['Store', 'steam://open/store'],
+        ['Quit', 'steam -shutdown']
+      ],
+      foot: 'native xdg_activation_v1 token on click'
+    }
+  };
+
+  function barHtml(monKey, interactive) {
+    const isRight = monKey === 'dp2';
+    const wsHtml = isRight
+      ? `<span class="on"><span class="n">2</span>${svg('slack')}</span><span><span class="n">3</span>${svg('robot')}</span>`
+      : `<span><span class="n">1</span>${svg('browser')}</span><span class="on"><span class="n">4</span>${svg('code')}</span><span><span class="n">6</span>${svg('list')}</span>`;
+    const winTitle = isRight ? '#eng' : 'dot-files';
+    const clsGeo = key => {
+      if (!interactive || !liveState.geo || liveState.activeDrawer !== key) return '';
+      return 'geo-outline';
+    };
+    const act = key => (interactive && liveState.activeDrawer === key) ? 'is-active' : '';
+    const mkBtn = (key, inner, extraCls, title) =>
+      `<button type="button" class="g-mod ${extraCls || ''} ${act(key)} ${clsGeo(key)}" ${interactive ? `data-lamp="${key}"` : ''} title="${title || ''}">${inner}</button>`;
+
+    const promoted = [];
+    if (liveState.layover) promoted.push(`<button type="button" class="g-mod promoted-tag" ${interactive ? 'data-unpromote="layover"' : ''} title="Click to release hold">${svg('moon')}<span>59m</span></button>`);
+    if (liveState.daypress) promoted.push(`<button type="button" class="g-mod promoted-tag" ${interactive ? 'data-unpromote="daypress"' : ''} title="Click to unpin">${svg('leaf')}<span>pin</span></button>`);
+    if (liveState.concourse) promoted.push(`<button type="button" class="g-mod promoted-tag" ${interactive ? 'data-unpromote="concourse"' : ''} title="Click to show previews">${svg('clip')}<span>hide</span></button>`);
+
+    const quietDrawerItems = [];
+    if (!liveState.layover) quietDrawerItems.push(`<span class="g-mod d-dim" title="Layover armed">${svg('moon')}</span>`);
+    if (!liveState.daypress) quietDrawerItems.push(`<span class="g-mod d-dim" title="Daypress armed">${svg('leaf')}</span>`);
+    if (!liveState.concourse) quietDrawerItems.push(`<span class="g-mod d-dim" title="Clipboard recording">${svg('clip')}</span>`);
+    quietDrawerItems.push(`<span class="g-mod d-dim" title="Power menu">${svg('power')}</span>`);
+
+    const barTag = liveState.mon === 'both'
+      ? `<span class="d-dim" style="font-size:9.5px;margin-right:2px">${monKey.toUpperCase()}</span>`
+      : '';
+
+    return `
+      <div class="g-bar" data-bar-mon="${monKey}">
+        <div class="g-side">
+          ${barTag}
+          <div class="g-pill">
+            <span class="g-mod d-dim" title="Concourse launcher (Super+D)">${svg('search')}</span>
+          </div>
+          <div class="g-pill"><div class="g-ws">${wsHtml}</div></div>
+          <div class="g-pill"><span class="g-mod d-bright" style="font-size:11px">${winTitle}</span></div>
+        </div>
+        <div class="g-side">
+          ${isRight && liveState.mon === 'both' ? '' : `
+          <div class="g-pill" style="padding:0 2px">
+            ${mkBtn('tannoy', `<span class="g-cover"></span><span class="d-yellow" style="font-size:10px">Lanterns</span><span class="prog-bar"><i style="width:49%"></i></span>`, 'g-tannoy', 'Tannoy: click for player')}
+          </div>`}
+          <div class="g-pill">
+            ${mkBtn('roundhouse', svg('dot'), 'd-green', 'Roundhouse')}
+            ${mkBtn('switchyard', svg('signal'), 'd-yellow', 'Switchyard')}
+            ${mkBtn('waybill', `${svg('list')}<span style="font-size:10px">1</span>`, 'd-yellow', 'Waybill')}
+            <span class="g-mod d-frost" title="Signal Box">${svg('key')}</span>
+            <span class="g-mod d-frost" title="Tablet VPN">${svg('shield')}</span>
+            <span class="g-mod d-dim" title="Logbook">${svg('mic')}</span>
+            <span class="g-mod d-orange" title="Tender">${svg('spark')}</span>
+          </div>
+          <div class="g-pill">
+            <span class="g-mod d-frost" title="Points">${svg('vol')}<span style="font-size:10px">42</span></span>
+            <span class="g-mod d-dim" title="Coupler">${svg('mouse')}</span>
+          </div>
+          <div class="g-pill">
+            <span class="g-mod d-frost" title="Telegraph">${svg('bell')}</span>
+            <span class="g-mod d-dim" title="Lineside">${svg('cam')}</span>
+            ${promoted.join('')}
+            ${interactive ? `<button type="button" class="g-mod d-dim" data-quiet-toggle="1" title="Show/hide quiet lamps">${svg(liveState.quietOpen ? 'chevR' : 'chev')}</button>` : ''}
+            <span class="g-quiet-items ${liveState.quietOpen ? 'open' : ''}">${quietDrawerItems.join('')}</span>
+          </div>
+          <div class="g-pill">
+            ${mkBtn('timetable', `<span class="d-purple" style="font-size:10.5px">19:02</span><span class="d-frost" style="font-size:9.5px">18m</span>`, '', 'Timetable')}
+          </div>
+          <div class="g-pill" style="gap:3px;padding:0 5px">
+            ${mkBtn('steam', svg('steam'), 'd-fg', 'Steam (native)')}
+            <span class="g-tray-dot" style="background:#5b9ea6" title="Slack SNI"></span>
+            <span class="g-tray-dot" style="background:#7289da" title="Discord SNI"></span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLive() {
+    const container = document.getElementById('live-bars-container');
+    const host = document.getElementById('live-drawer-host');
+    const counter = document.getElementById('live-counter');
+    const geoLabel = document.getElementById('live-geo-label');
+
+    if (liveState.mon === 'both') {
+      container.innerHTML = `<div style="display:grid;gap:6px">${barHtml('dp3', true)}${barHtml('dp2', false)}</div>`;
+    } else {
+      container.innerHTML = barHtml(liveState.mon, true);
+    }
+
+    const promoCount = (liveState.layover ? 1 : 0) + (liveState.daypress ? 1 : 0) + (liveState.concourse ? 1 : 0);
+    counter.innerHTML = `<span class="nowrap">Gantry Day 1: <b>17 procs</b></span><span class="nowrap">· 0 lamp.sh · 0 jq · 0 dup execs</span>${promoCount ? `<span class="nowrap d-yellow">· ${promoCount} promoted in-place</span>` : ''}`;
+
+    const d = liveState.activeDrawer ? DRAWERS[liveState.activeDrawer] : null;
+    if (!d) {
+      host.innerHTML = '';
+      host.style.minHeight = '4px';
+      geoLabel.textContent = 'Click a lamp (Roundhouse, Switchyard, Waybill, Tannoy, Timetable, Steam)';
+    } else {
+      host.style.minHeight = '10px';
+      const toneCls = { green: 'd-green', yellow: 'd-yellow', frost: 'd-frost', purple: 'd-purple', red: 'd-red' }[d.tone] || 'd-frost';
+      const tagCls = { green: 'green', yellow: 'yellow', purple: 'purple', red: 'red' }[d.tone] || '';
+      host.innerHTML = `
+        <div class="g-drawer" id="live-open-drawer">
+          <div class="g-drawer-head">
+            <b class="${toneCls}"><span class="g-dot"></span>${d.title}</b>
+            <span style="display:inline-flex;gap:6px;align-items:center">
+              <span class="g-tag ${tagCls}">${d.chip}</span>
+              <button type="button" class="g-close" id="live-drawer-close">Esc</button>
+            </span>
+          </div>
+          <div class="d-dim" style="font-size:10px;margin-top:-4px">${d.sub}</div>
+          <div class="g-well">
+            ${d.rows.map(([k, v]) => `<div class="g-row"><span class="d-dim">${k}</span><span class="d-bright">${v}</span></div>`).join('')}
+          </div>
+          <div class="d-dim" style="font-size:9.5px">${d.foot}</div>
+        </div>
+      `;
+      document.getElementById('live-drawer-close').addEventListener('click', () => {
+        liveState.activeDrawer = null;
+        renderLive();
+      });
+    }
+
+    // Bind interactive buttons in bar
+    container.querySelectorAll('[data-lamp]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.lamp;
+        liveState.activeDrawer = liveState.activeDrawer === key ? null : key;
+        renderLive();
+      });
+    });
+    container.querySelectorAll('[data-quiet-toggle]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        liveState.quietOpen = !liveState.quietOpen;
+        renderLive();
+      });
+    });
+    container.querySelectorAll('[data-unpromote]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.unpromote;
+        liveState[k] = false;
+        const t = document.getElementById('tog-' + k);
+        if (t) t.setAttribute('aria-pressed', 'false');
+        renderLive();
+      });
+    });
+
+    // Anchor drawer over the active lamp's real horizontal offset
+    if (d) {
+      const btn = container.querySelector(`[data-lamp="${liveState.activeDrawer}"]`);
+      const stageRect = container.getBoundingClientRect();
+      const drawer = document.getElementById('live-open-drawer');
+      if (btn && drawer) {
+        const br = btn.getBoundingClientRect();
+        const centerX = Math.round(br.left - stageRect.left + br.width / 2);
+        const maxLeft = Math.max(0, Math.round(stageRect.width - drawer.offsetWidth));
+        const left = Math.max(0, Math.min(maxLeft, Math.round(centerX - drawer.offsetWidth / 2)));
+        drawer.style.marginLeft = left + 'px';
+
+        // Map to simulated 2560px monitor coordinates for geometry overlay
+        const scale = 2560 / Math.max(1, stageRect.width);
+        const rx = Math.round((br.left - stageRect.left) * scale);
+        const rw = Math.round(br.width * scale);
+        if (liveState.geo) {
+          geoLabel.innerHTML = `<span class="d-frost">GANTRY rect: (${rx}, 1400, ${rw}x34)</span> · <span class="d-yellow">Waybar: no rect (sway/niri guess)</span>`;
+          const tag = document.createElement('span');
+          tag.className = 'rect-tag';
+          tag.textContent = `${rx},${rw}px`;
+          tag.style.left = Math.max(0, Math.min(br.width - 42, 0)) + 'px';
+          btn.appendChild(tag);
+        } else {
+          geoLabel.textContent = `Anchored above ${d.title.toLowerCase()} (exact compositor rect)`;
+        }
+      }
+    } else if (liveState.geo) {
+      geoLabel.innerHTML = `<span class="d-frost">Geometry mode on:</span> click a lamp to see its exact rect handoff`;
+    }
+  }
+
+  ['layover', 'daypress', 'concourse'].forEach(k => {
+    document.getElementById('tog-' + k).addEventListener('click', e => {
+      liveState[k] = !liveState[k];
+      e.currentTarget.setAttribute('aria-pressed', String(liveState[k]));
+      renderLive();
+    });
+  });
+  document.getElementById('tog-geo').addEventListener('click', e => {
+    liveState.geo = !liveState.geo;
+    e.currentTarget.setAttribute('aria-pressed', String(liveState.geo));
+    renderLive();
+  });
+  document.querySelectorAll('[data-mon]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      liveState.mon = btn.dataset.mon;
+      setPressed('[data-mon]', 'data-mon', liveState.mon);
+      renderLive();
+    });
+  });
+  renderLive();
+
+  // ==================== MOCK 2: BEYOND WAYBAR ====================
+  const beyondStage = document.getElementById('beyond-stage');
+  let bTab = 'progress';
+  let ovWidth = 1440;
+  let progPct = 49;
+
+  function renderBeyond() {
+    if (bTab === 'progress') {
+      const stepped = Math.round(progPct / 2) * 2;
+      const grantLeft = Math.max(5, 100 - progPct);
+      const r = 10, circ = 2 * Math.PI * r;
+      const dash = (grantLeft / 100) * circ;
+      beyondStage.innerHTML = `
+        <div class="controls" style="justify-content:space-between">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:11px;color:var(--d-fg)">
+            <span>Track / Grant progress:</span>
+            <input type="range" id="b-prog" min="0" max="100" value="${progPct}" style="width:150px">
+            <span class="d-yellow mono">${progPct}%</span>
+          </label>
+          <span class="small d-dim">Waybar snaps to ${stepped}% across 51 CSS rules</span>
+        </div>
+        <div class="grid-2">
+          <div class="cmp-card bad-side">
+            <div class="cmp-title"><span class="d-red">Waybar CSS hack</span><span class="d-dim">79 lines</span></div>
+            <div class="cmp-bar-demo">
+              <span class="g-mod g-tannoy"><span class="g-cover"></span><span class="d-yellow">Paper Lanterns</span><span class="prog-bar"><i style="width:${stepped}%;transition:none"></i></span></span>
+              <span class="d-dim" style="font-size:10px">progress-${stepped}</span>
+            </div>
+            <p class="small d-dim" style="font-size:10.5px">Requires <code>tannoy-progress.css</code> (<code>.progress-0</code> .. <code>.progress-100</code>) and doubled selectors to beat <code>:hover</code>. Cannot draw pie arcs or sparklines.</p>
+          </div>
+          <div class="cmp-card good-side">
+            <div class="cmp-title"><span class="d-green">Gantry GSK vector</span><span class="d-dim">JSON fields</span></div>
+            <div class="cmp-bar-demo" style="justify-content:flex-start;gap:12px">
+              <span class="g-mod g-tannoy"><span class="g-cover"></span><span class="d-yellow">Paper Lanterns</span><span class="prog-bar"><i style="width:${progPct}%"></i></span></span>
+              <span style="display:inline-flex;align-items:center;gap:4px" title="Signal Box grant pie">
+                <svg width="24" height="24" viewBox="0 0 26 26">
+                  <circle cx="13" cy="13" r="${r}" fill="none" stroke="#41464e" stroke-width="3"/>
+                  <circle cx="13" cy="13" r="${r}" fill="none" stroke="#88c0d0" stroke-width="3" stroke-dasharray="${dash.toFixed(1)} ${circ.toFixed(1)}" transform="rotate(-90 13 13)"/>
+                </svg>
+                <span class="d-frost" style="font-size:10px">${grantLeft}%</span>
+              </span>
+              <span style="display:inline-flex;align-items:center;gap:4px" title="Tender fuel">
+                <span style="width:28px;height:6px;border-radius:3px;background:#41464e;overflow:hidden;display:inline-block"><span style="display:block;height:100%;width:${progPct}%;background:#d08770"></span></span>
+              </span>
+            </div>
+            <p class="small d-dim" style="font-size:10.5px">Plain JSON: <code>"progress": ${(progPct / 100).toFixed(2)}</code> and <code>"ring": ${(grantLeft / 100).toFixed(2)}</code>. Continuous sub-pixel fill, zero step CSS, native pie arcs and fuel bars.</p>
+          </div>
+        </div>
+      `;
+      document.getElementById('b-prog').addEventListener('input', e => {
+        progPct = +e.target.value;
+        renderBeyond();
+      });
+      return;
+    }
+
+    if (bTab === 'overflow') {
+      const pctW = Math.round(((ovWidth - 1024) / (2560 - 1024)) * 100);
+      const framePct = 52 + (pctW * 0.48);
+      const waybarWin = ovWidth < 1500 ? '~/Sites/detour-33-god...' : '~/Sites/detour-33-godot';
+      const waybarClk = ovWidth < 1320 ? '19...' : (ovWidth < 1650 ? '19:02 St...' : '19:02 Standup 18m');
+      const gWin = ovWidth < 1380 ? '' : (ovWidth < 1650 ? '~/Sites/d...' : '~/Sites/dot-files');
+      const gSong = ovWidth < 1240 ? '' : (ovWidth < 1580 ? 'Marlow...' : 'Paper Lanterns');
+      const gClk = ovWidth < 1180 ? '19:02' : '19:02 · 18m';
+      beyondStage.innerHTML = `
+        <div class="controls" style="justify-content:space-between">
+          <label style="display:inline-flex;align-items:center;gap:8px;font-size:11px;color:var(--d-fg)">
+            <span>Monitor width:</span>
+            <input type="range" id="b-ov" min="1024" max="2560" value="${ovWidth}" style="width:150px">
+            <span class="d-frost mono">${ovWidth}px</span>
+          </label>
+          <span class="small d-dim">Drag left toward a laptop screen</span>
+        </div>
+        <div class="grid-2">
+          <div class="cmp-card bad-side">
+            <div class="cmp-title"><span class="d-red">Waybar (fixed-center / max-length)</span></div>
+            <div class="overflow-frame" style="width:${framePct}%;min-width:220px;max-width:100%">
+              <div class="overflow-bar">
+                <span class="ov-pill shrink">${waybarWin}</span>
+                <span class="ov-pill d-yellow">Paper Lanterns - M...</span>
+                <span class="ov-pill d-red" style="margin-left:auto">${waybarClk}</span>
+              </div>
+            </div>
+            <p class="small d-dim" style="font-size:10.5px">Caps each side at 50% or widens past the monitor edge. On Dec 4 a long song title squeezed the clock to <code>15...</code>.</p>
+          </div>
+          <div class="cmp-card good-side">
+            <div class="cmp-title"><span class="d-green">Gantry priority budget</span></div>
+            <div class="overflow-frame" style="width:${framePct}%;min-width:220px;max-width:100%">
+              <div class="overflow-bar">
+                ${gWin ? `<span class="ov-pill shrink d-bright">${gWin}</span>` : ''}
+                ${gSong ? `<span class="ov-pill d-yellow"><span class="g-cover" style="width:11px;height:11px"></span>${gSong}</span>` : `<span class="ov-pill d-yellow"><span class="g-cover" style="width:11px;height:11px"></span></span>`}
+                <span class="ov-pill d-frost" style="font-size:10px">7 lamps</span>
+                <span class="ov-pill d-purple" style="margin-left:auto">${gClk}</span>
+              </div>
+            </div>
+            <p class="small d-dim" style="font-size:10.5px">Shrink order: <code>window (p=10)</code> -> <code>tannoy text (p=30)</code> -> <code>event text (p=60)</code>. Lamps and clock stay intact down to 1024px.</p>
+          </div>
+        </div>
+      `;
+      document.getElementById('b-ov').addEventListener('input', e => {
+        ovWidth = +e.target.value;
+        renderBeyond();
+      });
+      return;
+    }
+
+    if (bTab === 'tray') {
+      beyondStage.innerHTML = `
+        <div class="grid-2">
+          <div class="cmp-card bad-side">
+            <div class="cmp-title"><span class="d-red">Waybar tray stack</span><span class="d-dim">4 workarounds</span></div>
+            <div class="g-well">
+              <div class="g-row"><span>Slack / Discord click</span><span class="d-red">ignored</span></div>
+              <div class="g-row"><span>Workaround</span><span>tray-activate.py (125L)</span></div>
+              <div class="g-row"><span>Steam click</span><span class="d-red">no Activate</span></div>
+              <div class="g-row"><span>Workaround</span><span>steam-friends.sh + xml</span></div>
+              <div class="g-row"><span>Electron >= 43.4 SNI</span><span class="d-red">needs PR patch</span></div>
+            </div>
+            <p class="small d-dim" style="font-size:10.5px">Separate Python daemon runs <code>busctl monitor</code> permanently because Waybar omits <code>xdg_activation_v1</code> tokens.</p>
+          </div>
+          <div class="cmp-card good-side">
+            <div class="cmp-title"><span class="d-green">Gantry native SNI watcher</span><span class="d-dim">built in</span></div>
+            <div class="g-well">
+              <div class="g-row"><span><code>xdg_activation_v1</code></span><span class="d-green">issued on click</span></div>
+              <div class="g-row"><span>Combined bus/path SNI</span><span class="d-green">parsed natively</span></div>
+              <div class="g-row"><span>Steam Friends toggle</span><span class="d-green">built-in rule</span></div>
+              <div class="g-row"><span>Right-click DBusMenu</span><span class="d-green">themed GTK4</span></div>
+              <div class="g-row"><span>Extra Python daemons</span><span class="d-green">0</span></div>
+            </div>
+            <p class="small d-dim" style="font-size:10.5px">Keeps Slack and Discord unread dots while focusing their workspace cleanly, and replaces Steam's unstyled menu.</p>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    // tooltip tab
+    beyondStage.innerHTML = `
+      <div class="grid-2">
+        <div class="cmp-card bad-side">
+          <div class="cmp-title"><span class="d-red">Waybar tooltip</span><span class="d-dim">static GTK3 text</span></div>
+          <div class="g-well" style="font-size:10.5px;line-height:1.45">
+            Switchyard: 1 running, 1 queued<br>
+            dxt: skill-clips (rime)<br>
+            det33: web tests<br>
+            Left: toggle board · Right: ack
+          </div>
+          <p class="small d-dim" style="font-size:10.5px">Flat text blob. Freezes while hovered. Cannot show live bars, color tokens, or structured keybind rows.</p>
+        </div>
+        <div class="cmp-card good-side">
+          <div class="cmp-title"><span class="d-green">Gantry hover-peek</span><span class="d-dim">live GTK4 card</span></div>
+          <div class="tt-preview">
+            <div class="g-row"><b class="d-yellow">Switchyard</b><span class="g-tag yellow">building · 02:18</span></div>
+            <div style="height:4px;border-radius:2px;background:#3a3e45;overflow:hidden"><div style="width:64%;height:100%;background:#ebcb8b"></div></div>
+            <div class="g-row" style="font-size:10.5px"><span class="d-bright">dxt: skill-clips</span><span class="d-dim">rime · 64%</span></div>
+            <div class="g-row" style="font-size:10.5px"><span class="d-dim">det33: web tests</span><span class="d-dim">queued #1</span></div>
+            <div class="tt-keys" style="border-top:1px solid var(--d-pill-border);padding-top:5px">
+              <kbd>Left</kbd><span>Open board above this icon</span>
+              <kbd>Right</kbd><span>Acknowledge failed tasks</span>
+              <kbd>Super+Y</kbd><span>Centered board on active monitor</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  document.querySelectorAll('[data-btab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      bTab = btn.dataset.btab;
+      document.querySelectorAll('[data-btab]').forEach(b => b.setAttribute('aria-selected', String(b === btn)));
+      renderBeyond();
+    });
+  });
+  renderBeyond();
+
+  // ==================== MOCK 3: SCALING CALCULATOR ====================
+  const scMon = document.getElementById('sc-mon');
+  const scLamps = document.getElementById('sc-lamps');
+  const scQuiet = document.getElementById('sc-quiet');
+  const scResults = document.getElementById('sc-results');
+
+  function updateCalc() {
+    const m = +scMon.value;
+    const lamps = +scLamps.value;
+    let quiet = +scQuiet.value;
+    if (quiet > lamps - 1) { quiet = Math.max(0, lamps - 1); scQuiet.value = quiet; }
+    document.getElementById('sc-mon-o').textContent = m;
+    document.getElementById('sc-lamps-o').textContent = lamps;
+    document.getElementById('sc-quiet-o').textContent = quiet;
+
+    const reg = lamps - quiet;
+    const hasBroker = lamps >= 4 ? 1 : 0;
+    const rustReg = Math.max(0, reg - hasBroker);
+
+    // Exact FROSTYARCH Waybar process tree model (pid 4049887):
+    // 1 waybar + m * (reg + 2 * quiet * 3 [lamp.sh + jq + app]).
+    // tray-activate.py runs separately as its own systemd user service (+1 outside tree).
+    const wProcs = 1 + m * (reg + quiet * 6);
+    const wRss = 37.3 + m * (hasBroker * 66.25 + rustReg * 6.15 + quiet * 2 * (4.63 + 3.84 + 4.30));
+
+    // Gantry Day 1: 1 gantry + 1x every lamp
+    const d1Procs = 1 + lamps;
+    const d1Rss = 35.0 + hasBroker * 66.25 + rustReg * 6.15 + quiet * 4.63;
+
+    // Gantry Day 2: 1 gantry process only
+    const d2Procs = 1;
+    const d2Rss = 35.0;
+
+    const saved = Math.round((1 - d1Rss / wRss) * 100);
+    const killed = wProcs - d1Procs;
+
+    scResults.innerHTML = `
+      <div class="stat" style="padding:12px">
+        <span class="eyebrow">Waybar process tree</span>
+        <span class="num" style="color:var(--g-bad)">${wProcs} procs · ${wRss.toFixed(0)}M</span>
+        <span class="lbl">${m * quiet * 4}x lamp.sh/jq + ${m * quiet}x dup lamps</span>
+      </div>
+      <div class="stat" style="padding:12px">
+        <span class="eyebrow">Gantry Day 1 (shared exec)</span>
+        <span class="num"><em>${d1Procs} procs · ${d1Rss.toFixed(0)}M</em></span>
+        <span class="lbl">-${killed} procs (-${saved}% RSS), 0 app changes</span>
+      </div>
+      <div class="stat" style="padding:12px">
+        <span class="eyebrow">Gantry Day 2 (socket bus)</span>
+        <span class="num"><em>${d2Procs} proc · ${d2Rss.toFixed(0)}M</em></span>
+        <span class="lbl">-${wProcs - 1} procs (-${Math.round((1 - d2Rss / wRss) * 100)}% RSS)</span>
+      </div>
+    `;
+  }
+  [scMon, scLamps, scQuiet].forEach(el => el.addEventListener('input', updateCalc));
+  updateCalc();
+
+  // ==================== MOCK 4: EASE OF USE ====================
+  const easeStage = document.getElementById('ease-stage');
+  let easeMode = 'today';
+
+  function renderEase() {
+    document.getElementById('cfg-today').setAttribute('aria-pressed', String(easeMode === 'today'));
+    document.getElementById('cfg-gantry').setAttribute('aria-pressed', String(easeMode === 'gantry'));
+    document.getElementById('run-init').setAttribute('aria-pressed', String(easeMode === 'init'));
+
+    if (easeMode === 'today') {
+      easeStage.innerHTML = `
+        <div class="grid-2">
+          <div class="file-list">
+            <div class="file-row"><code>waybar/config.jsonc</code><span class="loc">451 lines</span><span class="desc">Duplicate #lit twins, manual groups, max-length guards</span></div>
+            <div class="file-row"><code>waybar/style.css</code><span class="loc">689 lines</span><span class="desc">Per-module padding, hover, color and keyframe rules</span></div>
+            <div class="file-row"><code>waybar/tannoy-progress.css</code><span class="loc">79 lines</span><span class="desc">51 hand-generated 2% background-size rules</span></div>
+            <div class="file-row"><code>waybar/steam-menu.xml</code><span class="loc">33 lines</span><span class="desc">Static GtkBuilder XML menu for Steam</span></div>
+            <div class="file-row"><code>waybar/scripts/lamp.sh</code><span class="loc">24 lines</span><span class="desc">Spawns jq --unbuffered twice per quiet lamp</span></div>
+            <div class="file-row"><code>waybar/scripts/steam-friends.sh</code><span class="loc">25 lines</span><span class="desc">Manual hyprctl client query + move script</span></div>
+            <div class="file-row"><code>hypr/scripts/tray-activate.py</code><span class="loc">125 lines</span><span class="desc">Separate systemd Python daemon via busctl</span></div>
+          </div>
+          <div style="display:grid;gap:8px;align-content:start">
+            <div class="eyebrow">Every quiet lamp needs two blocks + jq</div>
+            <pre class="code"><span class="c">// config.jsonc (repeated for 3 apps)</span>
+<span class="s">"custom/layover"</span>: {
+  <span class="k">"exec"</span>: <span class="s">"lamp.sh quiet armed,dark layover bar"</span>,
+  <span class="k">"max-length"</span>: <span class="n">28</span>, <span class="k">"restart-interval"</span>: <span class="n">5</span>
+},
+<span class="s">"custom/layover#lit"</span>: {
+  <span class="k">"exec"</span>: <span class="s">"lamp.sh lit armed,dark layover bar"</span>,
+  <span class="k">"max-length"</span>: <span class="n">28</span>, <span class="k">"restart-interval"</span>: <span class="n">5</span>
+}</pre>
+            <div class="small d-red">Total: 1,426 lines across JSONC, CSS, XML, Bash, and Python (plus bar-anchor's geometry guesses).</div>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (easeMode === 'gantry') {
+      easeStage.innerHTML = `
+        <pre class="code"><span class="c"># ~/.config/gantry/gantry.toml (entire bar config)</span>
+<span class="k">suite</span> = <span class="s">"auto"</span>          <span class="c"># discovers installed Lamproom binaries in $PATH</span>
+<span class="k">theme</span> = <span class="s">"daypress"</span>      <span class="c"># follows Nord / Gruvbox / Catppuccin / Paper</span>
+<span class="k">position</span> = <span class="s">"bottom"</span>
+<span class="k">form</span> = <span class="s">"pills"</span>
+<span class="k">height</span> = <span class="n">34</span>
+<span class="k">margins</span> = [<span class="n">0</span>, <span class="n">6</span>, <span class="n">6</span>, <span class="n">6</span>]
+
+[<span class="k">layout</span>]
+left  = [<span class="s">"launcher"</span>, <span class="s">"workspaces"</span>, <span class="s">"window"</span>]
+right = [<span class="s">"tannoy"</span>, <span class="s">"group:lamps"</span>, <span class="s">"group:audio"</span>, <span class="s">"group:desk"</span>, <span class="s">"timetable"</span>, <span class="s">"tray"</span>]
+
+[<span class="k">tray</span>]
+xdg_activation = <span class="n">true</span>   <span class="c"># replaces tray-activate.py</span>
+steam_friends  = <span class="n">true</span>   <span class="c"># replaces steam-friends.sh + steam-menu.xml</span>
+focus_map = { slack = <span class="n">2</span>, discord = <span class="n">3</span> }
+
+[<span class="k">lamp.layover</span>]
+quiet_in = <span class="s">"desk"</span>       <span class="c"># promotes automatically when class != armed,dark</span>
+quiet_classes = [<span class="s">"armed"</span>, <span class="s">"dark"</span>]
+
+[<span class="k">lamp.daypress</span>]
+quiet_in = <span class="s">"desk"</span>
+quiet_classes = [<span class="s">"armed"</span>]
+
+[<span class="k">lamp.concourse</span>]
+quiet_in = <span class="s">"desk"</span>
+quiet_classes = [<span class="s">"recording"</span>, <span class="s">"off"</span>]
+
+[<span class="k">overflow</span>]
+shrink = [<span class="s">"window"</span>, <span class="s">"tannoy.text"</span>, <span class="s">"timetable.event"</span>]</pre>
+      `;
+      return;
+    }
+
+    // Simulated gantry init output
+    easeStage.innerHTML = `
+      <pre class="code" id="init-out"></pre>
+      <div class="small d-dim">New users go from <code>paru -S lamproom</code> to a working, anchored, themed bar in one command. Missing apps are skipped cleanly instead of rendering broken slots.</div>
+    `;
+    const lines = [
+      '$ gantry init --detect',
+      'compositor : hyprland 0.57 (Lua IPC ok, 2 monitors: DP-3, DP-2)',
+      'lamproom   : found 16 apps in /usr/bin (bar protocol v1)',
+      '  lamps    : rh, yard, waybill, broker, tablet, logbook, tender',
+      '  audio    : points, coupler',
+      '  desk     : telegraph, lineside | quiet: layover, daypress, concourse',
+      '  media    : tannoy (progress=true detected) | clock: timetable',
+      'tray       : StatusNotifierWatcher ready (xdg_activation_v1 enabled)',
+      'theme      : linked to daypress palette ("nord")',
+      'wrote      : ~/.config/gantry/gantry.toml (42 lines)',
+      'doctor     : 16/16 lamps live · 1x exec each · 0 helper scripts needed'
+    ];
+    const out = document.getElementById('init-out');
+    let i = 0;
+    out.textContent = '';
+    const tick = () => {
+      if (easeMode !== 'init' || !document.getElementById('init-out')) return;
+      if (i < lines.length) {
+        out.textContent += (i ? '\n' : '') + lines[i++];
+        setTimeout(tick, 95);
+      }
+    };
+    tick();
+  }
+
+  document.getElementById('cfg-today').addEventListener('click', () => { easeMode = 'today'; renderEase(); });
+  document.getElementById('cfg-gantry').addEventListener('click', () => { easeMode = 'gantry'; renderEase(); });
+  document.getElementById('run-init').addEventListener('click', () => { easeMode = 'init'; renderEase(); });
+  renderEase();
+
+  // ==================== MOCK 5: THEME STUDIO ====================
+  const PALETTES = {
+    nord: {
+      name: 'Nord',
+      wallA: '#181c22', wallB: '#13161b', glowA: 'rgba(136,192,208,0.16)', glowB: 'rgba(180,142,173,0.12)',
+      pill: 'rgba(40,42,46,0.88)', border: 'rgba(76,86,106,0.62)', panel: 'rgba(30,32,36,0.96)',
+      tile: '#2a2d32', fg: '#c5c8c6', bright: '#eceeed', dim: '#8690a0',
+      frost: '#88c0d0', green: '#a3be8c', yellow: '#ebcb8b', orange: '#d08770', red: '#ea858e', purple: '#b48ead'
+    },
+    gruvbox: {
+      name: 'Gruvbox',
+      wallA: '#232120', wallB: '#191716', glowA: 'rgba(215,153,33,0.14)', glowB: 'rgba(152,151,26,0.10)',
+      pill: 'rgba(40,40,40,0.90)', border: 'rgba(124,111,100,0.55)', panel: 'rgba(34,32,31,0.97)',
+      tile: '#32302f', fg: '#d5c4a1', bright: '#ebdbb2', dim: '#a89984',
+      frost: '#83a598', green: '#b8bb26', yellow: '#fabd2f', orange: '#fe8019', red: '#fb4934', purple: '#d3869b'
+    },
+    catppuccin: {
+      name: 'Catppuccin Mocha',
+      wallA: '#181825', wallB: '#11111b', glowA: 'rgba(137,180,250,0.15)', glowB: 'rgba(203,166,247,0.12)',
+      pill: 'rgba(30,30,46,0.88)', border: 'rgba(108,112,134,0.55)', panel: 'rgba(24,24,37,0.96)',
+      tile: '#313244', fg: '#cdd6f4', bright: '#f5f7ff', dim: '#9399b2',
+      frost: '#89dceb', green: '#a6e3a1', yellow: '#f9e2af', orange: '#fab387', red: '#f38ba8', purple: '#cba6f7'
+    },
+    paper: {
+      name: 'Warm Paper',
+      wallA: '#e8e2d5', wallB: '#d9d1c2', glowA: 'rgba(79,115,158,0.14)', glowB: 'rgba(163,130,90,0.12)',
+      pill: 'rgba(246,242,233,0.92)', border: 'rgba(120,108,92,0.42)', panel: 'rgba(249,246,240,0.98)',
+      tile: '#e6dfd1', fg: '#3b3730', bright: '#1f1c17', dim: '#665f54',
+      frost: '#2c6478', green: '#456a2c', yellow: '#8a5d10', orange: '#a84b20', red: '#a12f3d', purple: '#6f4273'
+    }
+  };
+
+  const tState = { pal: 'nord', form: 'pills', dens: '34', sync: true };
+
+  function renderTheme() {
+    const p = PALETTES[tState.pal];
+    const st = document.getElementById('theme-stage');
+    st.style.setProperty('--d-wall-a', p.wallA);
+    st.style.setProperty('--d-wall-b', p.wallB);
+    st.style.setProperty('--d-glow-a', p.glowA);
+    st.style.setProperty('--d-glow-b', p.glowB);
+    st.style.setProperty('--d-pill', p.pill);
+    st.style.setProperty('--d-pill-border', p.border);
+    st.style.setProperty('--d-panel', p.panel);
+    st.style.setProperty('--d-tile', p.tile);
+    st.style.setProperty('--d-fg', p.fg);
+    st.style.setProperty('--d-bright', p.bright);
+    st.style.setProperty('--d-dim', p.dim);
+    st.style.setProperty('--d-frost', p.frost);
+    st.style.setProperty('--d-green', p.green);
+    st.style.setProperty('--d-yellow', p.yellow);
+    st.style.setProperty('--d-orange', p.orange);
+    st.style.setProperty('--d-red-txt', p.red);
+    st.style.setProperty('--d-purple', p.purple);
+    st.style.setProperty('--d-well', tState.pal === 'paper' ? '#dfd7c8' : '#15171a');
+    st.style.setProperty('--d-bar-h', tState.dens + 'px');
+    st.style.setProperty('--d-bar-fs', tState.dens === '28' ? '11px' : '12px');
+
+    const syncEl = document.getElementById('theme-sync-status');
+    syncEl.innerHTML = tState.sync
+      ? `Daypress sync: <b>${p.name}</b> · bar + drawer + menu share 1 token file`
+      : `Daypress sync: <span class="d-yellow">paused</span> · manual override active`;
+
+    const bar = document.getElementById('theme-bar');
+    bar.className = 'g-bar' + (tState.form === 'rail' ? ' form-rail' : (tState.form === 'island' ? ' form-island' : ''));
+    bar.innerHTML = `
+      <div class="g-side">
+        <div class="g-pill"><span class="g-mod d-dim">${svg('search')}</span></div>
+        <div class="g-pill"><div class="g-ws"><span><span class="n">1</span>${svg('browser')}</span><span class="on" style="background:rgba(136,192,208,0.22);color:var(--d-bright)"><span class="n">4</span>${svg('code')}</span></div></div>
+        <div class="g-pill"><span class="g-mod d-bright">~/Sites/gantry</span></div>
+      </div>
+      <div class="g-side">
+        <div class="g-pill"><span class="g-mod d-green">${svg('dot')}</span><span class="g-mod d-yellow">${svg('signal')}</span><span class="g-mod d-frost">${svg('key')}</span><span class="g-mod d-orange">${svg('spark')}</span></div>
+        <div class="g-pill"><span class="g-mod d-frost">${svg('vol')}<span>42</span></span><span class="g-mod d-dim">${svg('mouse')}</span></div>
+        <div class="g-pill"><span class="g-mod d-purple">19:02</span><span class="g-mod d-yellow" style="font-size:10px">18m</span></div>
+      </div>
+    `;
+
+    const dr = document.getElementById('theme-drawer');
+    dr.innerHTML = `
+      <div class="g-drawer-head">
+        <b class="d-green"><span class="g-dot"></span>DAYPRESS + GANTRY</b>
+        <span class="g-tag green">${p.name}</span>
+      </div>
+      <div class="g-well">
+        <div class="g-row"><span class="d-dim">Palette source</span><span class="d-bright">tokens.toml</span></div>
+        <div class="g-row"><span class="d-dim">Contrast check</span><span class="d-green">WCAG AA (>= 4.5:1)</span></div>
+        <div class="g-row"><span class="d-dim">Bar + 16 drawers</span><span class="d-frost">1 write updates all</span></div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;font-size:10px" class="d-dim">
+        <span>Form: ${tState.form}</span><span>·</span><span>Height: ${tState.dens}px</span>
+      </div>
+    `;
+
+    const sw = document.getElementById('theme-swatches');
+    sw.innerHTML = [
+      ['pill', p.pill], ['panel', p.panel], ['frost', p.frost], ['go', p.green],
+      ['warn', p.yellow], ['burn', p.orange], ['stop', p.red], ['violet', p.purple]
+    ].map(([k, v]) => `<span class="swatch"><i style="background:${v}"></i>${k}</span>`).join('');
+  }
+
+  document.querySelectorAll('[data-pal]').forEach(btn => btn.addEventListener('click', () => {
+    tState.pal = btn.dataset.pal;
+    setPressed('[data-pal]', 'data-pal', tState.pal);
+    renderTheme();
+  }));
+  document.querySelectorAll('[data-form]').forEach(btn => btn.addEventListener('click', () => {
+    tState.form = btn.dataset.form;
+    setPressed('[data-form]', 'data-form', tState.form);
+    renderTheme();
+  }));
+  document.querySelectorAll('[data-dens]').forEach(btn => btn.addEventListener('click', () => {
+    tState.dens = btn.dataset.dens;
+    setPressed('[data-dens]', 'data-dens', tState.dens);
+    renderTheme();
+  }));
+  document.getElementById('daypress-sync').addEventListener('change', e => {
+    tState.sync = e.target.checked;
+    renderTheme();
+  });
+  renderTheme();
+
+  // ==================== MOCK 6: GANTRY EDIT INSPECTOR ====================
+  const edLamps = [
+    { id: 'roundhouse', label: 'RH', icon: 'dot', cls: 'd-green', quiet: false, latency: '0.4 ms', json: '{"text":"●","class":"calm","tooltip":"FROSTYARCH: 54/95 C"}' },
+    { id: 'switchyard', label: 'Yard', icon: 'signal', cls: 'd-yellow', quiet: false, latency: '0.7 ms', json: '{"text":"◆","class":"building","progress":0.64}' },
+    { id: 'waybill', label: 'WB', icon: 'list', cls: 'd-yellow', quiet: false, latency: '1.1 ms', json: '{"text":"1","class":"needs-you","tooltip":"1 decision"}' },
+    { id: 'broker', label: 'Box', icon: 'key', cls: 'd-frost', quiet: false, latency: '0.9 ms', json: '{"text":"","class":"live","ring":0.51}' },
+    { id: 'tablet', label: 'VPN', icon: 'shield', cls: 'd-frost', quiet: false, latency: '0.3 ms', json: '{"text":"","class":"held","tooltip":"VPN probe ok"}' },
+    { id: 'logbook', label: 'Mic', icon: 'mic', cls: 'd-dim', quiet: false, latency: '0.2 ms', json: '{"text":"","class":"off","tooltip":"mic closed"}' },
+    { id: 'tender', label: 'Fuel', icon: 'spark', cls: 'd-orange', quiet: false, latency: '0.8 ms', json: '{"text":"","class":"api-active","progress":0.49}' }
+  ];
+  let edSel = 'switchyard';
+
+  function renderEdit() {
+    const bar = document.getElementById('ed-bar');
+    const active = edLamps.filter(l => !l.quiet);
+    const parked = edLamps.filter(l => l.quiet);
+    bar.innerHTML = `
+      <div class="g-side">
+        <div class="g-pill"><span class="g-mod d-dim">${svg('search')}</span><span class="g-mod d-bright">ws 4</span></div>
+      </div>
+      <div class="g-side">
+        <div class="g-pill">
+          ${active.map(l => `<button type="button" class="g-mod ${l.cls} ${l.id === edSel ? 'is-active geo-outline' : ''}" data-ed="${l.id}">${svg(l.icon)}<span style="font-size:10px">${l.label}</span></button>`).join('')}
+        </div>
+        <div class="g-pill">
+          <span class="g-mod d-dim" style="font-size:10px">quiet(${parked.length})</span>
+          ${parked.map(l => `<button type="button" class="g-mod d-dim ${l.id === edSel ? 'is-active geo-outline' : ''}" data-ed="${l.id}">${svg(l.icon)}</button>`).join('')}
+        </div>
+        <div class="g-pill"><span class="g-mod d-purple">19:02</span></div>
+      </div>
+    `;
+
+    bar.querySelectorAll('[data-ed]').forEach(b => b.addEventListener('click', () => {
+      edSel = b.dataset.ed;
+      renderEdit();
+    }));
+
+    const item = edLamps.find(l => l.id === edSel) || edLamps[0];
+    const idx = edLamps.indexOf(item);
+    const insp = document.getElementById('ed-inspector');
+    insp.innerHTML = `
+      <div class="g-row">
+        <span class="d-bright"><b>${item.id}</b> · frame latency <span class="d-green">${item.latency}</span> · ${item.quiet ? '<span class="d-yellow">parked in quiet drawer</span>' : '<span class="d-frost">visible in lamps pill</span>'}</span>
+        <span class="d-dim" style="font-size:10px">slot ${idx + 1} of ${edLamps.length}</span>
+      </div>
+      <pre class="code" style="padding:8px 10px;font-size:10.5px">${item.json}</pre>
+      <div class="ed-actions">
+        <button type="button" class="ed-btn" id="ed-left" ${idx === 0 ? 'disabled' : ''}>Move left</button>
+        <button type="button" class="ed-btn" id="ed-right" ${idx === edLamps.length - 1 ? 'disabled' : ''}>Move right</button>
+        <button type="button" class="ed-btn" id="ed-park">${item.quiet ? 'Promote to bar' : 'Park in quiet drawer'}</button>
+        <button type="button" class="ed-btn primary" id="ed-save">Write gantry.toml</button>
+      </div>
+    `;
+
+    const flash = msg => {
+      const t = document.getElementById('ed-toast');
+      t.textContent = msg;
+    };
+    document.getElementById('ed-left').addEventListener('click', () => {
+      if (idx > 0) {
+        [edLamps[idx - 1], edLamps[idx]] = [edLamps[idx], edLamps[idx - 1]];
+        flash(`Moved ${item.id} left · 0 ms restart`);
+        renderEdit();
+      }
+    });
+    document.getElementById('ed-right').addEventListener('click', () => {
+      if (idx < edLamps.length - 1) {
+        [edLamps[idx + 1], edLamps[idx]] = [edLamps[idx], edLamps[idx + 1]];
+        flash(`Moved ${item.id} right · 0 ms restart`);
+        renderEdit();
+      }
+    });
+    document.getElementById('ed-park').addEventListener('click', () => {
+      item.quiet = !item.quiet;
+      flash(item.quiet ? `Parked ${item.id} in quiet drawer` : `Promoted ${item.id} back to bar`);
+      renderEdit();
+    });
+    document.getElementById('ed-save').addEventListener('click', () => {
+      flash(`Saved layout to gantry.toml · lamps kept running`);
+    });
+  }
+  renderEdit();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+[package]
+name = "gantry-bar"
+description = "Gantry: GTK4 layer-shell bar host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+gantry-core = { path = "../gantry-core" }
+gantry = { path = "../gantry" }
+bar-anchor = { workspace = true, features = ["gtk"] }
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+gtk4-layer-shell = "0.8"
+async-channel = "2"
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+libc.workspace = true
