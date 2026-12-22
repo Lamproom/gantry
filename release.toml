@@ -1,0 +1,5 @@
+name = "gantry"
+bins = ["gantry", "gantry-bar"]
+build_args = ["-p", "gantry", "-p", "gantry-bar"]
+include = ["packaging/systemd", "packaging/examples"]
+notes_file = "docs/releases/{version}.md"
