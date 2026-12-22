@@ -120,6 +120,8 @@ pub struct LampsConfig {
     pub style: LampStyle,
     /// Restart backoff cap in seconds when a lamp command exits unexpectedly.
     pub restart_interval_secs: u64,
+    /// Show numeric readouts and counts beside lamps by default.
+    pub show_values: bool,
 }
 
 impl Default for LampsConfig {
@@ -127,6 +129,7 @@ impl Default for LampsConfig {
         Self {
             style: LampStyle::Instruments,
             restart_interval_secs: 5,
+            show_values: true,
         }
     }
 }
@@ -134,6 +137,7 @@ impl Default for LampsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct LampConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub exec: String,
     pub icon: Option<String>,
     pub on_click: Option<String>,
@@ -145,9 +149,13 @@ pub struct LampConfig {
     /// When set, the lamp waits inside the named quiet drawer while quiet.
     pub quiet_in: Option<String>,
     /// Classes considered quiet (matching `lamp.sh`: only quiet when text has no alnum).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quiet_classes: Vec<String>,
     /// Fixed tooltip override when a button has no `exec` stream.
     pub tooltip: Option<String>,
+    /// Override `[lamps].show_values` for this lamp when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_value: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -305,6 +313,11 @@ impl Config {
         let name = entry.strip_prefix("group:")?;
         self.layout.groups.get(name).map(Vec::as_slice)
     }
+
+    /// Resolves whether numeric readouts and counts are shown for `lcfg`.
+    pub fn lamp_show_value(&self, lcfg: &LampConfig) -> bool {
+        lcfg.show_value.unwrap_or(self.lamps.show_values)
+    }
 }
 
 #[cfg(test)]
@@ -352,5 +365,30 @@ on_click = "rh toggle"
         assert!(!cfg.is_hidden_on("DP-2", "tray"));
         assert!(cfg.resolve_group("group:lamps").unwrap().len() >= 5);
         assert!(cfg.resolve_group("timetable").is_none());
+    }
+
+    #[test]
+    fn show_values_defaults_and_overrides() {
+        let cfg = Config::default();
+        assert!(cfg.lamps.show_values);
+        assert!(cfg.lamp_show_value(&LampConfig::default()));
+
+        let raw = r#"
+[lamps]
+show_values = false
+
+[lamp.telegraph]
+show_value = true
+"#;
+        let parsed: Config = toml::from_str(raw).unwrap();
+        assert!(!parsed.lamps.show_values);
+        assert!(parsed.lamp_show_value(&parsed.lamp["telegraph"]));
+        assert!(!parsed.lamp_show_value(&LampConfig::default()));
+
+        let serialized = parsed.to_toml_pretty().unwrap();
+        assert!(serialized.contains("[lamp.telegraph]"));
+        assert!(!serialized.contains("exec ="));
+        let back: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(back, parsed);
     }
 }

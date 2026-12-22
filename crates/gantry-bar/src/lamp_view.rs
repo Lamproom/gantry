@@ -24,6 +24,7 @@ struct LampViewState {
     palette: Palette,
     style: LampStyle,
     bar_height: i32,
+    show_value: bool,
     overflow_max_chars: Option<i32>,
 }
 
@@ -42,6 +43,7 @@ pub struct LampWidget {
 }
 
 impl LampWidget {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
         lcfg: LampConfig,
@@ -49,6 +51,7 @@ impl LampWidget {
         palette: Palette,
         style: LampStyle,
         bar_height: i32,
+        show_value: bool,
         anim: AnimClock,
     ) -> Self {
         let overlay = gtk::Overlay::new();
@@ -100,6 +103,7 @@ impl LampWidget {
             palette,
             style,
             bar_height,
+            show_value,
             overflow_max_chars: None,
         }));
 
@@ -162,6 +166,7 @@ impl LampWidget {
         palette: &Palette,
         style: LampStyle,
         bar_height: i32,
+        show_value: bool,
     ) {
         self.peek.update(frame.clone());
         {
@@ -170,6 +175,7 @@ impl LampWidget {
             st.palette = palette.clone();
             st.style = style;
             st.bar_height = bar_height;
+            st.show_value = show_value;
         }
         self.sync_visuals();
     }
@@ -214,9 +220,15 @@ impl LampWidget {
     }
 
     fn sync_visuals(&self) {
-        let (id, lcfg, frame, style) = {
+        let (id, lcfg, frame, style, show_value) = {
             let st = self.state.borrow();
-            (st.id.clone(), st.lcfg.clone(), st.frame.clone(), st.style)
+            (
+                st.id.clone(),
+                st.lcfg.clone(),
+                st.frame.clone(),
+                st.style,
+                st.show_value,
+            )
         };
 
         // Reset tone classes cleanly.
@@ -273,12 +285,14 @@ impl LampWidget {
         }
 
         let label_spec = match style {
-            LampStyle::Fresnel => frame
-                .as_ref()
-                .and_then(LampFrame::inferred_count_badge)
+            LampStyle::Fresnel => show_value
+                .then(|| frame.as_ref().and_then(LampFrame::inferred_count_badge))
+                .flatten()
                 .map(|b| (b, false)),
-            LampStyle::Waybar => Some(classic_label(&id, &lcfg, frame.as_ref())),
-            LampStyle::Instruments => instrument_label(&id, &lcfg, frame.as_ref(), canvas_w > 0),
+            LampStyle::Waybar => Some(classic_label_for(&id, &lcfg, frame.as_ref(), show_value)),
+            LampStyle::Instruments => {
+                instrument_label(&id, &lcfg, frame.as_ref(), canvas_w > 0, show_value)
+            }
         };
 
         let mut has_alnum_label = false;
@@ -437,6 +451,14 @@ fn instrument_width(id: &str, frame: Option<&LampFrame>) -> i32 {
     }
 }
 
+fn is_numeric_badge(tok: &str) -> bool {
+    let digits = tok
+        .strip_suffix('%')
+        .or_else(|| tok.strip_suffix('?'))
+        .unwrap_or(tok);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 fn classic_label(id: &str, lcfg: &LampConfig, frame: Option<&LampFrame>) -> (String, bool) {
     let Some(f) = frame else {
         return (lcfg.icon.clone().unwrap_or_else(|| id.to_owned()), false);
@@ -452,49 +474,152 @@ fn classic_label(id: &str, lcfg: &LampConfig, frame: Option<&LampFrame>) -> (Str
     (clamp_text(&plain, lcfg.max_length), false)
 }
 
+fn classic_label_for(
+    id: &str,
+    lcfg: &LampConfig,
+    frame: Option<&LampFrame>,
+    show_value: bool,
+) -> (String, bool) {
+    if show_value {
+        return classic_label(id, lcfg, frame);
+    }
+    if id == "points" {
+        return points_label(lcfg, frame, false).unwrap_or_else(|| classic_label(id, lcfg, frame));
+    }
+    let (txt, is_markup) = classic_label(id, lcfg, frame);
+    if !is_markup && !matches!(id, "tannoy" | "timetable") {
+        let toks: Vec<&str> = txt.split_whitespace().collect();
+        if toks.len() == 2
+            && !toks[0].chars().any(char::is_alphanumeric)
+            && is_numeric_badge(toks[1])
+        {
+            return (toks[0].to_owned(), false);
+        }
+    }
+    (txt, is_markup)
+}
+
+fn points_label(
+    lcfg: &LampConfig,
+    frame: Option<&LampFrame>,
+    show_value: bool,
+) -> Option<(String, bool)> {
+    let f = frame?;
+    let muted = f.has_class("muted") || f.has_class("warn");
+    let (_, body) = f.split_icon_and_text();
+    let plain = LampFrame::strip_pango(&body);
+    let tokens: Vec<&str> = plain.split_whitespace().collect();
+    let fallback_glyph = if muted { "\u{f6a9}" } else { "\u{f028}" };
+    let (glyph, rest) = match tokens.first() {
+        Some(first) if !first.chars().any(char::is_alphanumeric) && *first != "…" => {
+            (*first, &tokens[1..])
+        }
+        _ => (fallback_glyph, tokens.as_slice()),
+    };
+    let alnum: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|tok| tok.chars().any(char::is_alphanumeric))
+        .collect();
+    if alnum.is_empty() {
+        let trimmed = plain.trim();
+        return Some((
+            if trimmed.is_empty() {
+                glyph.to_owned()
+            } else {
+                trimmed.to_owned()
+            },
+            false,
+        ));
+    }
+    if muted {
+        return Some((
+            format!("{glyph} {}", clamp_text(&alnum.join(" "), Some(16))),
+            false,
+        ));
+    }
+    let inferred_pct = f.inferred_points_vol().map(|v| (v * 100.0).round() as i32);
+    let trailing_vol = alnum.last().and_then(|tok| {
+        let (num_s, has_pct) = match tok.strip_suffix('%') {
+            Some(n) => (n, true),
+            None => (*tok, false),
+        };
+        if num_s.is_empty() || !num_s.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let n = num_s.parse::<i32>().ok()?;
+        if has_pct {
+            Some(n)
+        } else {
+            inferred_pct.filter(|&p| (p - n).abs() <= 1).map(|_| n)
+        }
+    });
+    let (device_tokens, vol_pct) = match (trailing_vol, alnum.len() > 1) {
+        (Some(pct), true) => (&alnum[..alnum.len() - 1], Some(pct)),
+        _ => (alnum.as_slice(), None),
+    };
+    let device_name = device_tokens.join(" ");
+    if !show_value {
+        return Some((
+            format!("{glyph} {}", clamp_text(&device_name, Some(16))),
+            false,
+        ));
+    }
+    if let Some(pct) = vol_pct {
+        return Some((
+            format!("{glyph} {} {pct}%", clamp_text(&device_name, Some(16))),
+            false,
+        ));
+    }
+    if lcfg.show_value == Some(true)
+        && !f.has_class("offline")
+        && !f.has_class("amber")
+        && let Some(pct) = inferred_pct
+    {
+        return Some((
+            format!("{glyph} {} {pct}%", clamp_text(&device_name, Some(16))),
+            false,
+        ));
+    }
+    Some((
+        format!("{glyph} {}", clamp_text(&device_name, Some(16))),
+        false,
+    ))
+}
+
 fn instrument_label(
     id: &str,
     lcfg: &LampConfig,
     frame: Option<&LampFrame>,
     has_canvas: bool,
+    show_value: bool,
 ) -> Option<(String, bool)> {
     let Some(f) = frame else {
         return (!has_canvas).then(|| (lcfg.icon.clone().unwrap_or_else(|| id.to_owned()), false));
     };
     match id {
-        "roundhouse" | "broker" | "tender" | "switchyard" => {
-            let badge = f.inferred_count_badge();
-            badge.map(|b| (b, false))
-        }
+        "roundhouse" | "broker" | "tender" | "switchyard" => show_value
+            .then(|| f.inferred_count_badge())
+            .flatten()
+            .map(|b| (b, false)),
         "logbook" => {
             if logbook_active(Some(f)) {
-                f.inferred_count_badge().map(|b| (b, false))
+                show_value
+                    .then(|| f.inferred_count_badge())
+                    .flatten()
+                    .map(|b| (b, false))
             } else {
                 Some(("\u{f130}".into(), false))
             }
         }
-        "points" => {
-            let muted = f.has_class("muted") || f.has_class("warn");
-            let glyph = if muted { "\u{f6a9}" } else { "\u{f028}" };
-            let (_, body) = f.split_icon_and_text();
-            let plain = LampFrame::strip_pango(&body);
-            let compact = plain
-                .split_whitespace()
-                .filter(|tok| tok.chars().any(char::is_alphanumeric))
-                .collect::<Vec<_>>()
-                .join(" ");
-            if compact.is_empty() {
-                Some((glyph.into(), false))
-            } else {
-                Some((format!("{glyph} {}", clamp_text(&compact, Some(16))), false))
-            }
-        }
-        "coupler" => {
-            let bat = f
-                .inferred_coupler_bat()
-                .map(|b| format!("{}%", (b * 100.0).round() as i32));
-            bat.map(|s| (s, false))
-        }
+        "points" => points_label(lcfg, frame, show_value),
+        "coupler" => show_value
+            .then(|| {
+                f.inferred_coupler_bat()
+                    .map(|b| format!("{}%", (b * 100.0).round() as i32))
+            })
+            .flatten()
+            .map(|s| (s, false)),
         "timetable" => {
             let (_, body) = f.split_icon_and_text();
             if body.contains('<') {
@@ -503,7 +628,7 @@ fn instrument_label(
                 Some((clamp_text(&body, lcfg.max_length), false))
             }
         }
-        _ => Some(classic_label(id, lcfg, frame)),
+        _ => Some(classic_label_for(id, lcfg, frame, show_value)),
     }
 }
 
@@ -956,4 +1081,259 @@ fn set_hex(cr: &cairo::Context, s: &str, alpha_mul: f64) {
         }
     }
     cr.set_source_rgba(0.53, 0.75, 0.82, alpha_mul);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gantry_core::protocol::ClassField;
+
+    fn frame(text: &str, class: &str) -> LampFrame {
+        LampFrame {
+            text: text.into(),
+            class: ClassField::One(class.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn points_label_preserves_glyph_and_handles_show_value() {
+        let cfg = LampConfig::default();
+        let desk_pct = LampFrame {
+            text: "\u{f04c3} Desk 50%".into(),
+            class: ClassField::One("quiet".into()),
+            percentage: Some(50.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&desk_pct), true, true),
+            Some(("\u{f04c3} Desk 50%".into(), false))
+        );
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&desk_pct), true, false),
+            Some(("\u{f04c3} Desk".into(), false))
+        );
+
+        let desk_legacy = LampFrame {
+            text: "\u{f04c3} Desk 50".into(),
+            class: ClassField::One("quiet".into()),
+            percentage: Some(50.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&desk_legacy), true, true),
+            Some(("\u{f04c3} Desk 50%".into(), false))
+        );
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&desk_legacy), true, false),
+            Some(("\u{f04c3} Desk".into(), false))
+        );
+
+        let headset = LampFrame {
+            text: "\u{f02ce} Arctis 65%".into(),
+            class: ClassField::One("quiet".into()),
+            percentage: Some(65.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&headset), true, false),
+            Some(("\u{f02ce} Arctis".into(), false))
+        );
+
+        let mon2 = LampFrame {
+            text: "\u{f0841} Monitor 2".into(),
+            class: ClassField::One("quiet".into()),
+            percentage: Some(50.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&mon2), true, false),
+            Some(("\u{f0841} Monitor 2".into(), false))
+        );
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&mon2), true, true),
+            Some(("\u{f0841} Monitor 2".into(), false))
+        );
+        let forced = LampConfig {
+            show_value: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("points", &forced, Some(&mon2), true, true),
+            Some(("\u{f0841} Monitor 2 50%".into(), false))
+        );
+
+        let muted = frame("\u{f075f} Desk muted", "muted");
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&muted), true, false),
+            Some(("\u{f075f} Desk muted".into(), false))
+        );
+
+        let offline = frame("\u{f0581} …", "offline");
+        assert_eq!(
+            instrument_label("points", &cfg, Some(&offline), true, false),
+            Some(("\u{f0581} …".into(), false))
+        );
+        assert_eq!(
+            classic_label_for("points", &cfg, Some(&desk_pct), false),
+            ("\u{f04c3} Desk".into(), false)
+        );
+        assert_eq!(
+            classic_label_for(
+                "points",
+                &cfg,
+                Some(&frame("\u{f0581} nothing", "amber")),
+                false
+            ),
+            ("\u{f0581} nothing".into(), false)
+        );
+    }
+
+    #[test]
+    fn instrument_and_classic_labels_respect_show_value() {
+        let cfg = LampConfig::default();
+        let coupler = LampFrame {
+            text: "\u{f037d} 80%".into(),
+            class: ClassField::One("quiet".into()),
+            percentage: Some(80.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("coupler", &cfg, Some(&coupler), true, true),
+            Some(("80%".into(), false))
+        );
+        assert_eq!(
+            instrument_label("coupler", &cfg, Some(&coupler), true, false),
+            None
+        );
+
+        for id in ["broker", "roundhouse", "tender", "switchyard"] {
+            let f = frame("● 2", "frost");
+            assert_eq!(
+                instrument_label(id, &cfg, Some(&f), true, true),
+                Some(("2".into(), false))
+            );
+            assert_eq!(instrument_label(id, &cfg, Some(&f), true, false), None);
+        }
+        let rec = frame("\u{f044a} 3", "recording");
+        assert_eq!(
+            instrument_label("logbook", &cfg, Some(&rec), true, true),
+            Some(("3".into(), false))
+        );
+        assert_eq!(
+            instrument_label("logbook", &cfg, Some(&rec), true, false),
+            None
+        );
+        let idle = frame("\u{f036c}", "quiet");
+        assert_eq!(
+            instrument_label("logbook", &cfg, Some(&idle), false, false),
+            Some(("\u{f130}".into(), false))
+        );
+
+        assert_eq!(
+            instrument_label("waybill", &cfg, Some(&frame("● 8", "frost")), false, true),
+            Some(("● 8".into(), false))
+        );
+        assert_eq!(
+            instrument_label("waybill", &cfg, Some(&frame("● 8", "frost")), false, false),
+            Some(("●".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "telegraph",
+                &cfg,
+                Some(&frame("\u{f009a} 9", "frost")),
+                false,
+                true
+            ),
+            Some(("\u{f009a} 9".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "telegraph",
+                &cfg,
+                Some(&frame("\u{f009a} 9", "frost")),
+                false,
+                false
+            ),
+            Some(("\u{f009a}".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "lineside",
+                &cfg,
+                Some(&frame("\u{f0100} 2", "quiet")),
+                false,
+                false
+            ),
+            Some(("\u{f0100}".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "lineside",
+                &cfg,
+                Some(&frame("\u{f0100} 1?", "amber")),
+                false,
+                false
+            ),
+            Some(("\u{f0100}".into(), false))
+        );
+
+        // Non-badge labels stay untouched when show_value is false.
+        assert_eq!(
+            instrument_label(
+                "tannoy",
+                &cfg,
+                Some(&frame("Artist - Track 2", "playing")),
+                true,
+                false
+            ),
+            Some(("Artist - Track 2".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "timetable",
+                &cfg,
+                Some(&frame("\u{f009b} Event 08:25", "next")),
+                false,
+                false
+            ),
+            Some(("\u{f009b} Event 08:25".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "layover",
+                &cfg,
+                Some(&frame("\u{f0594} 4m", "armed")),
+                false,
+                false
+            ),
+            Some(("\u{f0594} 4m".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "tablet",
+                &cfg,
+                Some(&frame("\u{f0319} stale", "stale")),
+                false,
+                false
+            ),
+            Some(("\u{f0319} stale".into(), false))
+        );
+
+        // Waybar classic style also hides 2-token icon+badge labels when show_value is false.
+        assert_eq!(
+            classic_label_for(
+                "telegraph",
+                &cfg,
+                Some(&frame("\u{f009a} 9", "frost")),
+                false
+            ),
+            ("\u{f009a}".into(), false)
+        );
+        assert_eq!(
+            classic_label_for("coupler", &cfg, Some(&coupler), false),
+            ("\u{f037d}".into(), false)
+        );
+    }
 }

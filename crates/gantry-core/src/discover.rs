@@ -119,6 +119,7 @@ pub fn lamps_from_discovered(found: &[DiscoveredApp]) -> BTreeMap<String, LampCo
                     quiet_in: spec.quiet_in.map(str::to_owned),
                     quiet_classes: spec.quiet_classes.iter().map(|s| (*s).to_owned()).collect(),
                     tooltip: None,
+                    show_value: None,
                 },
             );
         }
@@ -126,17 +127,65 @@ pub fn lamps_from_discovered(found: &[DiscoveredApp]) -> BTreeMap<String, LampCo
     map
 }
 
-/// Resolves effective lamp configs: explicit `[lamp.<id>]` overrides discovered defaults
-/// when `cfg.suite == "auto"`.
+/// Merges user `[lamp.<id>]` overrides onto `map` field-by-field so partial
+/// overrides under `suite = "auto"` keep discovered commands and metadata.
+pub fn merge_lamp_overrides(
+    map: &mut BTreeMap<String, LampConfig>,
+    overrides: &BTreeMap<String, LampConfig>,
+) {
+    for (id, custom) in overrides {
+        if let Some(existing) = map.get_mut(id) {
+            if !custom.exec.is_empty() {
+                existing.exec = custom.exec.clone();
+            }
+            if custom.icon.is_some() {
+                existing.icon = custom.icon.clone();
+            }
+            if custom.on_click.is_some() {
+                existing.on_click = custom.on_click.clone();
+            }
+            if custom.on_click_right.is_some() {
+                existing.on_click_right = custom.on_click_right.clone();
+            }
+            if custom.on_click_middle.is_some() {
+                existing.on_click_middle = custom.on_click_middle.clone();
+            }
+            if custom.on_scroll_up.is_some() {
+                existing.on_scroll_up = custom.on_scroll_up.clone();
+            }
+            if custom.on_scroll_down.is_some() {
+                existing.on_scroll_down = custom.on_scroll_down.clone();
+            }
+            if custom.max_length.is_some() {
+                existing.max_length = custom.max_length;
+            }
+            if let Some(q) = &custom.quiet_in {
+                existing.quiet_in = (!q.is_empty()).then(|| q.clone());
+            }
+            if !custom.quiet_classes.is_empty() {
+                existing.quiet_classes = custom.quiet_classes.clone();
+            }
+            if custom.tooltip.is_some() {
+                existing.tooltip = custom.tooltip.clone();
+            }
+            if custom.show_value.is_some() {
+                existing.show_value = custom.show_value;
+            }
+        } else {
+            map.insert(id.clone(), custom.clone());
+        }
+    }
+}
+
+/// Resolves effective lamp configs: explicit `[lamp.<id>]` overrides merge onto
+/// discovered defaults when `cfg.suite == "auto"`.
 pub fn effective_lamps(cfg: &Config) -> BTreeMap<String, LampConfig> {
     let mut map = if cfg.suite.eq_ignore_ascii_case("auto") {
         lamps_from_discovered(&discover_system_path())
     } else {
         BTreeMap::new()
     };
-    for (id, custom) in &cfg.lamp {
-        map.insert(id.clone(), custom.clone());
-    }
+    merge_lamp_overrides(&mut map, &cfg.lamp);
     map
 }
 
@@ -246,5 +295,51 @@ mod tests {
     #[test]
     fn catalog_covers_all_16_lamproom_apps() {
         assert_eq!(catalog::lamps().count(), 16);
+    }
+
+    #[test]
+    fn partial_overrides_preserve_discovered_fields_and_unpark_quiet() {
+        let found = vec![
+            DiscoveredApp {
+                spec: "telegraph",
+                binary: "telegraph",
+                path: PathBuf::from("/usr/bin/telegraph"),
+                group: "desk",
+            },
+            DiscoveredApp {
+                spec: "layover",
+                binary: "layover",
+                path: PathBuf::from("/usr/bin/layover"),
+                group: "desk",
+            },
+        ];
+        let mut map = lamps_from_discovered(&found);
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "telegraph".into(),
+            LampConfig {
+                show_value: Some(true),
+                ..Default::default()
+            },
+        );
+        overrides.insert(
+            "layover".into(),
+            LampConfig {
+                quiet_in: Some(String::new()),
+                ..Default::default()
+            },
+        );
+        merge_lamp_overrides(&mut map, &overrides);
+
+        let tg = &map["telegraph"];
+        assert_eq!(tg.exec, "/usr/bin/telegraph bar");
+        assert_eq!(tg.on_click.as_deref(), Some("telegraph toggle"));
+        assert!(tg.icon.is_some());
+        assert_eq!(tg.max_length, Some(28));
+        assert_eq!(tg.show_value, Some(true));
+
+        let lo = &map["layover"];
+        assert_eq!(lo.exec, "/usr/bin/layover bar");
+        assert_eq!(lo.quiet_in, None);
     }
 }

@@ -11,6 +11,7 @@ pub enum EditAction {
     MoveLeft(String),
     MoveRight(String),
     ToggleQuiet(String),
+    ToggleShowValue(String),
     SetWsStyle(WorkspaceStyle),
     SetLampStyle(LampStyle),
     SetTheme(String),
@@ -49,13 +50,28 @@ pub fn toggle_quiet_park(cfg: &mut Config, lamps_cfg: &LampConfig, id: &str) {
         .lamp
         .entry(id.to_owned())
         .or_insert_with(|| lamps_cfg.clone());
-    if entry.quiet_in.is_some() {
-        entry.quiet_in = None;
+    if entry.quiet_in.as_deref().is_some_and(|q| !q.is_empty()) {
+        entry.quiet_in = Some(String::new());
     } else {
         entry.quiet_in = Some("desk".into());
         if entry.quiet_classes.is_empty() {
             entry.quiet_classes = vec!["quiet".into(), "off".into(), "armed".into()];
         }
+    }
+}
+
+/// Toggles the per-lamp `show_value` override, pruning empty entries when returning to the global default.
+pub fn toggle_show_value(cfg: &mut Config, id: &str, currently_shown: bool) {
+    let target = !currently_shown;
+    if target == cfg.lamps.show_values {
+        if let Some(entry) = cfg.lamp.get_mut(id) {
+            entry.show_value = None;
+            if *entry == LampConfig::default() {
+                cfg.lamp.remove(id);
+            }
+        }
+    } else {
+        cfg.lamp.entry(id.to_owned()).or_default().show_value = Some(target);
     }
 }
 
@@ -73,12 +89,14 @@ pub fn save_config_atomic(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
 }
 
 /// Opens the live inspector popover anchored on `btn` while in `gantry edit` mode.
+#[allow(clippy::too_many_arguments)]
 pub fn show_inspector_popover(
     btn: &gtk::Button,
     id: &str,
     summary: Option<&LampSummary>,
     frame: Option<&LampFrame>,
     is_parked: bool,
+    show_value: bool,
     on_action: Rc<dyn Fn(EditAction)>,
 ) {
     let pop = gtk::Popover::new();
@@ -126,6 +144,12 @@ pub fn show_inspector_popover(
     right_btn.add_css_class("gantry-menu-item");
     let park_btn = gtk::Button::with_label(if is_parked { "Unpark" } else { "Park quiet" });
     park_btn.add_css_class("gantry-menu-item");
+    let val_btn = gtk::Button::with_label(if show_value {
+        "Hide value"
+    } else {
+        "Show value"
+    });
+    val_btn.add_css_class("gantry-menu-item");
     {
         let cb = Rc::clone(&on_action);
         let id_s = id.to_owned();
@@ -153,9 +177,19 @@ pub fn show_inspector_popover(
             cb(EditAction::ToggleQuiet(id_s.clone()));
         });
     }
+    {
+        let cb = Rc::clone(&on_action);
+        let id_s = id.to_owned();
+        let p = pop.clone();
+        val_btn.connect_clicked(move |_| {
+            p.popdown();
+            cb(EditAction::ToggleShowValue(id_s.clone()));
+        });
+    }
     move_row.append(&left_btn);
     move_row.append(&right_btn);
     move_row.append(&park_btn);
+    move_row.append(&val_btn);
     root.append(&move_row);
 
     let ws_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
@@ -247,5 +281,30 @@ mod tests {
         assert!(reorder_lamp(&mut cfg, "coupler", -1));
         assert_eq!(cfg.layout.groups["audio"], vec!["coupler", "points"]);
         assert!(!reorder_lamp(&mut cfg, "coupler", -1));
+    }
+
+    #[test]
+    fn toggle_show_value_overrides_and_prunes() {
+        let mut cfg = Config::default();
+        cfg.lamps.show_values = false;
+
+        toggle_show_value(&mut cfg, "telegraph", false);
+        assert_eq!(cfg.lamp["telegraph"].show_value, Some(true));
+
+        toggle_show_value(&mut cfg, "telegraph", true);
+        assert!(!cfg.lamp.contains_key("telegraph"));
+
+        cfg.lamp.insert(
+            "points".into(),
+            LampConfig {
+                max_length: Some(20),
+                ..Default::default()
+            },
+        );
+        toggle_show_value(&mut cfg, "points", false);
+        assert_eq!(cfg.lamp["points"].show_value, Some(true));
+        toggle_show_value(&mut cfg, "points", true);
+        assert_eq!(cfg.lamp["points"].show_value, None);
+        assert_eq!(cfg.lamp["points"].max_length, Some(20));
     }
 }

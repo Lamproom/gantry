@@ -615,13 +615,15 @@ fn surface_structure_key(
         format!("w={}", active_window_class_title(hypr, mon_name).is_some()),
         format!("ws={:?}", cfg.workspaces.style),
         format!("ls={:?}", cfg.lamps.style),
+        format!("sv={}", cfg.lamps.show_values),
         format!("t={}", cfg.theme),
     ];
     for (id, lcfg) in lamps_cfg {
         let f = frames.get(id);
         let hidden = f.is_some_and(LampFrame::is_hidden);
         let quiet = lcfg.quiet_in.is_some() && f.is_none_or(|x| x.is_quiet(&lcfg.quiet_classes));
-        parts.push(format!("{id}:{hidden}:{quiet}"));
+        let sv = cfg.lamp_show_value(lcfg);
+        parts.push(format!("{id}:{hidden}:{quiet}:{sv}"));
     }
     parts.join("|")
 }
@@ -648,11 +650,16 @@ fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
                 continue;
             }
             for (id, lw) in &s.lamp_widgets {
+                let show_value = st
+                    .lamps_cfg
+                    .get(id)
+                    .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
                 lw.update(
                     st.frames.get(id).cloned(),
                     &palette,
                     st.cfg.lamps.style,
                     st.cfg.height,
+                    show_value,
                 );
             }
             if let Some(ws) = &s.ws_view {
@@ -1123,6 +1130,18 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
             drop(st);
             rerender_all(state);
         }
+        EditAction::ToggleShowValue(id) => {
+            let mut st = state.borrow_mut();
+            let current = st
+                .lamps_cfg
+                .get(&id)
+                .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+            edit::toggle_show_value(&mut st.cfg, &id, current);
+            let next_lamps = effective_lamps(&st.cfg);
+            st.lamps_cfg = next_lamps;
+            drop(st);
+            rerender_all(state);
+        }
         EditAction::SetWsStyle(style) => {
             state.borrow_mut().cfg.workspaces.style = style;
             rerender_all(state);
@@ -1172,6 +1191,7 @@ fn build_lamp_widget(
         palette,
         cfg.lamps.style,
         cfg.height,
+        cfg.lamp_show_value(lcfg),
         anim.clone(),
     );
     let btn = lw.button().clone();
@@ -1222,7 +1242,7 @@ fn build_lamp_widget(
         let cmd_opt = lcfg.on_click.clone();
         let anchor_fn = make_anchor.clone();
         btn.connect_clicked(move |_| {
-            let (editing, summary, live_frame, is_parked) = {
+            let (editing, summary, live_frame, is_parked, show_value) = {
                 let st = st_click.borrow();
                 let sum = st
                     .supervisor
@@ -1233,7 +1253,11 @@ fn build_lamp_widget(
                     .lamps_cfg
                     .get(&id_owned)
                     .is_some_and(|l| l.quiet_in.is_some());
-                (st.editing, sum, fr, parked)
+                let sv = st
+                    .lamps_cfg
+                    .get(&id_owned)
+                    .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+                (st.editing, sum, fr, parked, sv)
             };
             if editing {
                 let st_cb = Rc::clone(&st_click);
@@ -1243,6 +1267,7 @@ fn build_lamp_widget(
                     summary.as_ref(),
                     live_frame.as_ref(),
                     is_parked,
+                    show_value,
                     Rc::new(move |act| handle_edit_action(&st_cb, act)),
                 );
                 return;
@@ -1766,7 +1791,7 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     m.insert(
         "points".into(),
         LampFrame {
-            text: "◁ Desk 50".into(),
+            text: "◁ Desk 50%".into(),
             class: ClassField::One("frost".into()),
             tooltip: "Desk speakers 50%\nMuted workspaces: 10".into(),
             vol: Some(0.50),

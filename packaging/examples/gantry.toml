@@ -21,6 +21,11 @@ style = "tape"          # tape, rail, shapes, blueprint, heat, or text
 
 [lamps]
 style = "instruments"   # instruments, waybar, or fresnel
+show_values = true      # show numeric readouts and counts beside lamps
+
+# Per-lamp overrides merge onto auto-discovered defaults when suite = "auto".
+# [lamp.telegraph]
+# show_value = true
 
 [tray]
 xdg_activation = true
