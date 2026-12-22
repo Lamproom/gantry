@@ -7,6 +7,7 @@
 //! and overlays Fresnel urgency bloom + continuous progress underlines.
 
 use crate::anim::AnimClock;
+use crate::peek::attach_hover_peek;
 use gantry_core::config::{LampConfig, LampStyle};
 use gantry_core::protocol::{LampFrame, LampTone};
 use gantry_core::theme::Palette;
@@ -34,6 +35,7 @@ pub struct LampWidget {
     chrome: gtk::DrawingArea,
     state: Rc<RefCell<LampViewState>>,
     cached_art: Rc<RefCell<Option<(PathBuf, gdk::Texture)>>>,
+    peek_updater: Rc<dyn Fn(Option<LampFrame>)>,
     anim: AnimClock,
 }
 
@@ -84,6 +86,7 @@ impl LampWidget {
         overlay.set_child(Some(&btn));
         overlay.add_overlay(&chrome);
 
+        let peek_updater = attach_hover_peek(&btn, id.clone(), lcfg.clone(), frame.clone());
         let state = Rc::new(RefCell::new(LampViewState {
             id,
             lcfg,
@@ -102,6 +105,7 @@ impl LampWidget {
             chrome,
             state,
             cached_art,
+            peek_updater,
             anim,
         };
 
@@ -134,6 +138,7 @@ impl LampWidget {
     }
 
     pub fn update(&self, frame: Option<LampFrame>, palette: &Palette, style: LampStyle) {
+        (self.peek_updater)(frame.clone());
         {
             let mut st = self.state.borrow_mut();
             st.frame = frame;

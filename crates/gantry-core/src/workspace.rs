@@ -263,6 +263,404 @@ pub fn parse_hypr_active_window(json: &str) -> Option<(String, String, String)> 
     Some((raw.address, raw.class, raw.title))
 }
 
+/// Parses sway `GET_OUTPUTS`, `GET_WORKSPACES` and `GET_TREE` JSON replies into
+/// a unified `WorkspaceSnapshot`.
+pub fn parse_sway_snapshot(
+    outputs_json: &str,
+    workspaces_json: &str,
+    tree_json: &str,
+) -> Result<WorkspaceSnapshot> {
+    #[derive(Deserialize)]
+    struct SwayRect {
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default)]
+        width: f64,
+        #[serde(default)]
+        height: f64,
+    }
+    #[derive(Deserialize)]
+    struct SwayOut {
+        name: String,
+        #[serde(default)]
+        active: bool,
+        #[serde(default)]
+        focused: bool,
+        rect: SwayRect,
+        #[serde(default)]
+        current_workspace: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct SwayWs {
+        #[serde(default)]
+        num: i64,
+        name: String,
+        #[serde(default)]
+        output: String,
+        #[serde(default)]
+        focused: bool,
+        #[serde(default)]
+        urgent: bool,
+    }
+    #[derive(Deserialize)]
+    struct SwayNode {
+        #[serde(default)]
+        id: i64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        focused: bool,
+        #[serde(default)]
+        urgent: bool,
+        #[serde(default)]
+        fullscreen_mode: i64,
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        num: Option<i64>,
+        #[serde(default)]
+        rect: Option<SwayRect>,
+        #[serde(default)]
+        nodes: Vec<SwayNode>,
+        #[serde(default)]
+        floating_nodes: Vec<SwayNode>,
+    }
+
+    let raw_outs: Vec<SwayOut> = serde_json::from_str(outputs_json)?;
+    let raw_ws: Vec<SwayWs> = serde_json::from_str(workspaces_json).unwrap_or_default();
+    let tree: Option<SwayNode> = serde_json::from_str(tree_json).ok();
+
+    let monitors: Vec<MonitorInfo> = raw_outs
+        .into_iter()
+        .filter(|o| o.active)
+        .map(|o| {
+            let active_id = o
+                .current_workspace
+                .as_deref()
+                .and_then(|n| raw_ws.iter().find(|w| w.name == n).map(|w| w.num))
+                .unwrap_or(1);
+            MonitorInfo {
+                name: o.name,
+                x: o.rect.x,
+                y: o.rect.y,
+                width: o.rect.width,
+                height: o.rect.height,
+                scale: 1.0,
+                reserved: [0.0; 4],
+                active_workspace_id: active_id,
+                focused: o.focused,
+            }
+        })
+        .collect();
+
+    let mut clients = Vec::new();
+    let mut active_win: Option<(String, String, String)> = None;
+    let mut urgent_addrs = Vec::new();
+    let mut ws_counts: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut ws_fullscreen: BTreeMap<i64, bool> = BTreeMap::new();
+    let mut ws_last_title: BTreeMap<i64, String> = BTreeMap::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        node: &SwayNode,
+        cur_ws: Option<i64>,
+        floating: bool,
+        clients: &mut Vec<ClientInfo>,
+        active_win: &mut Option<(String, String, String)>,
+        urgent_addrs: &mut Vec<String>,
+        ws_counts: &mut BTreeMap<i64, usize>,
+        ws_fullscreen: &mut BTreeMap<i64, bool>,
+        ws_last_title: &mut BTreeMap<i64, String>,
+    ) {
+        let next_ws = if node.kind == "workspace" {
+            node.num.filter(|n| *n > 0)
+        } else {
+            cur_ws
+        };
+        if let (Some(ws_id), Some(app)) = (next_ws, node.app_id.as_deref()) {
+            let title = node.name.clone().unwrap_or_default();
+            let addr = node.id.to_string();
+            let r = node.rect.as_ref();
+            *ws_counts.entry(ws_id).or_insert(0) += 1;
+            if node.fullscreen_mode > 0 {
+                ws_fullscreen.insert(ws_id, true);
+            }
+            if node.urgent {
+                urgent_addrs.push(addr.clone());
+            }
+            if node.focused {
+                *active_win = Some((addr.clone(), app.to_owned(), title.clone()));
+                ws_last_title.insert(ws_id, title.clone());
+            } else {
+                ws_last_title.entry(ws_id).or_insert_with(|| title.clone());
+            }
+            clients.push(ClientInfo {
+                address: addr,
+                workspace_id: ws_id,
+                monitor_id: 0,
+                class: app.to_owned(),
+                title,
+                x: r.map_or(0.0, |v| v.x),
+                y: r.map_or(0.0, |v| v.y),
+                width: r.map_or(800.0, |v| v.width),
+                height: r.map_or(600.0, |v| v.height),
+                floating,
+                visible: true,
+            });
+        }
+        for child in &node.nodes {
+            walk(
+                child,
+                next_ws,
+                floating,
+                clients,
+                active_win,
+                urgent_addrs,
+                ws_counts,
+                ws_fullscreen,
+                ws_last_title,
+            );
+        }
+        for child in &node.floating_nodes {
+            walk(
+                child,
+                next_ws,
+                true,
+                clients,
+                active_win,
+                urgent_addrs,
+                ws_counts,
+                ws_fullscreen,
+                ws_last_title,
+            );
+        }
+    }
+
+    if let Some(root) = &tree {
+        walk(
+            root,
+            None,
+            false,
+            &mut clients,
+            &mut active_win,
+            &mut urgent_addrs,
+            &mut ws_counts,
+            &mut ws_fullscreen,
+            &mut ws_last_title,
+        );
+    }
+
+    let mut workspaces: Vec<WorkspaceInfo> = raw_ws
+        .into_iter()
+        .filter(|w| w.num > 0)
+        .map(|w| {
+            let active = w.focused
+                || monitors
+                    .iter()
+                    .any(|m| m.name == w.output && m.active_workspace_id == w.num);
+            WorkspaceInfo {
+                id: w.num,
+                name: w.name,
+                monitor: w.output,
+                windows: ws_counts.get(&w.num).copied().unwrap_or(0),
+                active,
+                urgent: w.urgent,
+                has_fullscreen: ws_fullscreen.get(&w.num).copied().unwrap_or(false),
+                last_window_title: ws_last_title.remove(&w.num).unwrap_or_default(),
+                tiled_layout: "sway".into(),
+            }
+        })
+        .collect();
+    workspaces.sort_by_key(|w| w.id);
+
+    Ok(WorkspaceSnapshot {
+        monitors,
+        workspaces,
+        clients,
+        urgent_addresses: urgent_addrs,
+        active_window_address: active_win.as_ref().map(|(a, _, _)| a.clone()),
+        active_window_class: active_win.as_ref().map(|(_, c, _)| c.clone()),
+        active_window_title: active_win.as_ref().map(|(_, _, t)| t.clone()),
+        heat: BTreeMap::new(),
+    })
+}
+
+/// Parses niri `Outputs`, `Workspaces` and `Windows` JSON replies into a
+/// unified `WorkspaceSnapshot`.
+pub fn parse_niri_snapshot(
+    outputs_json: &str,
+    workspaces_json: &str,
+    windows_json: &str,
+) -> Result<WorkspaceSnapshot> {
+    #[derive(Deserialize)]
+    struct NiriLogical {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        #[serde(default = "one")]
+        scale: f64,
+    }
+    #[derive(Deserialize)]
+    struct NiriOutput {
+        name: String,
+        logical: Option<NiriLogical>,
+    }
+    #[derive(Deserialize)]
+    struct NiriWs {
+        id: u64,
+        #[serde(default)]
+        idx: i64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        is_active: bool,
+        #[serde(default)]
+        is_focused: bool,
+        #[serde(default)]
+        is_urgent: bool,
+    }
+    #[derive(Deserialize)]
+    struct NiriWin {
+        id: u64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        app_id: Option<String>,
+        #[serde(default)]
+        workspace_id: Option<u64>,
+        #[serde(default)]
+        is_focused: bool,
+        #[serde(default)]
+        is_floating: bool,
+        #[serde(default)]
+        is_urgent: bool,
+    }
+
+    let out_val: serde_json::Value = serde_json::from_str(outputs_json)?;
+    let outs_map: BTreeMap<String, NiriOutput> = out_val
+        .pointer("/Ok/Outputs")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let ws_val: serde_json::Value = serde_json::from_str(workspaces_json).unwrap_or_default();
+    let raw_ws: Vec<NiriWs> = ws_val
+        .pointer("/Ok/Workspaces")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let win_val: serde_json::Value = serde_json::from_str(windows_json).unwrap_or_default();
+    let raw_wins: Vec<NiriWin> = win_val
+        .pointer("/Ok/Windows")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let ws_id_to_idx: BTreeMap<u64, i64> = raw_ws.iter().map(|w| (w.id, w.idx.max(1))).collect();
+
+    let monitors: Vec<MonitorInfo> = outs_map
+        .into_values()
+        .filter_map(|o| {
+            let l = o.logical?;
+            let active_id = raw_ws
+                .iter()
+                .find(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_active)
+                .map(|w| w.idx.max(1))
+                .unwrap_or(1);
+            let focused = raw_ws
+                .iter()
+                .any(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_focused);
+            Some(MonitorInfo {
+                name: o.name,
+                x: l.x,
+                y: l.y,
+                width: l.width,
+                height: l.height,
+                scale: l.scale,
+                reserved: [0.0; 4],
+                active_workspace_id: active_id,
+                focused,
+            })
+        })
+        .collect();
+
+    let mut clients = Vec::new();
+    let mut urgent_addrs = Vec::new();
+    let mut active_win: Option<(String, String, String)> = None;
+    let mut ws_counts: BTreeMap<i64, usize> = BTreeMap::new();
+    let mut ws_last_title: BTreeMap<i64, String> = BTreeMap::new();
+    for win in raw_wins {
+        let ws_idx = win
+            .workspace_id
+            .and_then(|id| ws_id_to_idx.get(&id).copied())
+            .unwrap_or(1);
+        let addr = win.id.to_string();
+        let class = win.app_id.unwrap_or_default();
+        let title = win.title.unwrap_or_default();
+        *ws_counts.entry(ws_idx).or_insert(0) += 1;
+        if win.is_urgent {
+            urgent_addrs.push(addr.clone());
+        }
+        if win.is_focused {
+            active_win = Some((addr.clone(), class.clone(), title.clone()));
+            ws_last_title.insert(ws_idx, title.clone());
+        } else {
+            ws_last_title.entry(ws_idx).or_insert_with(|| title.clone());
+        }
+        clients.push(ClientInfo {
+            address: addr,
+            workspace_id: ws_idx,
+            monitor_id: 0,
+            class,
+            title,
+            x: 0.0,
+            y: 0.0,
+            width: 1280.0,
+            height: 720.0,
+            floating: win.is_floating,
+            visible: true,
+        });
+    }
+
+    let mut workspaces: Vec<WorkspaceInfo> = raw_ws
+        .into_iter()
+        .map(|w| {
+            let idx = w.idx.max(1);
+            WorkspaceInfo {
+                id: idx,
+                name: w.name.unwrap_or_else(|| idx.to_string()),
+                monitor: w.output.unwrap_or_default(),
+                windows: ws_counts.get(&idx).copied().unwrap_or(0),
+                active: w.is_active,
+                urgent: w.is_urgent,
+                has_fullscreen: false,
+                last_window_title: ws_last_title.remove(&idx).unwrap_or_default(),
+                tiled_layout: "scrolling".into(),
+            }
+        })
+        .collect();
+    workspaces.sort_by_key(|w| w.id);
+
+    Ok(WorkspaceSnapshot {
+        monitors,
+        workspaces,
+        clients,
+        urgent_addresses: urgent_addrs,
+        active_window_address: active_win.as_ref().map(|(a, _, _)| a.clone()),
+        active_window_class: active_win.as_ref().map(|(_, c, _)| c.clone()),
+        active_window_title: active_win.as_ref().map(|(_, _, t)| t.clone()),
+        heat: BTreeMap::new(),
+    })
+}
+
 #[derive(Debug, Deserialize)]
 struct HyprMonitorRef {
     id: i64,
@@ -497,5 +895,24 @@ mod tests {
             parse_hypr_active_window(r#"{"address":"0xabc","class":"kitty","title":"sh"}"#),
             Some(("0xabc".into(), "kitty".into(), "sh".into()))
         );
+    }
+
+    #[test]
+    fn parses_sway_and_niri_snapshots() {
+        let sway_out = r#"[{"name":"DP-1","active":true,"focused":true,"rect":{"x":0,"y":0,"width":1920,"height":1080},"current_workspace":"2"}]"#;
+        let sway_ws = r#"[{"num":2,"name":"2","output":"DP-1","focused":true,"urgent":false}]"#;
+        let sway_tree = r#"{"type":"root","nodes":[{"type":"workspace","num":2,"nodes":[{"id":7,"name":"Editor","app_id":"neovide","focused":true,"urgent":false,"fullscreen_mode":0,"rect":{"x":0,"y":0,"width":960,"height":1050}}]}]}"#;
+        let s = parse_sway_snapshot(sway_out, sway_ws, sway_tree).unwrap();
+        assert_eq!(s.monitors[0].name, "DP-1");
+        assert_eq!(s.workspaces[0].windows, 1);
+        assert_eq!(s.active_window_class.as_deref(), Some("neovide"));
+
+        let niri_out = r#"{"Ok":{"Outputs":{"eDP-1":{"name":"eDP-1","logical":{"x":0,"y":0,"width":1440,"height":900,"scale":2.0}}}}}"#;
+        let niri_ws = r#"{"Ok":{"Workspaces":[{"id":10,"idx":1,"name":"code","output":"eDP-1","is_active":true,"is_focused":true,"is_urgent":false}]}}"#;
+        let niri_wins = r#"{"Ok":{"Windows":[{"id":42,"title":"main.rs","app_id":"kitty","workspace_id":10,"is_focused":true,"is_floating":false,"is_urgent":false}]}}"#;
+        let n = parse_niri_snapshot(niri_out, niri_ws, niri_wins).unwrap();
+        assert_eq!(n.monitors[0].name, "eDP-1");
+        assert_eq!(n.workspaces[0].name, "code");
+        assert_eq!(n.clients[0].class, "kitty");
     }
 }

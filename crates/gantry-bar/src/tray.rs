@@ -261,7 +261,7 @@ impl TrayHandle {
                 }
             }
             if let Some(ws) = focus_ws {
-                crate::hypr_ipc::focus_workspace(ws);
+                crate::compositor::focus_workspace(ws);
             }
         });
     }

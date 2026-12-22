@@ -276,6 +276,37 @@ button.gantry-menu-item:hover {{
   background: {hover_bg};
   color: {bright};
 }}
+
+.gantry-peek-title {{
+  font-weight: 600;
+  color: {bright};
+}}
+
+.gantry-peek-body {{
+  color: {fg};
+  font-size: 12px;
+}}
+
+progressbar.gantry-peek-bar trough {{
+  min-height: 5px;
+  border-radius: 3px;
+  background: {well_bg};
+}}
+
+progressbar.gantry-peek-bar progress {{
+  min-height: 5px;
+  border-radius: 3px;
+  background: {frost};
+}}
+
+.gantry-key-chip {{
+  font-size: 11px;
+  color: {dim};
+  background: {well_bg};
+  border: 1px solid {pill_border};
+  border-radius: 4px;
+  padding: 1px 5px;
+}}
 "#,
             window_bg = window_bg,
             fg = self.fg,

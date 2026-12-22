@@ -2,7 +2,7 @@
 //! exact `bar-anchor` click-rect handoff, control socket and `--shoot` mode.
 
 use crate::anim::AnimClock;
-use crate::hypr_ipc;
+use crate::compositor;
 use crate::lamp_view::{LampWidget, lamp_needs_pulse};
 use crate::tray::{self, TrayHandle, TraySnapshot, build_tray_pill};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
@@ -176,9 +176,9 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         });
     }
 
-    // Start direct Hyprland .socket2.sock event stream (zero hyprctl forks).
+    // Start compositor-agnostic IPC event stream (Hyprland / sway / niri).
     let hypr_tx = tx.clone();
-    hypr_ipc::start(move |snap| {
+    compositor::start(move |snap| {
         let _ = hypr_tx.send_blocking(Msg::Hypr(snap));
     });
 
@@ -781,7 +781,7 @@ fn build_side(
                     hypr.clone(),
                     overlays,
                     anim.clone(),
-                    Rc::new(hypr_ipc::focus_workspace),
+                    Rc::new(compositor::focus_workspace),
                 );
                 let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 pill.add_css_class("gantry-pill");

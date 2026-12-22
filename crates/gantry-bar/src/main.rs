@@ -1,7 +1,9 @@
 mod anim;
 mod bar;
+mod compositor;
 mod hypr_ipc;
 mod lamp_view;
+mod peek;
 mod tray;
 mod workspace_view;
 
