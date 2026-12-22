@@ -1,252 +1,13 @@
-//! Lamproom suite catalog and `$PATH` auto-discovery (`suite = "auto"`).
+//! Lamproom suite catalog and `$PATH` auto-discovery (`suite = "auto"`),
+//! backed by `bar_anchor::catalog`.
 
 use crate::config::{Config, LampConfig};
+use bar_anchor::catalog::{self, AppSpec};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// One known Lamproom app that emits a Waybar JSON `bar` stream.
-#[derive(Debug, Clone, Copy)]
-pub struct LamproomSpec {
-    pub id: &'static str,
-    pub binary: &'static str,
-    pub group: &'static str,
-    pub fallback_icon: &'static str,
-    pub on_click: &'static str,
-    pub on_click_right: Option<&'static str>,
-    pub on_click_middle: Option<&'static str>,
-    pub on_scroll_up: Option<&'static str>,
-    pub on_scroll_down: Option<&'static str>,
-    pub max_length: usize,
-    pub quiet_in: Option<&'static str>,
-    pub quiet_classes: &'static [&'static str],
-}
-
-pub const LAMPROOM_CATALOG: &[LamproomSpec] = &[
-    LamproomSpec {
-        id: "tannoy",
-        binary: "tannoy",
-        group: "media",
-        fallback_icon: "♪",
-        on_click: "tannoy toggle",
-        on_click_right: Some("tannoy next"),
-        on_click_middle: Some("tannoy play-pause"),
-        on_scroll_up: Some("tannoy seek +5"),
-        on_scroll_down: Some("tannoy seek -5"),
-        max_length: 48,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "roundhouse",
-        binary: "rh",
-        group: "lamps",
-        fallback_icon: "●",
-        on_click: "rh toggle",
-        on_click_right: Some("rh toggle --tab storage"),
-        on_click_middle: None,
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "switchyard",
-        binary: "yard",
-        group: "lamps",
-        fallback_icon: "◆",
-        on_click: "yard toggle",
-        on_click_right: Some("yard ack"),
-        on_click_middle: None,
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "waybill",
-        binary: "waybill",
-        group: "lamps",
-        fallback_icon: "▤",
-        on_click: "waybill toggle",
-        on_click_right: Some("waybill-board"),
-        on_click_middle: None,
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "broker",
-        binary: "broker",
-        group: "lamps",
-        fallback_icon: "◈",
-        on_click: "broker board",
-        on_click_right: Some("broker board --tab asks"),
-        on_click_middle: Some("broker revoke --all"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "tablet",
-        binary: "tablet",
-        group: "lamps",
-        fallback_icon: "◇",
-        on_click: "tablet toggle",
-        on_click_right: Some("tablet toggle --tab checks"),
-        on_click_middle: Some("tablet check"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "logbook",
-        binary: "logbook",
-        group: "lamps",
-        fallback_icon: "◉",
-        on_click: "logbook toggle",
-        on_click_right: Some("logbook stop"),
-        on_click_middle: Some("logbook dictate"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "tender",
-        binary: "tender",
-        group: "lamps",
-        fallback_icon: "✦",
-        on_click: "tender toggle",
-        on_click_right: Some("tender open-billing"),
-        on_click_middle: Some("tender lock-toggle"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "points",
-        binary: "points",
-        group: "audio",
-        fallback_icon: "◁",
-        on_click: "points toggle",
-        on_click_right: Some("points toggle --view devices"),
-        on_click_middle: Some("points mute --quiet"),
-        on_scroll_up: Some("points vol +2 --quiet"),
-        on_scroll_down: Some("points vol -2 --quiet"),
-        max_length: 32,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "coupler",
-        binary: "coupler",
-        group: "audio",
-        fallback_icon: "▫",
-        on_click: "coupler toggle",
-        on_click_right: Some("coupler light toggle"),
-        on_click_middle: None,
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "telegraph",
-        binary: "telegraph",
-        group: "desk",
-        fallback_icon: "◔",
-        on_click: "telegraph toggle",
-        on_click_right: Some("telegraph dnd toggle"),
-        on_click_middle: Some("telegraph clear"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "lineside",
-        binary: "lineside",
-        group: "desk",
-        fallback_icon: "▣",
-        on_click: "lineside toggle",
-        on_click_right: Some("lineside region"),
-        on_click_middle: None,
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 16,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-    LamproomSpec {
-        id: "layover",
-        binary: "layover",
-        group: "desk",
-        fallback_icon: "☾",
-        on_click: "layover toggle",
-        on_click_right: Some("layover hold 1h"),
-        on_click_middle: Some("layover now"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: Some("desk"),
-        quiet_classes: &["armed", "dark"],
-    },
-    LamproomSpec {
-        id: "daypress",
-        binary: "daypress",
-        group: "desk",
-        fallback_icon: "❧",
-        on_click: "daypress toggle",
-        on_click_right: Some("daypress next"),
-        on_click_middle: Some("daypress pin"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 28,
-        quiet_in: Some("desk"),
-        quiet_classes: &["armed"],
-    },
-    LamproomSpec {
-        id: "concourse",
-        binary: "concourse",
-        group: "desk",
-        fallback_icon: "▤",
-        on_click: "concourse toggle clip",
-        on_click_right: Some("concourse clip toggle"),
-        on_click_middle: None,
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 16,
-        quiet_in: Some("desk"),
-        quiet_classes: &["recording", "off"],
-    },
-    LamproomSpec {
-        id: "timetable",
-        binary: "timetable",
-        group: "clock",
-        fallback_icon: "◷",
-        on_click: "timetable toggle",
-        on_click_right: Some("timetable toggle --month"),
-        on_click_middle: Some("timetable join"),
-        on_scroll_up: None,
-        on_scroll_down: None,
-        max_length: 64,
-        quiet_in: None,
-        quiet_classes: &[],
-    },
-];
+pub type LamproomSpec = AppSpec;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredApp {
@@ -257,13 +18,13 @@ pub struct DiscoveredApp {
 }
 
 pub fn find_spec(id: &str) -> Option<&'static LamproomSpec> {
-    LAMPROOM_CATALOG.iter().find(|s| s.id == id)
+    catalog::find(id).filter(|s| s.role == catalog::AppRole::Lamp)
 }
 
 /// Scans `dirs` for executables matching the Lamproom catalog.
 pub fn discover_in_paths(dirs: &[PathBuf]) -> Vec<DiscoveredApp> {
     let mut found = Vec::new();
-    for spec in LAMPROOM_CATALOG {
+    for spec in catalog::lamps() {
         if let Some(path) = find_executable(dirs, spec.binary) {
             found.push(DiscoveredApp {
                 spec: spec.id,
@@ -484,6 +245,6 @@ mod tests {
 
     #[test]
     fn catalog_covers_all_16_lamproom_apps() {
-        assert_eq!(LAMPROOM_CATALOG.len(), 16);
+        assert_eq!(catalog::lamps().count(), 16);
     }
 }

@@ -20,7 +20,7 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         "reload" => send_simple(IpcCommand::Reload),
         "theme" => {
             let Some(name) = rest.first() else {
-                bail!("usage: gantry theme <nord|gruvbox|catppuccin|paper|daypress>");
+                bail!("usage: gantry theme <nord|gruvbox|catppuccin|paper|daypress|lamproom>");
             };
             send_simple(IpcCommand::SetTheme { name: name.clone() })
         }
@@ -75,7 +75,7 @@ fn print_help() {
            doctor              Check compositor, GTK4, config and installed apps\n  \
            status [--json]     Query running gantry instance\n  \
            reload              Hot-reload gantry.toml (0 ms lamp downtime)\n  \
-           theme <name>        Switch palette (nord, gruvbox, catppuccin, paper, daypress)\n  \
+           theme <name>        Switch palette (nord, gruvbox, catppuccin, paper, daypress, lamproom)\n  \
            ws-style <mode>     Switch workspace mode (tape, rail, shapes, blueprint, heat, text)\n  \
            lamp-style <mode>   Switch lamp style (instruments, waybar, fresnel)\n  \
            edit                Toggle live bar inspector and layout editor\n  \

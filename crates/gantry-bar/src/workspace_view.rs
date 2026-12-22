@@ -296,7 +296,7 @@ fn draw_workspaces(
         if ws.id == 10 && idx > 0 {
             // Dashed vertical separator before WS 10 agent playpen siding.
             let sx = x + 3.5;
-            set_hex(cr, pal.dim, 0.55);
+            set_hex(cr, &pal.dim, 0.55);
             cr.set_line_width(1.0);
             cr.set_dash(&[2.0, 2.0], 0.0);
             cr.move_to(sx, 5.0);
@@ -321,9 +321,9 @@ fn draw_workspaces(
     let (fx, fw, f_init) = anim.ws_focus();
     if active_target.is_some() && f_init && fw > 1.0 {
         rounded_rect(cr, fx, 2.0, fw, height - 4.0, 7.0);
-        set_hex(cr, pal.hover_bg, 0.92);
+        set_hex(cr, &pal.hover_bg, 0.92);
         let _ = cr.fill_preserve();
-        set_hex(cr, pal.frost, 0.55);
+        set_hex(cr, &pal.frost, 0.55);
         cr.set_line_width(1.2);
         let _ = cr.stroke();
     }
@@ -333,7 +333,7 @@ fn draw_workspaces(
         let mid_y = height * 0.52;
         let x0 = slots[0].0 + 8.0;
         let x1 = slots[slots.len() - 1].0 + slots[slots.len() - 1].1 - 8.0;
-        set_hex(cr, pal.dim, 0.45);
+        set_hex(cr, &pal.dim, 0.45);
         cr.set_line_width(1.5);
         cr.move_to(x0, mid_y);
         cr.line_to(x1, mid_y);
@@ -354,7 +354,7 @@ fn draw_workspaces(
 
         if ws.urgent {
             rounded_rect(cr, *sx, 2.0, *sw, height - 4.0, 7.0);
-            set_hex(cr, pal.red, 0.85);
+            set_hex(cr, &pal.red, 0.85);
             let _ = cr.fill();
         }
 
@@ -379,7 +379,7 @@ fn draw_workspaces(
         // Cross-lamp overlay pip: Points muted workspace (amber).
         if st.overlays.muted_workspaces.contains(&ws.id) {
             cr.arc(*sx + *sw - 4.0, 5.0, 2.2, 0.0, 2.0 * PI);
-            set_hex(cr, pal.yellow, 1.0);
+            set_hex(cr, &pal.yellow, 1.0);
             let _ = cr.fill();
         }
         // Cross-lamp overlay pip: Logbook active mic on active workspace.
@@ -387,7 +387,7 @@ fn draw_workspaces(
             && let Some(rec) = st.overlays.mic_recording
         {
             cr.arc(*sx + *sw - 4.0, height - 5.0, 2.2, 0.0, 2.0 * PI);
-            set_hex(cr, if rec { pal.red } else { pal.frost }, 1.0);
+            set_hex(cr, if rec { &pal.red } else { &pal.frost }, 1.0);
             let _ = cr.fill();
         }
 
@@ -408,11 +408,11 @@ fn draw_centered_text(cr: &cairo::Context, x: f64, h: f64, text: &str, font: &st
 
 fn draw_ws_num(cr: &cairo::Context, x: f64, h: f64, ws: &WorkspaceInfo, font: &str, pal: &Palette) {
     let color = if ws.urgent {
-        pal.well_bg
+        &pal.well_bg
     } else if ws.active {
-        pal.bright
+        &pal.bright
     } else {
-        pal.dim
+        &pal.dim
     };
     set_hex(cr, color, if ws.active || ws.urgent { 1.0 } else { 0.85 });
     draw_centered_text(cr, x, h, &ws.id.to_string(), font, 13.0);
@@ -442,7 +442,7 @@ fn draw_tape_slot(
         let dots = ws.windows.min(4);
         for _ in 0..dots {
             rounded_rect(cr, cx, col_y + 2.0, 7.0, (col_h - 4.0).max(8.0), 2.5);
-            set_hex(cr, if ws.active { pal.frost } else { pal.dim }, 0.7);
+            set_hex(cr, if ws.active { &pal.frost } else { &pal.dim }, 0.7);
             let _ = cr.fill();
             cx += 9.5;
         }
@@ -452,28 +452,28 @@ fn draw_tape_slot(
         let cw = (col.width_ratio * 28.0).clamp(10.0, 30.0);
         rounded_rect(cr, cx, col_y, cw, col_h, 3.0);
         if col.in_viewport && ws.active {
-            set_hex(cr, pal.frost, 0.36);
+            set_hex(cr, &pal.frost, 0.36);
             let _ = cr.fill_preserve();
-            set_hex(cr, pal.frost, 0.95);
+            set_hex(cr, &pal.frost, 0.95);
             cr.set_line_width(1.1);
             let _ = cr.stroke();
         } else if col.in_viewport {
-            set_hex(cr, pal.fg, 0.25);
+            set_hex(cr, &pal.fg, 0.25);
             let _ = cr.fill_preserve();
-            set_hex(cr, pal.dim, 0.7);
+            set_hex(cr, &pal.dim, 0.7);
             cr.set_line_width(0.8);
             let _ = cr.stroke();
         } else {
-            set_hex(cr, pal.dim, 0.22);
+            set_hex(cr, &pal.dim, 0.22);
             let _ = cr.fill();
         }
         if show_window_icons && cw >= 14.0 {
             let icon_color = if col.in_viewport && ws.active {
-                pal.bright
+                &pal.bright
             } else if col.in_viewport {
-                pal.fg
+                &pal.fg
             } else {
-                pal.dim
+                &pal.dim
             };
             draw_app_shape(cr, col.shape, cx + cw * 0.5, h * 0.5, 3.4, icon_color);
         }
@@ -492,14 +492,14 @@ fn draw_rail_slot(
 ) {
     let mid_y = h * 0.52;
     if ws.id == 10 {
-        set_hex(cr, pal.yellow, 0.8);
+        set_hex(cr, &pal.yellow, 0.8);
         cr.set_line_width(1.2);
         cr.move_to(x + 2.0, mid_y);
         cr.line_to(x + w * 0.4, mid_y - 6.0);
         cr.line_to(x + w - 2.0, mid_y - 6.0);
         let _ = cr.stroke();
     } else if ws.windows > 0 || !clients.is_empty() {
-        set_hex(cr, if ws.active { pal.frost } else { pal.dim }, 0.75);
+        set_hex(cr, if ws.active { &pal.frost } else { &pal.dim }, 0.75);
         cr.set_line_width(1.3);
         cr.move_to(x + 3.0, mid_y);
         cr.line_to(x + 7.0, mid_y - 6.0);
@@ -512,11 +512,11 @@ fn draw_rail_slot(
     set_hex(
         cr,
         if ws.urgent {
-            pal.well_bg
+            &pal.well_bg
         } else if ws.active {
-            pal.frost
+            &pal.frost
         } else {
-            pal.dim
+            &pal.dim
         },
         1.0,
     );
@@ -524,7 +524,7 @@ fn draw_rail_slot(
     let count = clients.len().max(ws.windows).min(5);
     for i in 0..count {
         cr.arc(x + 17.0 + i as f64 * 6.0, mid_y - 6.0, 2.0, 0.0, 2.0 * PI);
-        set_hex(cr, if ws.active { pal.bright } else { pal.fg }, 0.9);
+        set_hex(cr, if ws.active { &pal.bright } else { &pal.fg }, 0.9);
         let _ = cr.fill();
     }
 }
@@ -544,11 +544,11 @@ fn draw_shapes_slot(
     let mut cx = x + (if ws.id >= 10 { 26.0 } else { 19.0 });
     let cy = h * 0.5;
     let color = if ws.urgent {
-        pal.well_bg
+        &pal.well_bg
     } else if ws.active {
-        pal.frost
+        &pal.frost
     } else {
-        pal.fg
+        &pal.fg
     };
     if clients.is_empty() {
         for _ in 0..ws.windows.min(5) {
@@ -560,7 +560,7 @@ fn draw_shapes_slot(
     for c in clients.iter().take(5) {
         let shape = window_class_shape(&c.class);
         let sc = if shape == AppShape::Agent && ws.id == 10 {
-            pal.yellow
+            &pal.yellow
         } else {
             color
         };
@@ -656,9 +656,9 @@ fn draw_blueprint_slot(
     let fw = (w - 8.0).max(20.0);
     let fh = (h - 8.0).max(12.0);
     rounded_rect(cr, fx, fy, fw, fh, 2.5);
-    set_hex(cr, pal.well_bg, 0.72);
+    set_hex(cr, &pal.well_bg, 0.72);
     let _ = cr.fill_preserve();
-    set_hex(cr, if ws.active { pal.frost } else { pal.dim }, 0.6);
+    set_hex(cr, if ws.active { &pal.frost } else { &pal.dim }, 0.6);
     cr.set_line_width(0.9);
     let _ = cr.stroke();
 
@@ -677,11 +677,11 @@ fn draw_blueprint_slot(
         set_hex(
             cr,
             if c.floating {
-                pal.yellow
+                &pal.yellow
             } else if ws.active {
-                pal.frost
+                &pal.frost
             } else {
-                pal.fg
+                &pal.fg
             },
             if ws.active { 0.82 } else { 0.48 },
         );
@@ -703,24 +703,24 @@ fn draw_heat_slot(
     let ratio = heat.clamp(0.1, 1.0);
     let bar_h = (h - 9.0) * ratio;
     let color = if ws.urgent {
-        pal.well_bg
+        &pal.well_bg
     } else if ratio > 0.72 {
-        pal.orange
+        &pal.orange
     } else if ws.active {
-        pal.frost
+        &pal.frost
     } else {
-        pal.green
+        &pal.green
     };
     rounded_rect(cr, x + 4.0, h - 4.5 - bar_h, w - 8.0, bar_h, 2.5);
     set_hex(cr, color, if ws.active { 0.92 } else { 0.68 });
     let _ = cr.fill();
     let nx = if ws.id >= 10 { x + 4.5 } else { x + 8.0 };
     let color_num = if ws.urgent || ratio > 0.72 {
-        pal.well_bg
+        &pal.well_bg
     } else if ws.active {
-        pal.bright
+        &pal.bright
     } else {
-        pal.fg
+        &pal.fg
     };
     set_hex(cr, color_num, 1.0);
     draw_centered_text(cr, nx, h, &ws.id.to_string(), font, 12.0);
@@ -743,11 +743,11 @@ fn draw_text_slot(
     set_hex(
         cr,
         if ws.urgent {
-            pal.well_bg
+            &pal.well_bg
         } else if ws.active {
-            pal.bright
+            &pal.bright
         } else {
-            pal.fg
+            &pal.fg
         },
         1.0,
     );

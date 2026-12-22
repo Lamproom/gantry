@@ -386,7 +386,7 @@ fn draw_cover_art(cr: &cairo::Context, w: f64, h: f64, surf: &cairo::ImageSurfac
     let _ = cr.restore();
 
     rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 5.0);
-    set_hex(cr, pal.pill_border, 0.65);
+    set_hex(cr, &pal.pill_border, 0.65);
     cr.set_line_width(0.8);
     let _ = cr.stroke();
 }
@@ -518,16 +518,16 @@ fn clamp_text(s: &str, max: Option<usize>) -> String {
     }
 }
 
-fn tone_hex(tone: LampTone, pal: &Palette) -> &'static str {
+fn tone_hex(tone: LampTone, pal: &Palette) -> &str {
     match tone {
-        LampTone::Dim => pal.dim,
-        LampTone::Frost => pal.frost,
-        LampTone::Blue => pal.blue,
-        LampTone::Green => pal.green,
-        LampTone::Yellow => pal.yellow,
-        LampTone::Orange => pal.orange,
-        LampTone::Red => pal.red,
-        LampTone::Purple => pal.purple,
+        LampTone::Dim => pal.dim.as_str(),
+        LampTone::Frost => pal.frost.as_str(),
+        LampTone::Blue => pal.blue.as_str(),
+        LampTone::Green => pal.green.as_str(),
+        LampTone::Yellow => pal.yellow.as_str(),
+        LampTone::Orange => pal.orange.as_str(),
+        LampTone::Red => pal.red.as_str(),
+        LampTone::Purple => pal.purple.as_str(),
     }
 }
 
@@ -555,9 +555,9 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let _ = cr.fill();
         }
         cr.arc(cx, cy, 5.4, 0.0, 2.0 * PI);
-        set_hex(cr, pal.well_bg, 0.9);
+        set_hex(cr, &pal.well_bg, 0.9);
         let _ = cr.fill_preserve();
-        set_hex(cr, pal.dim, 0.65);
+        set_hex(cr, &pal.dim, 0.65);
         cr.set_line_width(1.1);
         let _ = cr.stroke();
         cr.arc(cx, cy, 3.6, 0.0, 2.0 * PI);
@@ -575,22 +575,26 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 .and_then(LampFrame::inferred_roundhouse_rings)
                 .unwrap_or([0.14, 0.30, 0.22]);
             let cx = w * 0.5;
-            let calm_colors = [(pal.fg, 0.65), (pal.frost, 0.85), (pal.blue, 0.75)];
+            let calm_colors = [
+                (pal.fg.as_str(), 0.65),
+                (pal.frost.as_str(), 0.85),
+                (pal.blue.as_str(), 0.75),
+            ];
             for (idx, (&ratio, &(base_c, base_a))) in
                 rings.iter().zip(calm_colors.iter()).enumerate()
             {
                 let r = 11.2 - idx as f64 * 3.35;
                 cr.arc(cx, cy, r, -PI * 0.75, PI * 0.75);
-                set_hex(cr, pal.dim, 0.30);
+                set_hex(cr, &pal.dim, 0.30);
                 cr.set_line_width(2.2);
                 let _ = cr.stroke();
                 let span = (PI * 1.5) * ratio.clamp(0.05, 1.0);
                 let (rc, ra) = if tone == LampTone::Red || ratio >= 0.90 {
-                    (pal.red, 0.95)
+                    (pal.red.as_str(), 0.95)
                 } else if tone == LampTone::Orange || ratio >= 0.80 {
-                    (pal.orange, 0.95)
+                    (pal.orange.as_str(), 0.95)
                 } else if tone == LampTone::Yellow || ratio >= 0.75 {
-                    (pal.yellow, 0.95)
+                    (pal.yellow.as_str(), 0.95)
                 } else {
                     (base_c, base_a)
                 };
@@ -617,15 +621,15 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let hx = if building { 3.0 } else { (w - 14.0) * 0.5 };
             let hy = cy - 12.0;
             rounded_rect(cr, hx, hy, 14.0, 24.0, 6.0);
-            set_hex(cr, pal.well_bg, 0.95);
+            set_hex(cr, &pal.well_bg, 0.95);
             let _ = cr.fill_preserve();
-            set_hex(cr, pal.dim, 0.65);
+            set_hex(cr, &pal.dim, 0.65);
             cr.set_line_width(1.1);
             let _ = cr.stroke();
             for (idx, (name, col)) in [
-                ("red", pal.red),
-                ("amber", pal.yellow),
-                ("green", pal.green),
+                ("red", &pal.red),
+                ("amber", &pal.yellow),
+                ("green", &pal.green),
             ]
             .into_iter()
             .enumerate()
@@ -654,7 +658,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 for (i, v) in bars.iter().take(4).enumerate() {
                     let bh = (16.0 * v.clamp(0.18, 1.0)).max(3.0);
                     rounded_rect(cr, 20.5 + i as f64 * 4.4, cy + 8.0 - bh, 3.2, bh, 1.2);
-                    set_hex(cr, pal.yellow, 0.92);
+                    set_hex(cr, &pal.yellow, 0.92);
                     let _ = cr.fill();
                 }
             }
@@ -673,7 +677,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 })
                 .unwrap_or(0.0);
             cr.arc(cx, cy, 9.5, 0.0, 2.0 * PI);
-            set_hex(cr, pal.dim, 0.32);
+            set_hex(cr, &pal.dim, 0.32);
             cr.set_line_width(2.4);
             let _ = cr.stroke();
             if fill > 0.01 {
@@ -684,7 +688,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     -PI / 2.0,
                     -PI / 2.0 + 2.0 * PI * fill.clamp(0.0, 1.0),
                 );
-                set_hex(cr, pal.frost, 0.95);
+                set_hex(cr, &pal.frost, 0.95);
                 cr.set_line_width(2.4);
                 let _ = cr.stroke();
             }
@@ -696,9 +700,9 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             set_hex(
                 cr,
                 if asking {
-                    pal.yellow
+                    &pal.yellow
                 } else if tone == LampTone::Dim {
-                    pal.fg
+                    &pal.fg
                 } else {
                     color
                 },
@@ -731,7 +735,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     });
                 let bh = (lv.clamp(0.18, 1.0) * 22.0).max(4.0);
                 rounded_rect(cr, 1.8 + i as f64 * 5.2, cy - bh * 0.5, 3.4, bh, 1.4);
-                set_hex(cr, if rec { pal.red } else { pal.frost }, 0.95);
+                set_hex(cr, if rec { &pal.red } else { &pal.frost }, 0.95);
                 let _ = cr.fill();
             }
         }
@@ -768,15 +772,15 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             for (i, tank) in tanks.iter().take(4).enumerate() {
                 let bx = 2.4 + i as f64 * 6.8;
                 rounded_rect(cr, bx, cy - 10.0, 4.8, 20.0, 1.5);
-                set_hex(cr, pal.dim, 0.28);
+                set_hex(cr, &pal.dim, 0.28);
                 let _ = cr.fill();
                 let fh = (20.0 * tank.fill.clamp(0.08, 1.0)).max(3.0);
                 let (c, a) = if tank.fill < 0.08 {
-                    (pal.red, 0.95)
+                    (&pal.red, 0.95)
                 } else if tank.fill < 0.25 {
-                    (pal.yellow, 0.95)
+                    (&pal.yellow, 0.95)
                 } else {
-                    (pal.fg, 0.62)
+                    (&pal.fg, 0.62)
                 };
                 rounded_rect(cr, bx, cy + 10.0 - fh, 4.8, fh, 1.5);
                 set_hex(cr, c, a);
@@ -797,16 +801,16 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let track_x = 2.0;
             let track_w = (w - 4.0).max(8.0);
             rounded_rect(cr, track_x, cy - 2.6, track_w, 5.2, 2.6);
-            set_hex(cr, pal.dim, 0.30);
+            set_hex(cr, &pal.dim, 0.30);
             let _ = cr.fill();
             let fw = (track_w * vol).max(3.0);
             rounded_rect(cr, track_x, cy - 2.6, fw, 5.2, 2.6);
-            set_hex(cr, if muted { pal.yellow } else { pal.frost }, 0.92);
+            set_hex(cr, if muted { &pal.yellow } else { &pal.frost }, 0.92);
             let _ = cr.fill();
             let knob_r = 3.6;
             let knob_x = (track_x + fw).clamp(track_x + knob_r, w - 2.0 - knob_r);
             cr.arc(knob_x, cy, knob_r, 0.0, 2.0 * PI);
-            set_hex(cr, if muted { pal.yellow } else { pal.bright }, 1.0);
+            set_hex(cr, if muted { &pal.yellow } else { &pal.bright }, 1.0);
             let _ = cr.fill();
         }
         "coupler" => {
@@ -820,18 +824,18 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 .as_ref()
                 .is_some_and(LampFrame::inferred_coupler_lights_on);
             rounded_rect(cr, 2.0, cy - 6.0, 21.0, 12.0, 2.5);
-            set_hex(cr, pal.dim, 0.78);
+            set_hex(cr, &pal.dim, 0.78);
             cr.set_line_width(1.4);
             let _ = cr.stroke();
             rounded_rect(cr, 23.6, cy - 2.75, 2.2, 5.5, 0.8);
-            set_hex(cr, pal.dim, 0.78);
+            set_hex(cr, &pal.dim, 0.78);
             let _ = cr.fill();
             let (bc, ba) = if bat < 0.15 {
-                (pal.red, 0.95)
+                (&pal.red, 0.95)
             } else if bat < 0.30 {
-                (pal.yellow, 0.95)
+                (&pal.yellow, 0.95)
             } else {
-                (pal.fg, 0.72)
+                (&pal.fg, 0.72)
             };
             let bw = (17.0 * bat.clamp(0.08, 1.0)).max(2.5);
             rounded_rect(cr, 4.0, cy - 4.0, bw, 8.0, 1.4);
@@ -839,7 +843,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let _ = cr.fill();
             if lights_on {
                 cr.arc(32.5, cy, 3.2, 0.0, 2.0 * PI);
-                set_hex(cr, pal.yellow, 0.95);
+                set_hex(cr, &pal.yellow, 0.95);
                 let _ = cr.fill();
             }
         }
@@ -848,7 +852,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 let lv = 0.25 + 0.7 * ((phase * 1.6 + i as f64 * 1.2).sin() * 0.5 + 0.5);
                 let bh = (lv * 18.0).max(3.5);
                 rounded_rect(cr, 2.0 + i as f64 * 5.6, cy + 9.0 - bh, 3.6, bh, 1.3);
-                set_hex(cr, pal.yellow, 0.95);
+                set_hex(cr, &pal.yellow, 0.95);
                 let _ = cr.fill();
             }
         }
@@ -878,12 +882,12 @@ fn draw_chrome_overlay(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, 
         let bw = (w - 12.0).max(4.0);
         let y = h - 3.0;
         rounded_rect(cr, 6.0, y, bw, 2.2, 1.1);
-        set_hex(cr, pal.dim, 0.35);
+        set_hex(cr, &pal.dim, 0.35);
         let _ = cr.fill();
         rounded_rect(cr, 6.0, y, (bw * p).max(2.0), 2.2, 1.1);
         set_hex(
             cr,
-            if playing { pal.yellow } else { pal.dim },
+            if playing { &pal.yellow } else { &pal.dim },
             if playing { 0.95 } else { 0.75 },
         );
         let _ = cr.fill();
@@ -896,25 +900,25 @@ fn draw_chrome_overlay(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, 
         let bw = (w - 10.0).max(8.0);
         let y = h - 2.0;
         rounded_rect(cr, 5.0, y, bw, 1.8, 0.9);
-        set_hex(cr, pal.dim, 0.25);
+        set_hex(cr, &pal.dim, 0.25);
         let _ = cr.fill();
         for [a, b] in &strip.events {
             let x0 = 5.0 + a.clamp(0.0, 1.0) * bw;
             let x1 = 5.0 + b.clamp(0.0, 1.0) * bw;
             rounded_rect(cr, x0, y, (x1 - x0).max(2.0), 1.8, 0.9);
-            set_hex(cr, pal.purple, 0.85);
+            set_hex(cr, &pal.purple, 0.85);
             let _ = cr.fill();
         }
         if let Some([a, b]) = strip.next {
             let x0 = 5.0 + a.clamp(0.0, 1.0) * bw;
             let x1 = 5.0 + b.clamp(0.0, 1.0) * bw;
             rounded_rect(cr, x0, y, (x1 - x0).max(2.0), 1.8, 0.9);
-            set_hex(cr, pal.yellow, 0.95);
+            set_hex(cr, &pal.yellow, 0.95);
             let _ = cr.fill();
         }
         let nx = 5.0 + strip.now.clamp(0.0, 1.0) * bw;
         cr.arc(nx, y + 0.9, 1.8, 0.0, 2.0 * PI);
-        set_hex(cr, pal.bright, 1.0);
+        set_hex(cr, &pal.bright, 1.0);
         let _ = cr.fill();
     }
 }

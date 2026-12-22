@@ -1,146 +1,66 @@
-//! Palette tokens and GTK4 CSS generation aligned with `Lamproom/brand` and Daypress.
+//! Palette tokens and GTK4 CSS generation backed by `bar_anchor::palette`.
 
 use crate::config::{BarForm, Config};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use bar_anchor::palette::{self, hex, rgba};
+use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum PaletteId {
-    #[default]
-    Nord,
-    Gruvbox,
-    Catppuccin,
-    Paper,
-}
-
-impl PaletteId {
-    pub fn parse(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "nord" => Some(Self::Nord),
-            "gruvbox" => Some(Self::Gruvbox),
-            "catppuccin" | "catppuccin-mocha" | "mocha" => Some(Self::Catppuccin),
-            "paper" | "warm-paper" | "warmpaper" => Some(Self::Paper),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Nord => "nord",
-            Self::Gruvbox => "gruvbox",
-            Self::Catppuccin => "catppuccin",
-            Self::Paper => "paper",
-        }
-    }
-}
+pub use bar_anchor::palette::ThemeId as PaletteId;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {
     pub id: PaletteId,
-    pub pill_bg: &'static str,
-    pub pill_border: &'static str,
-    pub hover_bg: &'static str,
-    pub panel_bg: &'static str,
-    pub well_bg: &'static str,
-    pub fg: &'static str,
-    pub bright: &'static str,
-    pub dim: &'static str,
-    pub frost: &'static str,
-    pub blue: &'static str,
-    pub green: &'static str,
-    pub yellow: &'static str,
-    pub orange: &'static str,
-    pub red: &'static str,
-    pub purple: &'static str,
+    pub pill_bg: String,
+    pub pill_border: String,
+    pub hover_bg: String,
+    pub panel_bg: String,
+    pub well_bg: String,
+    pub fg: String,
+    pub bright: String,
+    pub dim: String,
+    pub frost: String,
+    pub blue: String,
+    pub green: String,
+    pub yellow: String,
+    pub orange: String,
+    pub red: String,
+    pub purple: String,
 }
 
 impl Palette {
     pub fn for_id(id: PaletteId) -> Self {
-        match id {
-            PaletteId::Nord => Self {
-                id,
-                pill_bg: "rgba(40, 42, 46, 0.88)",
-                pill_border: "rgba(76, 86, 106, 0.58)",
-                hover_bg: "rgba(129, 161, 193, 0.18)",
-                panel_bg: "rgba(30, 32, 36, 0.96)",
-                well_bg: "#15171a",
-                fg: "#c5c8c6",
-                bright: "#eceeed",
-                dim: "#616e88",
-                frost: "#88c0d0",
-                blue: "#81a1c1",
-                green: "#a3be8c",
-                yellow: "#ebcb8b",
-                orange: "#d08770",
-                red: "#bf616a",
-                purple: "#b48ead",
-            },
-            PaletteId::Gruvbox => Self {
-                id,
-                pill_bg: "rgba(40, 40, 40, 0.90)",
-                pill_border: "rgba(124, 111, 100, 0.55)",
-                hover_bg: "rgba(131, 165, 152, 0.18)",
-                panel_bg: "rgba(34, 32, 31, 0.97)",
-                well_bg: "#1d2021",
-                fg: "#d5c4a1",
-                bright: "#ebdbb2",
-                dim: "#928374",
-                frost: "#83a598",
-                blue: "#458588",
-                green: "#b8bb26",
-                yellow: "#fabd2f",
-                orange: "#fe8019",
-                red: "#fb4934",
-                purple: "#d3869b",
-            },
-            PaletteId::Catppuccin => Self {
-                id,
-                pill_bg: "rgba(30, 30, 46, 0.88)",
-                pill_border: "rgba(108, 112, 134, 0.55)",
-                hover_bg: "rgba(137, 180, 250, 0.18)",
-                panel_bg: "rgba(24, 24, 37, 0.96)",
-                well_bg: "#11111b",
-                fg: "#cdd6f4",
-                bright: "#f5f7ff",
-                dim: "#7f849c",
-                frost: "#89dceb",
-                blue: "#89b4fa",
-                green: "#a6e3a1",
-                yellow: "#f9e2af",
-                orange: "#fab387",
-                red: "#f38ba8",
-                purple: "#cba6f7",
-            },
-            PaletteId::Paper => Self {
-                id,
-                pill_bg: "rgba(246, 242, 233, 0.94)",
-                pill_border: "rgba(120, 108, 92, 0.42)",
-                hover_bg: "rgba(79, 115, 158, 0.15)",
-                panel_bg: "rgba(249, 246, 240, 0.98)",
-                well_bg: "#e6dfd1",
-                fg: "#3b3730",
-                bright: "#1f1c17",
-                dim: "#665f54",
-                frost: "#2c6478",
-                blue: "#3f628c",
-                green: "#456a2c",
-                yellow: "#8a5d10",
-                orange: "#a84b20",
-                red: "#a12f3d",
-                purple: "#6f4273",
-            },
+        let p = palette::Palette::for_theme(id);
+        Self {
+            id,
+            pill_bg: rgba(p.pill_bg, p.pill_alpha),
+            pill_border: rgba(p.pill_border, p.pill_border_alpha),
+            hover_bg: rgba(p.hover_bg, p.hover_alpha),
+            panel_bg: rgba(p.panel, p.panel_alpha),
+            well_bg: hex(p.well),
+            fg: hex(p.fg),
+            bright: hex(p.bright),
+            dim: hex(p.dim),
+            frost: hex(p.frost),
+            blue: hex(p.blue),
+            green: hex(p.go),
+            yellow: hex(p.caution),
+            orange: hex(p.burn),
+            red: hex(p.stop),
+            purple: hex(p.violet),
         }
     }
 
-    /// Resolves `"daypress"` by reading Daypress's active palette if available,
-    /// otherwise parses the named palette (falling back to Nord).
+    /// Resolves `"daypress"` from Daypress's active theme, `"lamproom"`/`"auto"`
+    /// from `bar_anchor::palette::active_theme()`, or a named preset (default Nord).
     pub fn resolve(theme_name: &str) -> Self {
-        if theme_name.trim().eq_ignore_ascii_case("daypress") {
+        let key = theme_name.trim().to_ascii_lowercase();
+        if key == "daypress" {
             let detected = detect_daypress_palette().unwrap_or(PaletteId::Nord);
             return Self::for_id(detected);
         }
-        Self::for_id(PaletteId::parse(theme_name).unwrap_or(PaletteId::Nord))
+        if key == "lamproom" || key == "auto" {
+            return Self::for_id(palette::active_theme());
+        }
+        Self::for_id(PaletteId::parse(&key).unwrap_or(PaletteId::Nord))
     }
 
     /// Generates the GTK4 CSS stylesheet for Gantry's bar window, pills, lamps and tooltips.
@@ -151,16 +71,16 @@ impl Palette {
             BarForm::Island => 18,
         };
         let window_bg = match cfg.form {
-            BarForm::Rail => self.pill_bg,
+            BarForm::Rail => self.pill_bg.as_str(),
             BarForm::Pills | BarForm::Island => "transparent",
         };
         let pill_bg = match cfg.form {
             BarForm::Rail => "transparent",
-            BarForm::Pills | BarForm::Island => self.pill_bg,
+            BarForm::Pills | BarForm::Island => self.pill_bg.as_str(),
         };
         let pill_border = match cfg.form {
             BarForm::Rail => "transparent",
-            BarForm::Pills | BarForm::Island => self.pill_border,
+            BarForm::Pills | BarForm::Island => self.pill_border.as_str(),
         };
         let font = cfg.font.replace('"', "");
         let font_size = cfg.font_size.max(9);
@@ -346,19 +266,31 @@ pub fn detect_daypress_palette() -> Option<PaletteId> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".config"));
-    for path in [
-        state_base.join("daypress/state.json"),
-        cfg_base.join("daypress/config.toml"),
-    ] {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let Some(p) = v.get("palette").and_then(|x| x.as_str())
+    detect_daypress_palette_in(&state_base, &cfg_base)
+}
+
+/// Reads Daypress's active theme from `state_base/daypress/state.json`
+/// (`theme_override`, or legacy `palette`), falling back to
+/// `cfg_base/daypress/config.toml` (`theme`, or legacy `palette`).
+pub fn detect_daypress_palette_in(state_base: &Path, cfg_base: &Path) -> Option<PaletteId> {
+    let state_path = state_base.join("daypress/state.json");
+    if let Ok(raw) = std::fs::read_to_string(&state_path)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+    {
+        for key in ["theme_override", "palette"] {
+            if let Some(p) = v.get(key).and_then(|x| x.as_str())
                 && let Some(id) = PaletteId::parse(p)
             {
                 return Some(id);
             }
-            if let Ok(v) = toml::from_str::<toml::Value>(&raw)
-                && let Some(p) = v.get("palette").and_then(|x| x.as_str())
+        }
+    }
+    let cfg_path = cfg_base.join("daypress/config.toml");
+    if let Ok(raw) = std::fs::read_to_string(&cfg_path)
+        && let Ok(v) = toml::from_str::<toml::Value>(&raw)
+    {
+        for key in ["theme", "palette"] {
+            if let Some(p) = v.get(key).and_then(|x| x.as_str())
                 && let Some(id) = PaletteId::parse(p)
             {
                 return Some(id);
@@ -396,12 +328,41 @@ mod tests {
         cfg.form = BarForm::Island;
         let css2 = Palette::for_id(PaletteId::Paper).to_css(&cfg);
         assert!(css2.contains("border-radius: 18px"));
-        assert!(css2.contains("#2c6478"));
+        assert!(css2.contains("#235b6e"));
     }
 
     #[test]
     fn resolve_falls_back_to_nord_on_unknown() {
         assert_eq!(Palette::resolve("does-not-exist").id, PaletteId::Nord);
         assert_eq!(Palette::resolve("catppuccin").id, PaletteId::Catppuccin);
+    }
+
+    #[test]
+    fn detects_daypress_theme_override_and_config_theme() {
+        let dir = std::env::temp_dir().join(format!("gantry-dp-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state/daypress");
+        let cfg_dir = dir.join("cfg/daypress");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        std::fs::write(cfg_dir.join("config.toml"), "theme = \"gruvbox\"\n").unwrap();
+        std::fs::write(state_dir.join("state.json"), r#"{"theme_override": null}"#).unwrap();
+        assert_eq!(
+            detect_daypress_palette_in(&dir.join("state"), &dir.join("cfg")),
+            Some(PaletteId::Gruvbox)
+        );
+
+        std::fs::write(
+            state_dir.join("state.json"),
+            r#"{"theme_override": "warm-paper"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_daypress_palette_in(&dir.join("state"), &dir.join("cfg")),
+            Some(PaletteId::Paper)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
