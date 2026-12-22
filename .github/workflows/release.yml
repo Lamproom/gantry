@@ -27,13 +27,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Libraries
         timeout-minutes: 15
-        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.3
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.4
       - name: Test
         run: cargo test --workspace --locked
 
   release:
     needs: check
-    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.3
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.4
     permissions:
       contents: write
     with:

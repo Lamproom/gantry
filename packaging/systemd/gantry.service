@@ -2,10 +2,12 @@
 Description=Gantry GTK4 layer-shell bar for Lamproom
 PartOf=graphical-session.target
 After=graphical-session.target
+Requisite=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/gantry run
+ExecStart=/usr/bin/gantry-bar
+ExecReload=/usr/bin/gantry reload
 Restart=on-failure
 RestartSec=2
 
