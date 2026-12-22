@@ -132,7 +132,6 @@ impl WorkspaceView {
         self.area.clone().upcast()
     }
 
-    #[allow(dead_code)]
     pub fn update(
         &self,
         style: WorkspaceStyle,

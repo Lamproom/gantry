@@ -1,6 +1,7 @@
 //! Waybar JSON lamp protocol parser plus optional Gantry micro-instrument fields.
 
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 /// Waybar accepts `class` as either a single space-separated string or a string array.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -132,15 +133,214 @@ impl LampFrame {
         self.text.is_empty() && self.tooltip.is_empty() && self.classes().is_empty()
     }
 
+    /// Splits Waybar's `\0icon\x1f<path>\n<text>` prefix emitted by `tannoy bar`
+    /// (also accepting literal escaped `\0icon\1f...\n` forms).
+    pub fn split_icon_and_text(&self) -> (Option<PathBuf>, String) {
+        let raw = self.text.as_str();
+        if let Some(rest) = raw
+            .strip_prefix("\0icon\x1f")
+            .and_then(|s| s.split_once('\n'))
+        {
+            return (
+                (!rest.0.is_empty()).then(|| PathBuf::from(rest.0)),
+                rest.1.to_owned(),
+            );
+        }
+        if let Some(rest) = raw
+            .strip_prefix("\\0icon\\1f")
+            .and_then(|s| s.split_once("\\n"))
+        {
+            return (
+                (!rest.0.is_empty()).then(|| PathBuf::from(rest.0)),
+                rest.1.to_owned(),
+            );
+        }
+        if let Some(rest) = raw
+            .strip_prefix("\\0icon\\1f")
+            .and_then(|s| s.split_once('\n'))
+        {
+            return (
+                (!rest.0.is_empty()).then(|| PathBuf::from(rest.0)),
+                rest.1.to_owned(),
+            );
+        }
+        (None, raw.to_owned())
+    }
+
+    /// Strips Pango markup tags and decodes common XML entities for plain-text fallback.
+    pub fn strip_pango(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut in_tag = false;
+        for ch in input.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        out.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+    }
+
     /// Returns a clamped display label honoring `max_length` at a Unicode scalar boundary.
     pub fn display_text(&self, max_length: Option<usize>) -> String {
+        let (_, body) = self.split_icon_and_text();
+        let plain = Self::strip_pango(&body);
         match max_length {
-            Some(max) if max > 1 && self.text.chars().count() > max => {
-                let mut out: String = self.text.chars().take(max - 1).collect();
+            Some(max) if max > 1 && plain.chars().count() > max => {
+                let mut out: String = plain.chars().take(max - 1).collect();
                 out.push('…');
                 out
             }
-            _ => self.text.clone(),
+            _ => plain,
+        }
+    }
+
+    /// Returns normalized progress (`0.0..=1.0`) from `progress`, `progress-NN` CSS class,
+    /// or `percentage`.
+    pub fn inferred_progress(&self) -> Option<f64> {
+        if let Some(p) = self.progress {
+            return Some(p.clamp(0.0, 1.0));
+        }
+        for cls in self.classes() {
+            if let Some(n) = cls.strip_prefix("progress-")
+                && let Ok(v) = n.parse::<f64>()
+            {
+                return Some((v / 100.0).clamp(0.0, 1.0));
+            }
+        }
+        self.percentage.map(|p| (p / 100.0).clamp(0.0, 1.0))
+    }
+
+    /// Returns `[cpu, mem, gpu]` ratios (`0.0..=1.0`) for Roundhouse from `rings` or tooltip.
+    pub fn inferred_roundhouse_rings(&self) -> Option<[f64; 3]> {
+        if self.rings.len() >= 3 {
+            return Some([
+                self.rings[0].clamp(0.0, 1.0),
+                self.rings[1].clamp(0.0, 1.0),
+                self.rings[2].clamp(0.0, 1.0),
+            ]);
+        }
+        let mut cpu = None;
+        let mut mem = None;
+        let mut gpu = None;
+        for line in self.tooltip.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("CPU ") {
+                cpu = parse_leading_pct(rest);
+            } else if let Some(rest) = t.strip_prefix("Memory ") {
+                if let Some((used_s, total_s)) = rest.split_once('/') {
+                    let used = parse_leading_f64(used_s);
+                    let total = parse_leading_f64(total_s);
+                    if let (Some(u), Some(tot)) = (used, total)
+                        && tot > 0.0
+                    {
+                        mem = Some((u / tot).clamp(0.0, 1.0));
+                    }
+                }
+            } else if (t.contains("RTX") || t.starts_with("GPU "))
+                && let Some(pct) = t.split_whitespace().find_map(parse_exact_pct)
+            {
+                gpu = Some(pct);
+            }
+        }
+        if cpu.is_some() || mem.is_some() || gpu.is_some() {
+            Some([cpu.unwrap_or(0.15), mem.unwrap_or(0.3), gpu.unwrap_or(0.1)])
+        } else {
+            None
+        }
+    }
+
+    /// Returns Tender fuel tanks from explicit `tanks` or parsed from Tender's tooltip.
+    pub fn inferred_tender_tanks(&self) -> Vec<Tank> {
+        if !self.tanks.is_empty() {
+            return self.tanks.clone();
+        }
+        let mut out = Vec::new();
+        let mut ag = None;
+        let mut el = None;
+        let mut su = None;
+        let mut me = None;
+        for line in self.tooltip.lines() {
+            let t = line.trim();
+            if t.starts_with("Antigravity")
+                && let Some(ratio) = parse_ratio_after(t, ":")
+            {
+                ag = Some(ratio);
+            } else if t.starts_with("ElevenLabs:")
+                && let Some(ratio) = parse_ratio_after(t, ":")
+            {
+                el = Some(ratio);
+            } else if t.starts_with("Suno:")
+                && let Some(ratio) = parse_ratio_after(t, ":")
+            {
+                su = Some(ratio);
+            } else if t.starts_with("Meshy:")
+                && let Some(ratio) = parse_ratio_after(t, ":")
+            {
+                me = Some(ratio);
+            }
+        }
+        for (lbl, v) in [("AG", ag), ("EL", el), ("SU", su), ("ME", me)] {
+            if let Some(fill) = v {
+                out.push(Tank {
+                    label: lbl.into(),
+                    fill: fill.clamp(0.0, 1.0),
+                    status: (fill < 0.05).then(|| "out".into()),
+                });
+            }
+        }
+        out
+    }
+
+    /// Returns Points volume (`0.0..=1.0`) from `vol`, `percentage`, or trailing number in `text`.
+    pub fn inferred_points_vol(&self) -> Option<f64> {
+        if let Some(v) = self.vol {
+            return Some(v.clamp(0.0, 1.0));
+        }
+        if let Some(p) = self.percentage {
+            return Some((p / 100.0).clamp(0.0, 1.0));
+        }
+        self.text
+            .split_whitespace()
+            .rev()
+            .find_map(|tok| tok.trim_end_matches('%').parse::<f64>().ok())
+            .map(|n| (n / 100.0).clamp(0.0, 1.0))
+    }
+
+    /// Returns Coupler battery (`0.0..=1.0`) from `bat`, `percentage`, or `NN%` in `text`.
+    pub fn inferred_coupler_bat(&self) -> Option<f64> {
+        if let Some(b) = self.bat {
+            return Some(b.clamp(0.0, 1.0));
+        }
+        if let Some(p) = self.percentage {
+            return Some((p / 100.0).clamp(0.0, 1.0));
+        }
+        self.text.split_whitespace().find_map(parse_exact_pct)
+    }
+
+    /// Returns true if Coupler key lights appear on.
+    pub fn inferred_coupler_lights_on(&self) -> bool {
+        if self.kelvin.is_some() {
+            return true;
+        }
+        let low = self.tooltip.to_ascii_lowercase();
+        low.contains("key lights on") || low.contains("lights: on")
+    }
+
+    /// Extracts a numeric badge suffix from `text` (e.g. `"● 8"` -> `Some("8")`).
+    pub fn inferred_count_badge(&self) -> Option<String> {
+        let (_, body) = self.split_icon_and_text();
+        let plain = Self::strip_pango(&body);
+        let tok = plain.split_whitespace().last()?;
+        if tok.chars().all(|c| c.is_ascii_digit()) && !tok.is_empty() {
+            Some(tok.to_owned())
+        } else {
+            None
         }
     }
 
@@ -219,6 +419,42 @@ pub enum LampTone {
     Orange,
     Red,
     Purple,
+}
+
+fn parse_leading_f64(s: &str) -> Option<f64> {
+    let tok = s
+        .trim()
+        .trim_start_matches('~')
+        .trim_start_matches('$')
+        .split_whitespace()
+        .next()?;
+    let clean: String = tok
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        clean.parse::<f64>().ok()
+    }
+}
+
+fn parse_exact_pct(tok: &str) -> Option<f64> {
+    let num = tok.trim().strip_suffix('%')?;
+    let v = num.parse::<f64>().ok()?;
+    Some((v / 100.0).clamp(0.0, 1.0))
+}
+
+fn parse_leading_pct(s: &str) -> Option<f64> {
+    s.split_whitespace().find_map(parse_exact_pct)
+}
+
+fn parse_ratio_after(line: &str, sep: &str) -> Option<f64> {
+    let after = line.split_once(sep)?.1;
+    let (left, right) = after.split_once('/')?;
+    let num = left.split_whitespace().rev().find_map(parse_leading_f64)?;
+    let den = right.split_whitespace().find_map(parse_leading_f64)?;
+    (den > 0.0).then(|| (num / den).clamp(0.0, 1.0))
 }
 
 impl LampTone {
@@ -311,5 +547,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(f2.tone(), LampTone::Dim);
+    }
+
+    #[test]
+    fn parses_live_lamproom_frames_and_inferred_metrics() {
+        let tannoy = LampFrame::parse_line(
+            r#"{"text":"\\0icon\\1f/tmp/art.png\\nTheo - T3","class":["paused","with-art","progress-66"]}"#,
+        )
+        .unwrap();
+        let (icon, body) = tannoy.split_icon_and_text();
+        assert_eq!(icon, Some(PathBuf::from("/tmp/art.png")));
+        assert_eq!(body, "Theo - T3");
+        assert_eq!(tannoy.inferred_progress(), Some(0.66));
+
+        let rh = LampFrame {
+            tooltip: "All calm\nCPU 13% · 70 / 95°C\nMemory 18 G / 60 G\nRTX 3080 33% · 58 / 95°C"
+                .into(),
+            ..Default::default()
+        };
+        let rings = rh.inferred_roundhouse_rings().unwrap();
+        assert!((rings[0] - 0.13).abs() < 0.001);
+        assert!((rings[1] - 0.30).abs() < 0.001);
+        assert!((rings[2] - 0.33).abs() < 0.001);
+
+        let tender = LampFrame {
+            tooltip: "Antigravity 5h (NB2): ~92 / ~107 left\nElevenLabs: 23 / 121,146\nSuno: 8,720 / 10,000\nMeshy: 25 / 3,000".into(),
+            ..Default::default()
+        };
+        let tanks = tender.inferred_tender_tanks();
+        assert_eq!(tanks.len(), 4);
+        assert!((tanks[2].fill - 0.872).abs() < 0.001);
+
+        assert_eq!(
+            LampFrame::strip_pango("Nate PTO  <span color='#B48EAD'>Mon Dec 21</span>"),
+            "Nate PTO  Mon Dec 21"
+        );
+        let waybill = LampFrame {
+            text: "● 8".into(),
+            ..Default::default()
+        };
+        assert_eq!(waybill.inferred_count_badge().as_deref(), Some("8"));
     }
 }

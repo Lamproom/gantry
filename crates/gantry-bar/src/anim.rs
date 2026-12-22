@@ -55,7 +55,6 @@ pub struct AnimClock {
     armed: Rc<Cell<bool>>,
 }
 
-#[allow(dead_code)]
 impl AnimClock {
     pub fn new() -> Self {
         Self::default()

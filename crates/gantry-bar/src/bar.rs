@@ -3,6 +3,7 @@
 
 use crate::anim::AnimClock;
 use crate::hypr_ipc;
+use crate::lamp_view::{LampWidget, lamp_needs_pulse};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
 use gantry::runner::{LampEvent, Supervisor, run_action};
@@ -10,7 +11,7 @@ use gantry_core::anchor::{WidgetRect, build_anchor};
 use gantry_core::config::{BarForm, BarPosition, Config, LampConfig, LampStyle, WorkspaceStyle};
 use gantry_core::discover::effective_lamps;
 use gantry_core::ipc::{Command as IpcCommand, Reply, StatusSnapshot, socket_path};
-use gantry_core::protocol::{ClassField, LampFrame, LampTone};
+use gantry_core::protocol::{ClassField, DayStrip, LampFrame, LampTone, Tank};
 use gantry_core::theme::Palette;
 use gantry_core::workspace::{
     ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title,
@@ -55,6 +56,10 @@ struct SurfaceSlot {
     anim: AnimClock,
     prev_x: HashMap<String, f64>,
     pill_widgets: HashMap<String, gtk::Widget>,
+    lamp_widgets: HashMap<String, LampWidget>,
+    ws_view: Option<WorkspaceView>,
+    window_label: Option<gtk::Label>,
+    structure_key: String,
 }
 
 struct BarState {
@@ -211,23 +216,25 @@ fn tone_severity(tone: LampTone) -> u8 {
 fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
     match msg {
         Msg::Lamp(ev) => {
-            let escalated = {
+            let (id, escalated) = {
                 let mut st = state.borrow_mut();
                 let next_tone = ev.frame.tone();
                 let prev = st.prev_tones.insert(ev.id.clone(), next_tone);
                 let up = prev.is_some_and(|p| {
                     tone_severity(next_tone) > tone_severity(p) && tone_severity(next_tone) >= 3
                 });
-                st.frames.insert(ev.id.clone(), ev.frame);
-                if up { Some(ev.id) } else { None }
+                let id = ev.id.clone();
+                st.frames.insert(ev.id, ev.frame);
+                (id, up)
             };
-            if let Some(id) = escalated {
+            update_pulse_flag(state);
+            if escalated {
                 let st = state.borrow();
                 for s in &st.surfaces {
                     s.anim.trigger_nudge(&id);
                 }
             }
-            rerender_all(state);
+            update_or_rerender(state);
         }
         Msg::Hypr(snap) => {
             {
@@ -237,7 +244,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                 }
                 st.hypr = snap;
             }
-            rerender_all(state);
+            update_or_rerender(state);
         }
         Msg::ReloadConfig => {
             apply_reload(state);
@@ -421,6 +428,10 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
             anim,
             prev_x: HashMap::new(),
             pill_widgets: HashMap::new(),
+            lamp_widgets: HashMap::new(),
+            ws_view: None,
+            window_label: None,
+            structure_key: String::new(),
         });
     }
 
@@ -428,7 +439,81 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
     rerender_all(state);
 }
 
+fn update_pulse_flag(state: &Rc<RefCell<BarState>>) {
+    let st = state.borrow();
+    let any_pulse = st.frames.iter().any(|(id, f)| lamp_needs_pulse(id, f));
+    for s in &st.surfaces {
+        s.anim.set_active_pulse(any_pulse);
+    }
+}
+
+fn surface_structure_key(
+    cfg: &Config,
+    lamps_cfg: &BTreeMap<String, LampConfig>,
+    frames: &HashMap<String, LampFrame>,
+    hypr: &WorkspaceSnapshot,
+    mon_name: &str,
+    quiet_open: bool,
+) -> String {
+    let mut parts = vec![
+        format!("q={quiet_open}"),
+        format!("w={}", active_window_class_title(hypr, mon_name).is_some()),
+        format!("ws={:?}", cfg.workspaces.style),
+        format!("ls={:?}", cfg.lamps.style),
+        format!("t={}", cfg.theme),
+    ];
+    for (id, lcfg) in lamps_cfg {
+        let f = frames.get(id);
+        let hidden = f.is_some_and(LampFrame::is_hidden);
+        let quiet = lcfg.quiet_in.is_some() && f.is_none_or(|x| x.is_quiet(&lcfg.quiet_classes));
+        parts.push(format!("{id}:{hidden}:{quiet}"));
+    }
+    parts.join("|")
+}
+
+/// Updates existing widgets in-place when structural layout has not changed,
+/// avoiding GTK widget churn on every lamp tick or workspace event.
+fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
+    let needs_rebuild = {
+        let st = state.borrow();
+        let palette = Palette::resolve(&st.cfg.theme);
+        let overlays = build_ws_overlays(&st.frames);
+        let mut rebuild = false;
+        for s in &st.surfaces {
+            let key = surface_structure_key(
+                &st.cfg,
+                &st.lamps_cfg,
+                &st.frames,
+                &st.hypr,
+                &s.monitor_name,
+                st.quiet_open,
+            );
+            if key != s.structure_key {
+                rebuild = true;
+                continue;
+            }
+            for (id, lw) in &s.lamp_widgets {
+                lw.update(st.frames.get(id).cloned(), &palette, st.cfg.lamps.style);
+            }
+            if let Some(ws) = &s.ws_view {
+                ws.update(st.cfg.workspaces.style, &palette, &st.hypr, &overlays);
+            }
+            if let Some(lbl) = &s.window_label
+                && let Some((cls, title)) = active_window_class_title(&st.hypr, &s.monitor_name)
+            {
+                let rewritten = rewrite_window_title(&cls, &title);
+                lbl.set_text(&clamp_chars(&rewritten, 52));
+            }
+        }
+        rebuild
+    };
+    if needs_rebuild {
+        rerender_all(state);
+    }
+}
+
 fn rerender_all(state: &Rc<RefCell<BarState>>) {
+    update_pulse_flag(state);
     let st = state.borrow();
     let cfg = st.cfg.clone();
     let lamps_cfg = st.lamps_cfg.clone();
@@ -458,10 +543,13 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
         .collect();
     drop(st);
 
-    let mut next_maps = Vec::with_capacity(surfaces.len());
+    let mut next_data = Vec::with_capacity(surfaces.len());
     for (mon_name, mon_size, reserved, window, root_box, anim, prev_x) in surfaces {
         anim.clear_targets();
         let mut pill_widgets = HashMap::new();
+        let mut lamp_widgets = HashMap::new();
+        let mut ws_view = None;
+        let mut window_label = None;
         let start = build_side(
             state,
             &cfg,
@@ -476,6 +564,9 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &window,
             &anim,
             &mut pill_widgets,
+            &mut lamp_widgets,
+            &mut ws_view,
+            &mut window_label,
         );
         let center = if cfg.layout.center.is_empty() {
             None
@@ -494,6 +585,9 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
                 &window,
                 &anim,
                 &mut pill_widgets,
+                &mut lamp_widgets,
+                &mut ws_view,
+                &mut window_label,
             ))
         };
         let end = build_side(
@@ -510,21 +604,39 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &window,
             &anim,
             &mut pill_widgets,
+            &mut lamp_widgets,
+            &mut ws_view,
+            &mut window_label,
         );
         root_box.set_start_widget(Some(&start));
         root_box.set_center_widget(center.as_ref());
         root_box.set_end_widget(Some(&end));
+        for lw in lamp_widgets.values() {
+            lw.re_register_anim();
+        }
         for (id, w) in &pill_widgets {
             if let (Some(&old_x), Some(b)) = (prev_x.get(id), w.compute_bounds(&window)) {
                 anim.trigger_flip(id, old_x - b.x() as f64);
             }
         }
-        next_maps.push((prev_x, pill_widgets));
+        let key = surface_structure_key(&cfg, &lamps_cfg, &frames, &hypr, &mon_name, quiet_open);
+        next_data.push((
+            prev_x,
+            pill_widgets,
+            lamp_widgets,
+            ws_view,
+            window_label,
+            key,
+        ));
     }
     let mut st = state.borrow_mut();
-    for (slot, (px, pw)) in st.surfaces.iter_mut().zip(next_maps) {
+    for (slot, (px, pw, lw, wv, wl, key)) in st.surfaces.iter_mut().zip(next_data) {
         slot.prev_x = px;
         slot.pill_widgets = pw;
+        slot.lamp_widgets = lw;
+        slot.ws_view = wv;
+        slot.window_label = wl;
+        slot.structure_key = key;
     }
 }
 
@@ -543,6 +655,9 @@ fn build_side(
     window: &gtk::ApplicationWindow,
     anim: &AnimClock,
     pill_widgets: &mut HashMap<String, gtk::Widget>,
+    lamp_widgets: &mut HashMap<String, LampWidget>,
+    ws_view_slot: &mut Option<WorkspaceView>,
+    window_label_slot: &mut Option<gtk::Label>,
 ) -> gtk::Box {
     let side = gtk::Box::new(gtk::Orientation::Horizontal, cfg.spacing);
     side.set_valign(gtk::Align::Center);
@@ -568,9 +683,11 @@ fn build_side(
                 let frame = frames.get(member);
                 let is_quiet_slot = lcfg.quiet_in.as_deref() == Some(group_name)
                     && frame.is_none_or(|f| f.is_quiet(&lcfg.quiet_classes));
-                let w = build_lamp_widget(
-                    member, lcfg, frame, cfg, mon_name, mon_size, reserved, window,
+                let lw = build_lamp_widget(
+                    member, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
                 );
+                let w = lw.widget();
+                lamp_widgets.insert(member.clone(), lw);
                 if is_quiet_slot {
                     quiet_widgets.push(w);
                 } else {
@@ -633,6 +750,7 @@ fn build_side(
                 let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 pill.add_css_class("gantry-pill");
                 pill.append(&view.widget());
+                *ws_view_slot = Some(view);
                 pill_widgets.insert("workspaces".into(), pill.clone().upcast());
                 side.append(&pill);
             }
@@ -645,6 +763,7 @@ fn build_side(
                         let lbl = gtk::Label::new(Some(&clamp_chars(&rewritten, 52)));
                         lbl.add_css_class("gantry-window");
                         pill.append(&lbl);
+                        *window_label_slot = Some(lbl);
                         side.append(&pill);
                     }
                 }
@@ -669,8 +788,11 @@ fn build_side(
                 }
                 let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
                 pill.add_css_class("gantry-pill");
-                let w =
-                    build_lamp_widget(id, lcfg, frame, cfg, mon_name, mon_size, reserved, window);
+                let lw = build_lamp_widget(
+                    id, lcfg, frame, cfg, mon_name, mon_size, reserved, window, anim,
+                );
+                let w = lw.widget();
+                lamp_widgets.insert(id.to_owned(), lw);
                 let nudge = anim.nudge_offset(id);
                 if nudge.abs() > 0.05 {
                     w.set_margin_top(nudge.round() as i32);
@@ -758,27 +880,22 @@ fn build_lamp_widget(
     mon_size: (f64, f64),
     reserved: [f64; 4],
     window: &gtk::ApplicationWindow,
-) -> gtk::Widget {
-    let text = match frame {
-        Some(f) if !f.text.is_empty() => f.display_text(lcfg.max_length),
-        _ => lcfg.icon.clone().unwrap_or_else(|| id.to_owned()),
-    };
-    let btn = gtk::Button::with_label(&text);
-    btn.add_css_class("gantry-mod");
-    if let Some(f) = frame {
-        btn.add_css_class(f.tone().css_class());
-        if !f.tooltip.is_empty() {
-            btn.set_tooltip_text(Some(&f.tooltip));
-        }
-    } else if let Some(tt) = &lcfg.tooltip {
-        btn.set_tooltip_text(Some(tt));
-    } else {
-        btn.set_tooltip_text(Some(id));
-    }
+    anim: &AnimClock,
+) -> LampWidget {
+    let palette = Palette::resolve(&cfg.theme);
+    let lw = LampWidget::new(
+        id.to_owned(),
+        lcfg.clone(),
+        frame.cloned(),
+        palette,
+        cfg.lamps.style,
+        anim.clone(),
+    );
+    let btn = lw.button().clone();
 
     let make_anchor = {
         let win = window.clone();
-        let w = btn.clone();
+        let w = lw.widget();
         let mname = mon_name.to_owned();
         let pos = cfg.position;
         let inset = cfg.edge_margin();
@@ -851,7 +968,7 @@ fn build_lamp_widget(
         btn.add_controller(scroll);
     }
 
-    btn.upcast()
+    lw
 }
 
 fn clamp_chars(s: &str, max: usize) -> String {
@@ -945,6 +1062,9 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     let reserved = [0.0, 0.0, 0.0, (cfg.height + 12) as f64];
     let shoot_anim = AnimClock::new();
     let mut shoot_widgets = HashMap::new();
+    let mut shoot_lamps = HashMap::new();
+    let mut shoot_ws = None;
+    let mut shoot_wl = None;
     let start = build_side(
         state,
         &cfg,
@@ -959,6 +1079,9 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &window,
         &shoot_anim,
         &mut shoot_widgets,
+        &mut shoot_lamps,
+        &mut shoot_ws,
+        &mut shoot_wl,
     );
     let end = build_side(
         state,
@@ -974,6 +1097,9 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &window,
         &shoot_anim,
         &mut shoot_widgets,
+        &mut shoot_lamps,
+        &mut shoot_ws,
+        &mut shoot_wl,
     );
     root.set_start_widget(Some(&start));
     root.set_end_widget(Some(&end));
@@ -1028,26 +1154,109 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     let mut m = HashMap::new();
     m.insert(
         "tannoy".into(),
-        mk("Marlow Fen - Paper Lanterns", "playing", "Spotify"),
+        LampFrame {
+            text: "Marlow Fen - Paper Lanterns".into(),
+            class: ClassField::One("playing progress-66".into()),
+            tooltip: "Spotify".into(),
+            progress: Some(0.66),
+            ..Default::default()
+        },
     );
     m.insert(
         "roundhouse".into(),
-        mk("●", "calm", "FROSTYARCH calm · 54/95 C"),
+        LampFrame {
+            text: "●".into(),
+            class: ClassField::One("calm".into()),
+            tooltip: "FROSTYARCH calm · 54/95 C".into(),
+            rings: vec![0.28, 0.44, 0.36],
+            ..Default::default()
+        },
     );
     m.insert(
         "switchyard".into(),
-        mk("◆", "building", "dxt: skill-clips (rime)"),
+        LampFrame {
+            text: "◆".into(),
+            class: ClassField::One("building".into()),
+            tooltip: "dxt: skill-clips (rime)".into(),
+            aspect: Some("amber".into()),
+            steps: vec![0.9, 0.65, 0.4],
+            ..Default::default()
+        },
     );
     m.insert("waybill".into(), mk("▤ 1", "needs-you", "1 open decision"));
-    m.insert("broker".into(), mk("◈", "held", "2 active grants"));
+    m.insert(
+        "broker".into(),
+        LampFrame {
+            text: "◈".into(),
+            class: ClassField::One("held".into()),
+            tooltip: "2 active grants".into(),
+            grants: vec![0.72],
+            ..Default::default()
+        },
+    );
     m.insert("tablet".into(), mk("◇", "held", "VPN probe ok"));
-    m.insert("logbook".into(), mk("◉", "off", "mic closed"));
-    m.insert("tender".into(), mk("✦", "api-active", "$14/$100 Prepay"));
+    m.insert(
+        "logbook".into(),
+        LampFrame {
+            text: "◉".into(),
+            class: ClassField::One("mic".into()),
+            tooltip: "Mic open in Zoom".into(),
+            levels: vec![0.3, 0.7, 0.5, 0.8, 0.4],
+            ..Default::default()
+        },
+    );
+    m.insert(
+        "tender".into(),
+        LampFrame {
+            text: "✦".into(),
+            class: ClassField::One("api-active".into()),
+            tooltip: "$14/$100 Prepay".into(),
+            tanks: vec![
+                Tank {
+                    label: "AG".into(),
+                    fill: 0.86,
+                    status: None,
+                },
+                Tank {
+                    label: "EL".into(),
+                    fill: 0.04,
+                    status: Some("out".into()),
+                },
+                Tank {
+                    label: "SU".into(),
+                    fill: 0.87,
+                    status: None,
+                },
+                Tank {
+                    label: "ME".into(),
+                    fill: 0.22,
+                    status: None,
+                },
+            ],
+            ..Default::default()
+        },
+    );
     m.insert(
         "points".into(),
-        mk("◁ 42", "frost", "Desk speakers 42%\nMuted workspaces: 10"),
+        LampFrame {
+            text: "◁ Desk 50".into(),
+            class: ClassField::One("frost".into()),
+            tooltip: "Desk speakers 50%\nMuted workspaces: 10".into(),
+            vol: Some(0.50),
+            ..Default::default()
+        },
     );
-    m.insert("coupler".into(), mk("▫ 85%", "quiet", "Mouse 85%"));
+    m.insert(
+        "coupler".into(),
+        LampFrame {
+            text: "▫ 85%".into(),
+            class: ClassField::One("quiet".into()),
+            tooltip: "MX Master 3S 85%\nKey lights on".into(),
+            bat: Some(0.85),
+            kelvin: Some(4200),
+            ..Default::default()
+        },
+    );
     m.insert("telegraph".into(), mk("◔ 2", "frost", "2 unread"));
     m.insert("lineside".into(), mk("▣ 3", "quiet", "3 shots today"));
     m.insert("layover".into(), mk("☾", "armed", "armed"));
@@ -1055,7 +1264,18 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     m.insert("concourse".into(), mk("▤", "recording", "clipboard active"));
     m.insert(
         "timetable".into(),
-        mk("19:16  Standup 7m", "soon", "Next meeting in 7m"),
+        LampFrame {
+            text: "<span color='#B48EAD'>19:16</span>  Standup 7m".into(),
+            class: ClassField::One("soon".into()),
+            tooltip: "Next meeting in 7m".into(),
+            strip: Some(DayStrip {
+                now: 0.56,
+                events: vec![[0.12, 0.22], [0.34, 0.44], [0.78, 0.86]],
+                next: Some([0.60, 0.72]),
+                focus: None,
+            }),
+            ..Default::default()
+        },
     );
     m
 }

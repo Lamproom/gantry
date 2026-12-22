@@ -1,6 +1,7 @@
 mod anim;
 mod bar;
 mod hypr_ipc;
+mod lamp_view;
 mod workspace_view;
 
 use bar::BarOptions;
