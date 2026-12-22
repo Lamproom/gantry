@@ -324,7 +324,7 @@ pub fn lamps_from_discovered(found: &[DiscoveredApp]) -> BTreeMap<String, LampCo
         map.insert(
             "launcher".into(),
             LampConfig {
-                icon: Some("⌕".into()),
+                icon: Some("\u{f002}".into()),
                 on_click: Some("concourse toggle".into()),
                 tooltip: Some("Apps, tasks, files, windows (Super+D)".into()),
                 ..Default::default()
@@ -333,9 +333,10 @@ pub fn lamps_from_discovered(found: &[DiscoveredApp]) -> BTreeMap<String, LampCo
         map.insert(
             "power".into(),
             LampConfig {
-                icon: Some("⏻".into()),
+                icon: Some("\u{f011}".into()),
                 on_click: Some("concourse toggle power".into()),
                 tooltip: Some("Power menu".into()),
+                quiet_in: Some("desk".into()),
                 ..Default::default()
             },
         );

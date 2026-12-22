@@ -344,6 +344,35 @@ impl LampFrame {
         }
     }
 
+    /// Lamp-aware semantic tone overriding generic defaults for Tannoy and Timetable.
+    pub fn tone_for(&self, id: &str) -> LampTone {
+        match id {
+            "tannoy" => {
+                if self.has_class("playing") {
+                    LampTone::Yellow
+                } else if self.has_class("paused") || self.has_class("stopped") {
+                    LampTone::Dim
+                } else {
+                    self.tone()
+                }
+            }
+            "timetable" => {
+                if self.has_class("now") {
+                    LampTone::Red
+                } else if self.has_class("soon") {
+                    LampTone::Yellow
+                } else if self.has_class("next") {
+                    LampTone::Frost
+                } else if self.has_class("away") {
+                    LampTone::Green
+                } else {
+                    self.tone()
+                }
+            }
+            _ => self.tone(),
+        }
+    }
+
     /// Primary semantic tone derived from Lamproom CSS class conventions.
     pub fn tone(&self) -> LampTone {
         let cls = self.classes();
@@ -547,6 +576,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(f2.tone(), LampTone::Dim);
+        assert_eq!(f2.tone_for("timetable"), LampTone::Green);
+
+        let playing = LampFrame {
+            class: ClassField::One("playing progress-50".into()),
+            ..Default::default()
+        };
+        assert_eq!(playing.tone_for("tannoy"), LampTone::Yellow);
+        let paused = LampFrame {
+            class: ClassField::One("paused progress-50".into()),
+            ..Default::default()
+        };
+        assert_eq!(paused.tone_for("tannoy"), LampTone::Dim);
     }
 
     #[test]

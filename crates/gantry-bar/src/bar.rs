@@ -246,7 +246,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
         Msg::Lamp(ev) => {
             let (id, escalated) = {
                 let mut st = state.borrow_mut();
-                let next_tone = ev.frame.tone();
+                let next_tone = ev.frame.tone_for(&ev.id);
                 let prev = st.prev_tones.insert(ev.id.clone(), next_tone);
                 let up = prev.is_some_and(|p| {
                     tone_severity(next_tone) > tone_severity(p) && tone_severity(next_tone) >= 3
@@ -870,9 +870,11 @@ fn build_side(
                 revealer.set_child(Some(&drawer_box));
                 revealer.set_reveal_child(quiet_open);
 
-                let handle = gtk::Button::with_label(if quiet_open { ">" } else { "<" });
+                let handle =
+                    gtk::Button::with_label(if quiet_open { "\u{f054}" } else { "\u{f053}" });
                 handle.add_css_class("gantry-mod");
                 handle.add_css_class("gantry-quiet-handle");
+                handle.add_css_class("gantry-icon");
                 handle.set_tooltip_text(Some("Quiet lamps"));
                 let st_click = Rc::clone(state);
                 let rev_click = revealer.clone();
@@ -884,7 +886,7 @@ fn build_side(
                         st.quiet_open
                     };
                     rev_click.set_reveal_child(next_open);
-                    btn_click.set_label(if next_open { ">" } else { "<" });
+                    btn_click.set_label(if next_open { "\u{f054}" } else { "\u{f053}" });
                 });
                 pill.append(&handle);
                 pill.append(&revealer);

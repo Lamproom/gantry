@@ -123,7 +123,10 @@ fn rebuild_peek_contents(pop: &gtk::Popover, data: &PeekData) {
 
     // Header: lamp title + semantic status dot.
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let tone = data.frame.as_ref().map_or(LampTone::Dim, LampFrame::tone);
+    let tone = data
+        .frame
+        .as_ref()
+        .map_or(LampTone::Dim, |f| f.tone_for(&data.id));
     let dot = gtk::Label::new(Some("●"));
     dot.add_css_class(tone.css_class());
     let title = gtk::Label::new(Some(&capitalize(&data.id)));
