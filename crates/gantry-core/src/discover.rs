@@ -82,7 +82,7 @@ pub const LAMPROOM_CATALOG: &[LamproomSpec] = &[
         id: "broker",
         binary: "broker",
         group: "lamps",
-        fallback_icon: "⚿",
+        fallback_icon: "◈",
         on_click: "broker board",
         on_click_right: Some("broker board --tab asks"),
         on_click_middle: Some("broker revoke --all"),
