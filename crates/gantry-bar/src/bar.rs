@@ -962,8 +962,15 @@ fn build_side(
                 }
             }
             "tray" => {
-                if let Some(handle) = tray_handle
-                    && let Some(pill) = build_tray_pill(tray_snap, &cfg.tray, handle, cfg.position)
+                let show_tray = cfg
+                    .monitors
+                    .get(mon_name)
+                    .and_then(|m| m.show_tray)
+                    .unwrap_or(true);
+                if show_tray
+                    && let Some(handle) = tray_handle
+                    && let Some(pill) =
+                        build_tray_pill(tray_snap, &cfg.tray, handle, cfg.position, cfg.height)
                 {
                     pill_widgets.insert("tray".into(), pill.clone().upcast());
                     side.append(&pill);

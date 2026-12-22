@@ -30,6 +30,7 @@ pub struct RgbaIcon {
 pub struct TrayItem {
     pub key: String,
     pub bus: String,
+    pub unique_owner: String,
     pub path: String,
     pub id: String,
     pub title: String,
@@ -57,6 +58,10 @@ pub struct MenuEntry {
 pub struct TraySnapshot {
     pub items: Vec<TrayItem>,
     pub steam_running: bool,
+}
+
+pub fn matches_bus_name(item: &TrayItem, name: &str) -> bool {
+    item.bus == name || (!item.unique_owner.is_empty() && item.unique_owner == name)
 }
 
 /// Parses `RegisterStatusNotifierItem(service)` into `(bus_name, object_path)`.
@@ -379,6 +384,7 @@ where
             let shared = Arc::new(Mutex::new(WatcherState::default()));
             let conn = match zbus::block_on(
                 zbus::connection::Builder::session()
+                    .method_timeout(Duration::from_millis(800))
                     .serve_at(
                         WATCHER_PATH,
                         WatcherObj {
@@ -397,22 +403,114 @@ where
             *conn_slot_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(conn.clone());
 
             let flags = zbus::fdo::RequestNameFlags::DO_NOT_QUEUE
-                | zbus::fdo::RequestNameFlags::REPLACE_EXISTING;
-            let _ = zbus::block_on(conn.request_name_with_flags(WATCHER_NAME, flags));
+                | zbus::fdo::RequestNameFlags::REPLACE_EXISTING
+                | zbus::fdo::RequestNameFlags::ALLOW_REPLACEMENT;
+            let is_primary_watcher = match zbus::block_on(
+                conn.request_name_with_flags(WATCHER_NAME, flags),
+            ) {
+                Ok(
+                    zbus::fdo::RequestNameReply::PrimaryOwner
+                    | zbus::fdo::RequestNameReply::AlreadyOwner,
+                ) => true,
+                Ok(reply) => {
+                    eprintln!(
+                        "gantry-bar: StatusNotifierWatcher owned elsewhere ({reply}); joining as host"
+                    );
+                    false
+                }
+                Err(e) => {
+                    eprintln!(
+                        "gantry-bar: failed to claim StatusNotifierWatcher ({e}); joining as host"
+                    );
+                    false
+                }
+            };
             let host_name = format!("org.kde.StatusNotifierHost-{}-1", std::process::id());
             let _ = zbus::block_on(conn.request_name_with_flags(host_name.as_str(), flags));
-            shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .hosts
-                .push(host_name.clone());
-            let _ = zbus::block_on(conn.emit_signal(
-                Option::<&str>::None,
-                WATCHER_PATH,
-                WATCHER_NAME,
-                "StatusNotifierHostRegistered",
-                &(),
-            ));
+            if is_primary_watcher {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .hosts
+                    .push(host_name.clone());
+                let _ = zbus::block_on(conn.emit_signal(
+                    Option::<&str>::None,
+                    WATCHER_PATH,
+                    WATCHER_NAME,
+                    "StatusNotifierHostRegistered",
+                    &(),
+                ));
+            } else {
+                // Register as a StatusNotifierHost against the active watcher and hydrate items.
+                let _ = zbus::block_on(conn.call_method(
+                    Some(WATCHER_NAME),
+                    WATCHER_PATH,
+                    Some(WATCHER_NAME),
+                    "RegisterStatusNotifierHost",
+                    &(host_name.as_str(),),
+                ));
+                if let Ok(msg) = zbus::block_on(conn.call_method(
+                    Some(WATCHER_NAME),
+                    WATCHER_PATH,
+                    Some(PROPS_IFACE),
+                    "Get",
+                    &(WATCHER_NAME, "RegisteredStatusNotifierItems"),
+                )) && let Ok(val) = msg.body().deserialize::<OwnedVariant>()
+                    && let Variant::Array(arr) = &*val
+                {
+                    for elem in arr.iter() {
+                        if let Variant::Str(s) = elem
+                            && let Some((bus, path)) = parse_sni_service(None, s.as_str())
+                        {
+                            let _ = ev_tx.send_blocking(TrayBusEvent::Registered(bus, path));
+                        }
+                    }
+                }
+                if let Ok(rule_watcher) = MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface(WATCHER_NAME)
+                    .build()
+                    && let Ok(mut sw) =
+                        zbus::block_on(MessageStream::for_match_rule(rule_watcher, &conn, None))
+                {
+                    let tx_w = ev_tx.clone();
+                    thread::spawn(move || {
+                        loop {
+                            let next = zbus::block_on(std::future::poll_fn(|cx| {
+                                use futures_core::Stream;
+                                use std::pin::Pin;
+                                Pin::new(&mut sw).poll_next(cx)
+                            }));
+                            match next {
+                                Some(Ok(msg)) => {
+                                    let member =
+                                        msg.header().member().map(|m| m.as_str().to_owned());
+                                    if let Ok(service) = msg.body().deserialize::<String>()
+                                        && let Some((bus, path)) = parse_sni_service(None, &service)
+                                    {
+                                        let ev = match member.as_deref() {
+                                            Some("StatusNotifierItemRegistered") => {
+                                                Some(TrayBusEvent::Registered(bus, path))
+                                            }
+                                            Some("StatusNotifierItemUnregistered") => {
+                                                Some(TrayBusEvent::Unregistered(bus))
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(ev) = ev
+                                            && tx_w.send_blocking(ev).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(Err(_)) => continue,
+                                None => break,
+                            }
+                        }
+                    });
+                }
+            }
 
             // Two blocking signal-reader threads: 0 Hz idle CPU with instant wakeup.
             if let Ok(rule_owner) = MatchRule::builder()
@@ -433,15 +531,26 @@ where
                         }));
                         match next {
                             Some(Ok(msg)) => {
-                                if let Ok((_name, old_owner, new_owner)) =
+                                if let Ok((name, old_owner, new_owner)) =
                                     msg.body().deserialize::<(String, String, String)>()
                                     && !old_owner.is_empty()
                                     && new_owner.is_empty()
-                                    && tx_owner
-                                        .send_blocking(TrayBusEvent::Unregistered(old_owner))
-                                        .is_err()
                                 {
-                                    break;
+                                    let send_old = tx_owner
+                                        .send_blocking(TrayBusEvent::Unregistered(
+                                            old_owner.clone(),
+                                        ))
+                                        .is_ok();
+                                    let send_name = if name != old_owner && !name.is_empty() {
+                                        tx_owner
+                                            .send_blocking(TrayBusEvent::Unregistered(name))
+                                            .is_ok()
+                                    } else {
+                                        true
+                                    };
+                                    if !send_old || !send_name {
+                                        break;
+                                    }
                                 }
                             }
                             Some(Err(_)) => continue,
@@ -493,13 +602,15 @@ where
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .insert(key, item);
-                            let _ = zbus::block_on(conn.emit_signal(
-                                Option::<&str>::None,
-                                WATCHER_PATH,
-                                WATCHER_NAME,
-                                "StatusNotifierItemRegistered",
-                                &(format!("{bus}{path}"),),
-                            ));
+                            if is_primary_watcher {
+                                let _ = zbus::block_on(conn.emit_signal(
+                                    Option::<&str>::None,
+                                    WATCHER_PATH,
+                                    WATCHER_NAME,
+                                    "StatusNotifierItemRegistered",
+                                    &(format!("{bus}{path}"),),
+                                ));
+                            }
                             emit();
                         }
                     }
@@ -508,7 +619,7 @@ where
                             let mut map = items_bg.lock().unwrap_or_else(|e| e.into_inner());
                             let keys: Vec<String> = map
                                 .iter()
-                                .filter(|(_, it)| it.bus == bus)
+                                .filter(|(_, it)| matches_bus_name(it, &bus))
                                 .map(|(k, _)| k.clone())
                                 .collect();
                             for k in &keys {
@@ -520,13 +631,15 @@ where
                             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                             for k in &removed {
                                 st.items.remove(k);
-                                let _ = zbus::block_on(conn.emit_signal(
-                                    Option::<&str>::None,
-                                    WATCHER_PATH,
-                                    WATCHER_NAME,
-                                    "StatusNotifierItemUnregistered",
-                                    &(k.as_str(),),
-                                ));
+                                if is_primary_watcher {
+                                    let _ = zbus::block_on(conn.emit_signal(
+                                        Option::<&str>::None,
+                                        WATCHER_PATH,
+                                        WATCHER_NAME,
+                                        "StatusNotifierItemUnregistered",
+                                        &(k.as_str(),),
+                                    ));
+                                }
                             }
                             drop(st);
                             emit();
@@ -537,7 +650,7 @@ where
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .values()
-                            .filter(|it| it.bus == bus)
+                            .filter(|it| matches_bus_name(it, &bus))
                             .map(|it| (it.bus.clone(), it.path.clone()))
                             .collect();
                         let mut changed = false;
@@ -639,7 +752,24 @@ fn prop_pixmap(conn: &Connection, bus: &str, path: &str, prop: &str) -> Option<R
     best
 }
 
+fn resolve_unique_owner(conn: &Connection, bus: &str) -> String {
+    if bus.starts_with(':') {
+        return bus.to_owned();
+    }
+    zbus::block_on(conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "GetNameOwner",
+        &(bus,),
+    ))
+    .ok()
+    .and_then(|msg| msg.body().deserialize::<String>().ok())
+    .unwrap_or_else(|| bus.to_owned())
+}
+
 fn query_sni_item(conn: &Connection, bus: &str, path: &str) -> Option<TrayItem> {
+    let unique_owner = resolve_unique_owner(conn, bus);
     let id = prop_string(conn, bus, path, "Id");
     if id.is_empty() {
         return None;
@@ -676,6 +806,7 @@ fn query_sni_item(conn: &Connection, bus: &str, path: &str) -> Option<TrayItem> 
     Some(TrayItem {
         key: format!("{bus}{path}"),
         bus: bus.to_owned(),
+        unique_owner,
         path: path.to_owned(),
         id,
         title,
@@ -848,6 +979,7 @@ pub fn build_tray_pill(
     cfg: &TrayConfig,
     handle: &TrayHandle,
     position: BarPosition,
+    bar_height: i32,
 ) -> Option<gtk::Box> {
     let visible_items: Vec<&TrayItem> = snapshot
         .items
@@ -860,6 +992,7 @@ pub fn build_tray_pill(
         return None;
     }
 
+    let icon_px = (bar_height - 16).clamp(18, 22);
     let pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     pill.add_css_class("gantry-pill");
     pill.set_valign(match position {
@@ -868,8 +1001,9 @@ pub fn build_tray_pill(
     });
 
     if cfg.steam_friends && snapshot.steam_running {
-        let btn = gtk::Button::with_label("");
+        let btn = gtk::Button::with_label("\u{f1b6}");
         btn.add_css_class("gantry-mod");
+        btn.add_css_class("gantry-icon");
         btn.set_tooltip_text(Some("Steam\nLeft: toggle Friends List · Right: menu"));
         btn.connect_clicked(|_| {
             toggle_steam_friends();
@@ -888,7 +1022,7 @@ pub fn build_tray_pill(
         let btn = gtk::Button::new();
         btn.add_css_class("gantry-mod");
         btn.set_tooltip_text(Some(&item.tooltip));
-        if let Some(w) = render_tray_icon(item) {
+        if let Some(w) = render_tray_icon(item, icon_px) {
             btn.set_child(Some(&w));
         } else {
             let short: String = item.id.chars().take(1).collect();
@@ -934,7 +1068,25 @@ pub fn build_tray_pill(
     Some(pill)
 }
 
-fn render_tray_icon(item: &TrayItem) -> Option<gtk::Widget> {
+fn render_tray_icon(item: &TrayItem, icon_px: i32) -> Option<gtk::Widget> {
+    if !item.icon_name.is_empty() {
+        if std::path::Path::new(&item.icon_name).exists() {
+            let img = gtk::Image::from_file(&item.icon_name);
+            img.set_pixel_size(icon_px);
+            return Some(img.upcast());
+        }
+        if let Some(display) = gdk::Display::default() {
+            let theme = gtk::IconTheme::for_display(&display);
+            if !item.icon_theme_path.is_empty() {
+                theme.add_search_path(&item.icon_theme_path);
+            }
+            if theme.has_icon(&item.icon_name) {
+                let img = gtk::Image::from_icon_name(&item.icon_name);
+                img.set_pixel_size(icon_px);
+                return Some(img.upcast());
+            }
+        }
+    }
     if let Some(base) = &item.icon_pixmap {
         let final_icon = match &item.overlay_pixmap {
             Some(ov) => composite_overlay(base, ov),
@@ -949,22 +1101,7 @@ fn render_tray_icon(item: &TrayItem) -> Option<gtk::Widget> {
             (final_icon.width * 4) as usize,
         );
         let img = gtk::Image::from_paintable(Some(&tex));
-        img.set_pixel_size(18);
-        return Some(img.upcast());
-    }
-    if !item.icon_name.is_empty() {
-        let img = if std::path::Path::new(&item.icon_name).exists() {
-            gtk::Image::from_file(&item.icon_name)
-        } else {
-            if !item.icon_theme_path.is_empty()
-                && let Some(display) = gdk::Display::default()
-            {
-                let theme = gtk::IconTheme::for_display(&display);
-                theme.add_search_path(&item.icon_theme_path);
-            }
-            gtk::Image::from_icon_name(&item.icon_name)
-        };
-        img.set_pixel_size(18);
+        img.set_pixel_size(icon_px);
         return Some(img.upcast());
     }
     None
@@ -1125,5 +1262,28 @@ mod tests {
             Some(3)
         );
         assert_eq!(focus_workspace_for_item("steam", &map), None);
+    }
+
+    #[test]
+    fn matches_well_known_and_unique_bus_owners() {
+        let item = TrayItem {
+            key: "org.example.App/StatusNotifierItem".into(),
+            bus: "org.example.App".into(),
+            unique_owner: ":1.77".into(),
+            path: "/StatusNotifierItem".into(),
+            id: "example".into(),
+            title: "Example".into(),
+            status: "Active".into(),
+            icon_name: String::new(),
+            icon_theme_path: String::new(),
+            icon_pixmap: None,
+            overlay_pixmap: None,
+            menu_path: String::new(),
+            item_is_menu: false,
+            tooltip: "Example".into(),
+        };
+        assert!(matches_bus_name(&item, "org.example.App"));
+        assert!(matches_bus_name(&item, ":1.77"));
+        assert!(!matches_bus_name(&item, ":1.88"));
     }
 }
