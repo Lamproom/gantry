@@ -4,6 +4,7 @@
 use crate::anim::AnimClock;
 use crate::hypr_ipc;
 use crate::lamp_view::{LampWidget, lamp_needs_pulse};
+use crate::tray::{self, TrayHandle, TraySnapshot, build_tray_pill};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
 use gantry::runner::{LampEvent, Supervisor, run_action};
@@ -41,6 +42,7 @@ pub struct BarOptions {
 enum Msg {
     Lamp(Box<LampEvent>),
     Hypr(WorkspaceSnapshot),
+    Tray(TraySnapshot),
     Ipc(IpcCommand, std::sync::mpsc::Sender<Reply>),
     ReloadConfig,
     MonitorsChanged,
@@ -68,6 +70,8 @@ struct BarState {
     frames: HashMap<String, LampFrame>,
     prev_tones: HashMap<String, LampTone>,
     hypr: WorkspaceSnapshot,
+    tray: TraySnapshot,
+    tray_handle: Option<TrayHandle>,
     quiet_open: bool,
     visible: bool,
     provider: gtk::CssProvider,
@@ -141,6 +145,11 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         frames,
         prev_tones: HashMap::new(),
         hypr,
+        tray: TraySnapshot {
+            items: vec![],
+            steam_running: false,
+        },
+        tray_handle: None,
         quiet_open: false,
         visible: true,
         provider,
@@ -172,6 +181,13 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     hypr_ipc::start(move |snap| {
         let _ = hypr_tx.send_blocking(Msg::Hypr(snap));
     });
+
+    // Start native SNI tray watcher and Steam process monitor.
+    let tray_tx = tx.clone();
+    let tray_handle = tray::start(move |snap| {
+        let _ = tray_tx.send_blocking(Msg::Tray(snap));
+    });
+    state.borrow_mut().tray_handle = Some(tray_handle);
 
     // Start Unix control socket for status / reload / theme / toggle.
     let sock_guard = start_ipc_server(tx.clone());
@@ -245,6 +261,16 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                 st.hypr = snap;
             }
             update_or_rerender(state);
+        }
+        Msg::Tray(snap) => {
+            {
+                let mut st = state.borrow_mut();
+                if st.tray == snap {
+                    return;
+                }
+                st.tray = snap;
+            }
+            rerender_all(state);
         }
         Msg::ReloadConfig => {
             apply_reload(state);
@@ -519,6 +545,8 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
     let lamps_cfg = st.lamps_cfg.clone();
     let frames = st.frames.clone();
     let hypr = st.hypr.clone();
+    let tray_snap = st.tray.clone();
+    let tray_handle = st.tray_handle.clone();
     let quiet_open = st.quiet_open;
     let surfaces: Vec<_> = st
         .surfaces
@@ -556,6 +584,8 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &lamps_cfg,
             &frames,
             &hypr,
+            &tray_snap,
+            tray_handle.as_ref(),
             quiet_open,
             &cfg.layout.left,
             &mon_name,
@@ -577,6 +607,8 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
                 &lamps_cfg,
                 &frames,
                 &hypr,
+                &tray_snap,
+                tray_handle.as_ref(),
                 quiet_open,
                 &cfg.layout.center,
                 &mon_name,
@@ -596,6 +628,8 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             &lamps_cfg,
             &frames,
             &hypr,
+            &tray_snap,
+            tray_handle.as_ref(),
             quiet_open,
             &cfg.layout.right,
             &mon_name,
@@ -647,6 +681,8 @@ fn build_side(
     lamps_cfg: &BTreeMap<String, LampConfig>,
     frames: &HashMap<String, LampFrame>,
     hypr: &WorkspaceSnapshot,
+    tray_snap: &TraySnapshot,
+    tray_handle: Option<&TrayHandle>,
     quiet_open: bool,
     entries: &[String],
     mon_name: &str,
@@ -769,14 +805,12 @@ fn build_side(
                 }
             }
             "tray" => {
-                let pill = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-                pill.add_css_class("gantry-pill");
-                let dot = gtk::Label::new(Some("tray"));
-                dot.add_css_class("gantry-mod");
-                dot.add_css_class("tone-dim");
-                dot.set_tooltip_text(Some("Native SNI tray watcher arrives in T9"));
-                pill.append(&dot);
-                side.append(&pill);
+                if let Some(handle) = tray_handle
+                    && let Some(pill) = build_tray_pill(tray_snap, &cfg.tray, handle)
+                {
+                    pill_widgets.insert("tray".into(), pill.clone().upcast());
+                    side.append(&pill);
+                }
             }
             id => {
                 let Some(lcfg) = lamps_cfg.get(id) else {
@@ -1065,12 +1099,18 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     let mut shoot_lamps = HashMap::new();
     let mut shoot_ws = None;
     let mut shoot_wl = None;
+    let shoot_tray = TraySnapshot {
+        items: vec![],
+        steam_running: false,
+    };
     let start = build_side(
         state,
         &cfg,
         &lamps_cfg,
         &frames,
         &hypr,
+        &shoot_tray,
+        None,
         false,
         &cfg.layout.left,
         "DP-3",
@@ -1089,6 +1129,8 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &lamps_cfg,
         &frames,
         &hypr,
+        &shoot_tray,
+        None,
         false,
         &cfg.layout.right,
         "DP-3",

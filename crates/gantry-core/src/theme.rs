@@ -254,6 +254,28 @@ tooltip label {{
   color: {fg};
   padding: 3px 6px;
 }}
+
+popover.gantry-popover > contents {{
+  background: {panel_bg};
+  border: 1px solid {pill_border};
+  border-radius: 10px;
+  padding: 6px;
+  color: {fg};
+}}
+
+button.gantry-menu-item {{
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 4px 10px;
+  color: {fg};
+  box-shadow: none;
+}}
+
+button.gantry-menu-item:hover {{
+  background: {hover_bg};
+  color: {bright};
+}}
 "#,
             window_bg = window_bg,
             fg = self.fg,
