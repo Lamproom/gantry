@@ -33,7 +33,7 @@ ALT = (
     "~/Sites/gantry and a kitty terminal showing gantry status with 16 supervised lamp processes. On the left, "
     "scrolling-tape workspaces display AppShape icons beside Tannoy's animated 3-bar equalizer, rounded cover art, "
     "and continuous progress underline. In the lamps pill, Switchyard switches to pulsing amber with three step "
-    "bars, Roundhouse's three concentric gauge rings turn red, Waybill counts one open decision, Signal Box's "
+    "bars, Roundhouse's three concentric gauge rings turn red, Waybill turns amber for an open decision, Signal Box's "
     "draining grant ring pulses amber, and Logbook's 5-bar VU meter turns red while lighting a matching mic pip on "
     "workspace 4. The view pans right to Points' inline volume fader moving to the headset, Coupler's battery gauge "
     "turning amber with a warm yellow Kelvin dot for the key lights, the desk chevron expanding Gantry's native "
@@ -79,8 +79,9 @@ hero = kit.Hero(
     },
 )
 
-# Left view ends cleanly in the gap between lamps (1140.6) and audio (1146.6).
-V_LEFT = kit.View(0.0, 1080.0 - 1143.6 * kit.CANVAS_H / kit.CANVAS_W, 1143.6)
+# Left view spans the gap after launcher (53.6) to the gap between lamps (1207.1) and audio (1213.1).
+V_LEFT_X, V_LEFT_W = 53.6, 1156.5
+V_LEFT = kit.View(V_LEFT_X, 1080.0 - V_LEFT_W * kit.CANVAS_H / kit.CANVAS_W, V_LEFT_W)
 # Right view spans 720..1920 (tannoy stopped), keeping all right-side pills whole even when desk opens.
 V_RIGHT = kit.View(720.0, 1080.0 - kit.CANVAS_H, kit.CANVAS_W)
 hero.view(V_LEFT, 0.0)
@@ -89,7 +90,7 @@ hero.view(V_LEFT, PAN_BACK)
 
 # Desktop windows: Neovide (left) and kitty (right).
 svg = hero.svg
-NX, NY, NW, NH = 48, 520, 620, 440
+NX, NY, NW, NH = 72, 520, 620, 440
 hero.window(NX, NY, NW, NH, "neovide \u00b7 ~/Sites/gantry")
 code_lines = [
     ("// crates/gantry-bar/src/lamp_view.rs", DIM),
