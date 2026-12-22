@@ -1,0 +1,31 @@
+# Example ~/.config/gantry/gantry.toml
+# Run `gantry init --write` to detect installed Lamproom apps automatically.
+
+suite = "auto"
+theme = "nord"          # nord, gruvbox, catppuccin, paper, or daypress
+position = "bottom"     # top or bottom
+form = "pills"          # pills, rail, or island
+height = 34
+margins = [0, 6, 6, 6]
+spacing = 6
+font = "PragmataPro Liga"
+font_size = 14
+
+[layout]
+left = ["launcher", "workspaces", "window"]
+center = []
+right = ["tannoy", "group:lamps", "group:audio", "group:desk", "timetable", "tray"]
+
+[workspaces]
+style = "tape"          # tape, rail, shapes, blueprint, heat, or text
+
+[lamps]
+style = "instruments"   # instruments, waybar, or fresnel
+
+[tray]
+xdg_activation = true
+steam_friends = true
+focus_map = { slack = 2, discord = 3 }
+
+[overflow]
+shrink = ["window", "tannoy.text", "timetable.event"]

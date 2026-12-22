@@ -1,0 +1,13 @@
+[Unit]
+Description=Gantry GTK4 layer-shell bar for Lamproom
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/gantry run
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target
