@@ -29,6 +29,15 @@ impl SpringSpec {
     }
 }
 
+/// Close transition duration matching `bar-anchor/src/motion.rs` (170 ms).
+pub const CLOSE_DURATION_SECS: f64 = 0.170;
+
+/// Smooth deceleration curve used when closing drawers/overlays.
+pub fn ease_out_cubic(t: f64) -> f64 {
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpringState {
     pub value: f64,
@@ -43,6 +52,18 @@ impl SpringState {
             velocity: 0.0,
             target: value,
         }
+    }
+
+    /// Injects an instantaneous velocity kick (e.g. urgent vertical nudge).
+    pub fn impulse(&mut self, kick: f64) {
+        self.velocity += kick;
+    }
+
+    /// Seeds a FLIP horizontal displacement that springs back toward `0.0`.
+    pub fn seed_flip(&mut self, delta: f64) {
+        self.value = delta;
+        self.velocity = 0.0;
+        self.target = 0.0;
     }
 
     pub fn is_settled(&self) -> bool {
@@ -116,5 +137,29 @@ mod tests {
             }
         }
         assert!(ok_row);
+    }
+
+    #[test]
+    fn ease_out_cubic_and_flip_offset_behave_expectedly() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.8);
+
+        let mut flip = SpringState::at(0.0);
+        flip.seed_flip(42.0);
+        assert!(!flip.is_settled());
+        let mut settled = false;
+        for _ in 0..120 {
+            if flip.step(SpringSpec::ROW, 1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(flip.value, 0.0);
+
+        let mut nudge = SpringState::at(0.0);
+        nudge.impulse(-80.0);
+        assert!(!nudge.is_settled());
     }
 }

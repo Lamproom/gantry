@@ -1,13 +1,14 @@
 //! Multi-monitor GTK4 layer-shell bar host with native quiet promotion,
 //! exact `bar-anchor` click-rect handoff, control socket and `--shoot` mode.
 
+use crate::anim::AnimClock;
 use anyhow::Result;
 use gantry::runner::{LampEvent, Supervisor, run_action};
 use gantry_core::anchor::{WidgetRect, build_anchor};
 use gantry_core::config::{BarForm, BarPosition, Config, LampConfig};
 use gantry_core::discover::effective_lamps;
 use gantry_core::ipc::{Command as IpcCommand, Reply, StatusSnapshot, socket_path};
-use gantry_core::protocol::{ClassField, LampFrame};
+use gantry_core::protocol::{ClassField, LampFrame, LampTone};
 use gantry_core::theme::Palette;
 use gantry_core::workspace::{
     WorkspaceSnapshot, parse_hypr_clients, parse_hypr_monitors, parse_hypr_workspaces,
@@ -47,12 +48,16 @@ struct SurfaceSlot {
     reserved: [f64; 4],
     window: gtk::ApplicationWindow,
     root_box: gtk::CenterBox,
+    anim: AnimClock,
+    prev_x: HashMap<String, f64>,
+    pill_widgets: HashMap<String, gtk::Widget>,
 }
 
 struct BarState {
     cfg: Config,
     lamps_cfg: BTreeMap<String, LampConfig>,
     frames: HashMap<String, LampFrame>,
+    prev_tones: HashMap<String, LampTone>,
     hypr: WorkspaceSnapshot,
     quiet_open: bool,
     visible: bool,
@@ -119,6 +124,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         cfg,
         lamps_cfg,
         frames,
+        prev_tones: HashMap::new(),
         hypr,
         quiet_open: false,
         visible: true,
@@ -178,12 +184,35 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     });
 }
 
+fn tone_severity(tone: LampTone) -> u8 {
+    match tone {
+        LampTone::Dim => 0,
+        LampTone::Purple => 1,
+        LampTone::Blue | LampTone::Frost | LampTone::Green => 2,
+        LampTone::Yellow => 3,
+        LampTone::Orange => 4,
+        LampTone::Red => 5,
+    }
+}
+
 fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
     match msg {
         Msg::Lamp(ev) => {
-            {
+            let escalated = {
                 let mut st = state.borrow_mut();
-                st.frames.insert(ev.id, ev.frame);
+                let next_tone = ev.frame.tone();
+                let prev = st.prev_tones.insert(ev.id.clone(), next_tone);
+                let up = prev.is_some_and(|p| {
+                    tone_severity(next_tone) > tone_severity(p) && tone_severity(next_tone) >= 3
+                });
+                st.frames.insert(ev.id.clone(), ev.frame);
+                if up { Some(ev.id) } else { None }
+            };
+            if let Some(id) = escalated {
+                let st = state.borrow();
+                for s in &st.surfaces {
+                    s.anim.trigger_nudge(&id);
+                }
             }
             rerender_all(state);
         }
@@ -266,6 +295,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
             let mut st = state.borrow_mut();
             st.supervisor.take();
             for s in st.surfaces.drain(..) {
+                s.anim.detach();
                 s.window.close();
             }
             if let Some(p) = socket_path() {
@@ -301,6 +331,7 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
     {
         let mut st = state.borrow_mut();
         for s in st.surfaces.drain(..) {
+            s.anim.detach();
             s.window.close();
         }
     }
@@ -355,6 +386,9 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
         window.set_child(Some(&root_box));
         window.present();
 
+        let anim = AnimClock::new();
+        anim.attach(&root_box);
+
         let reserved = match cfg.position {
             BarPosition::Top => [0.0, (cfg.height + cfg.margins[0]) as f64, 0.0, 0.0],
             BarPosition::Bottom => [0.0, 0.0, 0.0, (cfg.height + cfg.margins[2]) as f64],
@@ -365,6 +399,9 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
             reserved,
             window,
             root_box,
+            anim,
+            prev_x: HashMap::new(),
+            pill_widgets: HashMap::new(),
         });
     }
 
@@ -383,18 +420,29 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
         .surfaces
         .iter()
         .map(|s| {
+            let mut captured_x = s.prev_x.clone();
+            for (k, w) in &s.pill_widgets {
+                if let Some(b) = w.compute_bounds(&s.window) {
+                    captured_x.insert(k.clone(), b.x() as f64);
+                }
+            }
             (
                 s.monitor_name.clone(),
                 s.monitor_size,
                 s.reserved,
                 s.window.clone(),
                 s.root_box.clone(),
+                s.anim.clone(),
+                captured_x,
             )
         })
         .collect();
     drop(st);
 
-    for (mon_name, mon_size, reserved, window, root_box) in surfaces {
+    let mut next_maps = Vec::with_capacity(surfaces.len());
+    for (mon_name, mon_size, reserved, window, root_box, anim, prev_x) in surfaces {
+        anim.clear_targets();
+        let mut pill_widgets = HashMap::new();
         let start = build_side(
             state,
             &cfg,
@@ -407,6 +455,8 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             mon_size,
             reserved,
             &window,
+            &anim,
+            &mut pill_widgets,
         );
         let center = if cfg.layout.center.is_empty() {
             None
@@ -423,6 +473,8 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
                 mon_size,
                 reserved,
                 &window,
+                &anim,
+                &mut pill_widgets,
             ))
         };
         let end = build_side(
@@ -437,10 +489,23 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
             mon_size,
             reserved,
             &window,
+            &anim,
+            &mut pill_widgets,
         );
         root_box.set_start_widget(Some(&start));
         root_box.set_center_widget(center.as_ref());
         root_box.set_end_widget(Some(&end));
+        for (id, w) in &pill_widgets {
+            if let (Some(&old_x), Some(b)) = (prev_x.get(id), w.compute_bounds(&window)) {
+                anim.trigger_flip(id, old_x - b.x() as f64);
+            }
+        }
+        next_maps.push((prev_x, pill_widgets));
+    }
+    let mut st = state.borrow_mut();
+    for (slot, (px, pw)) in st.surfaces.iter_mut().zip(next_maps) {
+        slot.prev_x = px;
+        slot.pill_widgets = pw;
     }
 }
 
@@ -457,6 +522,8 @@ fn build_side(
     mon_size: (f64, f64),
     reserved: [f64; 4],
     window: &gtk::ApplicationWindow,
+    anim: &AnimClock,
+    pill_widgets: &mut HashMap<String, gtk::Widget>,
 ) -> gtk::Box {
     let side = gtk::Box::new(gtk::Orientation::Horizontal, cfg.spacing);
     side.set_valign(gtk::Align::Center);
@@ -493,27 +560,38 @@ fn build_side(
             }
 
             if !quiet_widgets.is_empty() {
+                let revealer = gtk::Revealer::new();
+                revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+                revealer.set_transition_duration(260);
+                let drawer_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                for qw in quiet_widgets {
+                    drawer_box.append(&qw);
+                }
+                revealer.set_child(Some(&drawer_box));
+                revealer.set_reveal_child(quiet_open);
+
                 let handle = gtk::Button::with_label(if quiet_open { ">" } else { "<" });
                 handle.add_css_class("gantry-mod");
                 handle.add_css_class("gantry-quiet-handle");
                 handle.set_tooltip_text(Some("Quiet lamps"));
                 let st_click = Rc::clone(state);
+                let rev_click = revealer.clone();
+                let btn_click = handle.clone();
                 handle.connect_clicked(move |_| {
-                    {
+                    let next_open = {
                         let mut st = st_click.borrow_mut();
                         st.quiet_open = !st.quiet_open;
-                    }
-                    rerender_all(&st_click);
+                        st.quiet_open
+                    };
+                    rev_click.set_reveal_child(next_open);
+                    btn_click.set_label(if next_open { ">" } else { "<" });
                 });
                 pill.append(&handle);
-                if quiet_open {
-                    for qw in quiet_widgets {
-                        pill.append(&qw);
-                    }
-                }
+                pill.append(&revealer);
             }
 
             if pill.first_child().is_some() {
+                pill_widgets.insert(entry.clone(), pill.clone().upcast());
                 side.append(&pill);
             }
             continue;
@@ -556,6 +634,11 @@ fn build_side(
                 pill.add_css_class("gantry-pill");
                 let w =
                     build_lamp_widget(id, lcfg, frame, cfg, mon_name, mon_size, reserved, window);
+                let nudge = anim.nudge_offset(id);
+                if nudge.abs() > 0.05 {
+                    w.set_margin_top(nudge.round() as i32);
+                }
+                pill_widgets.insert(id.to_owned(), pill.clone().upcast());
                 pill.append(&w);
                 side.append(&pill);
             }
@@ -840,6 +923,8 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
 
     let mon_size = (1440.0, 720.0);
     let reserved = [0.0, 0.0, 0.0, (cfg.height + 12) as f64];
+    let shoot_anim = AnimClock::new();
+    let mut shoot_widgets = HashMap::new();
     let start = build_side(
         state,
         &cfg,
@@ -852,6 +937,8 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         mon_size,
         reserved,
         &window,
+        &shoot_anim,
+        &mut shoot_widgets,
     );
     let end = build_side(
         state,
@@ -865,6 +952,8 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         mon_size,
         reserved,
         &window,
+        &shoot_anim,
+        &mut shoot_widgets,
     );
     root.set_start_widget(Some(&start));
     root.set_end_widget(Some(&end));
