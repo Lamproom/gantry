@@ -222,21 +222,18 @@ pub fn show_inspector_popover(
     }
     root.append(&ls_row);
 
-    let th_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
-    for (lbl, name) in [
-        ("Nord", "nord"),
-        ("Gruvbox", "gruvbox"),
-        ("Mocha", "catppuccin"),
-        ("Paper", "paper"),
-    ] {
-        let b = gtk::Button::with_label(lbl);
-        b.add_css_class("gantry-menu-item");
-        let cb = Rc::clone(&on_action);
-        let n = name.to_owned();
-        b.connect_clicked(move |_| cb(EditAction::SetTheme(n.clone())));
-        th_row.append(&b);
+    for chunk in bar_anchor::palette::ThemeId::ALL.chunks(4) {
+        let th_row = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        for id in chunk {
+            let b = gtk::Button::with_label(id.label());
+            b.add_css_class("gantry-menu-item");
+            let cb = Rc::clone(&on_action);
+            let n = id.as_str().to_owned();
+            b.connect_clicked(move |_| cb(EditAction::SetTheme(n.clone())));
+            th_row.append(&b);
+        }
+        root.append(&th_row);
     }
-    root.append(&th_row);
 
     root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     let foot = gtk::Box::new(gtk::Orientation::Horizontal, 6);

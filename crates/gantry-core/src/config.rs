@@ -76,6 +76,7 @@ impl Default for LayoutConfig {
                 "lineside".into(),
                 "layover".into(),
                 "daypress".into(),
+                "depot".into(),
                 "concourse".into(),
                 "power".into(),
             ],
@@ -235,7 +236,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             suite: "auto".into(),
-            theme: "nord".into(),
+            theme: "lamproom".into(),
             position: BarPosition::Bottom,
             form: BarForm::Pills,
             height: 38,

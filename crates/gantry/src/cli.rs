@@ -20,7 +20,9 @@ pub fn run_cli(args: &[String]) -> Result<()> {
         "reload" => send_simple(IpcCommand::Reload),
         "theme" => {
             let Some(name) = rest.first() else {
-                bail!("usage: gantry theme <nord|gruvbox|catppuccin|paper|daypress|lamproom>");
+                bail!(
+                    "usage: gantry theme <nord|gruvbox|catppuccin|tokyo-night|rose-pine|kanagawa|paper|latte|daypress|lamproom>"
+                );
             };
             send_simple(IpcCommand::SetTheme { name: name.clone() })
         }

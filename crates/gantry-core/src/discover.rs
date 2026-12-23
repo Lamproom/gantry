@@ -217,11 +217,18 @@ pub fn config_from_discovered(found: &[DiscoveredApp]) -> Config {
             .map(str::to_owned)
             .collect(),
     );
-    let mut desk: Vec<String> = ["telegraph", "lineside", "layover", "daypress", "concourse"]
-        .into_iter()
-        .filter(|id| has(id))
-        .map(str::to_owned)
-        .collect();
+    let mut desk: Vec<String> = [
+        "telegraph",
+        "lineside",
+        "layover",
+        "daypress",
+        "depot",
+        "concourse",
+    ]
+    .into_iter()
+    .filter(|id| has(id))
+    .map(str::to_owned)
+    .collect();
     if has("concourse") {
         desk.push("power".into());
     }
@@ -293,8 +300,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_covers_all_16_lamproom_apps() {
-        assert_eq!(catalog::lamps().count(), 16);
+    fn catalog_covers_all_17_lamproom_apps() {
+        assert_eq!(catalog::lamps().count(), 17);
     }
 
     #[test]

@@ -208,15 +208,19 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     // Start Day 2 push bus socket (`lamps.sock`) for daemon-direct frames.
     let lamps_sock_guard = start_lamps_socket_server(tx.clone());
 
-    // Watch gantry.toml for live reloads via bar-anchor's stow-safe watcher.
+    // Watch gantry.toml and Lamproom's shared theme.json for live reloads.
+    let mut watched: Vec<PathBuf> = cfg_path.into_iter().collect();
+    if let Some(theme_json) = bar_anchor::palette::theme_json_path() {
+        watched.push(theme_json);
+    }
     let watch_tx = tx.clone();
-    let watchers = cfg_path
-        .map(|p| {
-            bar_anchor::boot::watch_files([p], move || {
-                let _ = watch_tx.send_blocking(Msg::ReloadConfig);
-            })
+    let watchers = if watched.is_empty() {
+        Vec::new()
+    } else {
+        bar_anchor::boot::watch_files(watched, move || {
+            let _ = watch_tx.send_blocking(Msg::ReloadConfig);
         })
-        .unwrap_or_default();
+    };
 
     // Clean exit on SIGTERM / SIGINT so child lamp processes shut down cleanly.
     let term_tx = tx.clone();
@@ -560,7 +564,15 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                 IpcCommand::SetTheme { name } => {
                     {
                         let mut st = state.borrow_mut();
-                        st.cfg.theme = name;
+                        if st.cfg.theme == "lamproom" {
+                            if let Some(id) = bar_anchor::palette::ThemeId::parse(&name)
+                                && bar_anchor::palette::active_theme() != id
+                            {
+                                let _ = bar_anchor::palette::write_active(id);
+                            }
+                        } else {
+                            st.cfg.theme = name;
+                        }
                         let pal = Palette::resolve(&st.cfg.theme);
                         st.provider.load_from_string(&pal.to_css(&st.cfg));
                     }
@@ -1444,7 +1456,12 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
         EditAction::SetTheme(name) => {
             {
                 let mut st = state.borrow_mut();
-                st.cfg.theme = name;
+                if let Some(id) = bar_anchor::palette::ThemeId::parse(&name) {
+                    let _ = bar_anchor::palette::apply_suite(id, true);
+                    st.cfg.theme = "lamproom".into();
+                } else {
+                    st.cfg.theme = name;
+                }
                 let pal = Palette::resolve(&st.cfg.theme);
                 st.provider.load_from_string(&pal.to_css(&st.cfg));
             }
