@@ -16,16 +16,42 @@ left = ["launcher", "workspaces", "window"]
 center = []
 right = ["tannoy", "group:lamps", "group:audio", "group:desk", "timetable", "tray"]
 
+# Named pill groups, used as "group:<name>" above. These are the defaults.
+[layout.groups]
+lamps = ["roundhouse", "switchyard", "waybill", "broker", "tablet", "logbook", "tender"]
+audio = ["points", "coupler"]
+desk = ["telegraph", "lineside", "layover", "daypress", "depot", "concourse", "power"]
+
 [workspaces]
 style = "tape"          # tape, rail, shapes, blueprint, heat, or text
+# Accepted but not applied yet in 0.5.1:
+# ignore_workspaces = ["^1[1-9]$", "^[2-9][0-9]+$"]   # workspaces to leave off the bar
+# show_window_icons = true                            # app icons on each workspace
 
 [lamps]
 style = "instruments"   # instruments, waybar, or fresnel
 show_values = true      # show numeric readouts and counts beside lamps
+restart_interval_secs = 5   # longest wait before restarting a lamp command that exited
 
 # Per-lamp overrides merge onto auto-discovered defaults when suite = "auto".
+# Every key is optional; set one to change only that.
 # [lamp.telegraph]
-# show_value = true
+# show_value = true            # overrides [lamps].show_values for this lamp
+#
+# A lamp of your own: any command that prints waybar-style JSON lines.
+# [lamp.weather]
+# exec = "~/.local/bin/weather-bar"   # its stream; empty for a plain button
+# icon = ""                         # the glyph shown before it has said anything
+# tooltip = "Weather"                # a fixed tooltip, for a button with no exec
+# max_length = 24                    # cut its text to this many characters
+# on_click = "weather-drawer toggle" # shell commands for each click and scroll
+# on_click_right = ""
+# on_click_middle = ""
+# on_scroll_up = ""
+# on_scroll_down = ""
+# quiet_in = "desk"                  # wait in this group's quiet drawer while quiet
+# quiet_classes = ["idle"]           # it counts as quiet with one of these classes and
+#                                    # no letters or digits in its text; none: never quiet
 
 [tray]
 xdg_activation = true
@@ -34,3 +60,8 @@ focus_map = { slack = 2, discord = 3 }
 
 [overflow]
 shrink = ["window", "tannoy.text", "timetable.event"]
+
+# Per monitor, by connector name.
+# [monitors.DP-3]
+# hide = ["tray", "timetable"]   # module ids (or group members) to leave off this monitor
+# show_tray = false              # accepted but not applied yet in 0.5.1
