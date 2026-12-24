@@ -18,6 +18,10 @@
   <img src="docs/assets/hero.svg" alt="A dark Hyprland desktop under a floating 38 px Gantry bar of frosted Nord pills, with Neovide open on ~/Sites/gantry and a kitty terminal showing gantry status with 16 supervised lamp processes. On the left, scrolling-tape workspaces display AppShape icons beside Tannoy's animated 3-bar equalizer, rounded cover art, and continuous progress underline. In the lamps pill, Switchyard switches to pulsing amber with three step bars, Roundhouse's three concentric gauge rings turn red, Waybill counts one open decision, Signal Box's draining grant ring pulses amber, and Logbook's 5-bar VU meter turns red while lighting a matching mic pip on workspace 4. The view pans right to Points' inline volume fader moving to the headset, Coupler's battery gauge turning amber with a warm yellow Kelvin dot for the key lights, the desk chevron expanding Gantry's native quiet drawer to reveal Layover, Daypress, Concourse, and Power, Layover promoting out into the bar in red with 1h, and Timetable's clock and day-strip ribbon turning amber then red beside the Steam and tray icons." width="100%">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/gantry/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 Gantry (`LR-19`) is a native Rust + GTK4 layer-shell bar built for the [Lamproom](https://github.com/Lamproom) suite on Wayland (Hyprland, sway, niri). It keeps every existing Waybar JSON `bar` stream working unchanged while unlocking capabilities a generic bar cannot provide:
 
 - **Single-exec supervision:** one child process per lamp shared across every monitor, with PID/RSS/latency tracking and 0 ms downtime hot reloads when unchanged lamps stay running.
