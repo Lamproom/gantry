@@ -39,6 +39,20 @@ pub struct Tank {
     pub status: Option<String>,
 }
 
+/// Optional inline action button exposed inside a lamp's recording capsule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LampAction {
+    pub id: String,
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    pub cmd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
 /// Optional micro day-strip ribbon for Timetable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct DayStrip {
@@ -84,6 +98,10 @@ pub struct LampFrame {
     pub levels: Vec<f64>,
     #[serde(default)]
     pub marks: Vec<f64>,
+    pub elapsed: Option<u64>,
+    pub marks_count: Option<u32>,
+    #[serde(default)]
+    pub actions: Vec<LampAction>,
     #[serde(default)]
     pub tanks: Vec<Tank>,
     #[serde(default)]
@@ -126,6 +144,16 @@ impl LampFrame {
         let class_is_quiet = classes.iter().any(|c| quiet_classes.iter().any(|q| q == c));
         let has_alnum = self.text.chars().any(char::is_alphanumeric);
         class_is_quiet && !has_alnum
+    }
+
+    /// Formats `elapsed` seconds as `MM:SS` (under 1 hour) or `H:MM:SS`.
+    pub fn format_elapsed(&self) -> Option<String> {
+        let s = self.elapsed?;
+        if s < 3600 {
+            Some(format!("{:02}:{:02}", s / 60, s % 60))
+        } else {
+            Some(format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60))
+        }
     }
 
     /// Returns true if the frame requests hiding the pill completely (empty text).
@@ -634,5 +662,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(waybill.inferred_count_badge().as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn parses_actions_and_formats_elapsed() {
+        let raw = r#"{
+            "text":"REC 00:14:22",
+            "class":["recording","meeting"],
+            "elapsed":862,
+            "marks_count":2,
+            "marks":[0.28,0.72],
+            "actions":[
+                {"id":"mark","icon":"flag","label":"2","tooltip":"Quick mark","cmd":"logbook mark"},
+                {"id":"stop","icon":"stop","cmd":"logbook stop meeting","tone":"red"}
+            ]
+        }"#;
+        let f = LampFrame::parse_line(raw).unwrap();
+        assert_eq!(f.format_elapsed().as_deref(), Some("14:22"));
+        assert_eq!(f.marks_count, Some(2));
+        assert_eq!(f.actions.len(), 2);
+        assert_eq!(f.actions[0].label.as_deref(), Some("2"));
+        assert_eq!(f.actions[1].tone.as_deref(), Some("red"));
+        let long = LampFrame {
+            elapsed: Some(3725),
+            ..Default::default()
+        };
+        assert_eq!(long.format_elapsed().as_deref(), Some("1:02:05"));
     }
 }

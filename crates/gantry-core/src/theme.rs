@@ -141,6 +141,41 @@ window.gantry-bar {{
   padding: 0 5px;
 }}
 
+.gantry-lamp-capsule {{
+  border-radius: 7px;
+}}
+
+.gantry-action-strip {{
+  padding: 0 2px 0 3px;
+}}
+
+button.gantry-action-btn {{
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid {pill_border};
+  border-radius: 6px;
+  padding: 0 5px;
+  margin: 2px 0;
+  min-height: 22px;
+  min-width: 22px;
+  color: {fg};
+  box-shadow: none;
+}}
+
+button.gantry-action-btn:hover {{
+  background: {hover_bg};
+  color: {bright};
+}}
+
+button.gantry-action-btn.tone-red {{
+  color: {red};
+  border-color: {red};
+}}
+
+button.gantry-action-btn.tone-red:hover {{
+  background: {red};
+  color: {ink};
+}}
+
 .gantry-icon {{
   font-size: {icon_size}px;
 }}
@@ -362,6 +397,8 @@ mod tests {
         assert!(css.contains("#fabd2f"));
         assert!(css.contains(".gantry-lamp-btn"));
         assert!(css.contains(".gantry-lamp-icon"));
+        assert!(css.contains(".gantry-action-btn"));
+        assert!(css.contains(".gantry-lamp-capsule"));
         assert!(css.contains(".gantry-tray-btn"));
         assert!(css.contains(".tone-inverted"));
         cfg.form = BarForm::Island;
