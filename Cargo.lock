@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "gantry"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "gantry-bar"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "gantry-core"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bar-anchor",
