@@ -16,7 +16,7 @@ use gantry_core::ipc::{
     Command as IpcCommand, Reply, StatusSnapshot, lamps_socket_path, parse_push_line, socket_path,
 };
 use gantry_core::overflow::{OverflowSlot, solve_widths};
-use gantry_core::protocol::{ClassField, DayStrip, LampFrame, LampTone, Tank};
+use gantry_core::protocol::{ClassField, DayStrip, LampAction, LampFrame, LampTone, Tank};
 use gantry_core::theme::Palette;
 use gantry_core::workspace::{
     ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title,
@@ -891,7 +891,8 @@ fn surface_structure_key(
         let hidden = f.is_some_and(LampFrame::is_hidden);
         let quiet = lcfg.quiet_in.is_some() && f.is_none_or(|x| x.is_quiet(&lcfg.quiet_classes));
         let sv = cfg.lamp_show_value(lcfg);
-        parts.push(format!("{id}:{hidden}:{quiet}:{sv}"));
+        let has_actions = f.is_some_and(|x| !x.actions.is_empty());
+        parts.push(format!("{id}:{hidden}:{quiet}:{sv}:{has_actions}"));
     }
     parts.join("|")
 }
@@ -1492,28 +1493,14 @@ fn build_lamp_widget(
     anim: &AnimClock,
 ) -> LampWidget {
     let palette = Palette::resolve(&cfg.theme);
-    let lw = LampWidget::new(
-        id.to_owned(),
-        lcfg.clone(),
-        frame.cloned(),
-        palette,
-        cfg.lamps.style,
-        cfg.position,
-        cfg.height,
-        cfg.lamp_show_value(lcfg),
-        anim.clone(),
-    );
-    let btn = lw.button().clone();
-
-    let make_anchor = {
+    let anchor_for: Rc<dyn Fn(&gtk::Widget) -> bar_anchor::Anchor> = Rc::new({
         let win = window.clone();
-        let w = lw.widget();
         let mname = mon_name.to_owned();
         let pos = cfg.position;
         let inset = cfg.edge_margin();
         let left_margin = cfg.margins[3] as f64;
         let cfg_h = cfg.height;
-        move || {
+        move |w: &gtk::Widget| {
             let live_h = win.height().max(cfg_h) as f64;
             let live_reserved = match pos {
                 BarPosition::Top => [0.0, live_h + inset, 0.0, 0.0],
@@ -1542,6 +1529,25 @@ fn build_lamp_widget(
                 live_reserved,
             )
         }
+    });
+    let lw = LampWidget::new(
+        id.to_owned(),
+        lcfg.clone(),
+        frame.cloned(),
+        palette,
+        cfg.lamps.style,
+        cfg.position,
+        cfg.height,
+        cfg.lamp_show_value(lcfg),
+        anim.clone(),
+        Rc::clone(&anchor_for),
+    );
+    let btn = lw.button().clone();
+
+    let make_anchor = {
+        let af = Rc::clone(&anchor_for);
+        let w = lw.widget();
+        move || af(&w)
     };
 
     {
@@ -2096,10 +2102,39 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     m.insert(
         "logbook".into(),
         LampFrame {
-            text: "◉".into(),
-            class: ClassField::One("recording".into()),
-            tooltip: "Recording dictation".into(),
+            text: "◉ 00:14:22".into(),
+            class: ClassField::One("recording meeting".into()),
+            tooltip: "Recording Athena Cutover Sync · 2 marks".into(),
+            elapsed: Some(862),
             levels: vec![0.4, 0.85, 0.6, 0.9, 0.45],
+            marks: vec![0.28, 0.72],
+            marks_count: Some(2),
+            actions: vec![
+                LampAction {
+                    id: "mark".into(),
+                    icon: "flag".into(),
+                    label: Some("2".into()),
+                    tooltip: Some("Drop quick mark".into()),
+                    cmd: "logbook mark".into(),
+                    tone: None,
+                },
+                LampAction {
+                    id: "note".into(),
+                    icon: "note".into(),
+                    label: None,
+                    tooltip: Some("Drop mark with note".into()),
+                    cmd: "logbook mark --prompt".into(),
+                    tone: None,
+                },
+                LampAction {
+                    id: "stop".into(),
+                    icon: "stop".into(),
+                    label: None,
+                    tooltip: Some("Stop meeting recording".into()),
+                    cmd: "logbook stop meeting".into(),
+                    tone: Some("red".into()),
+                },
+            ],
             ..Default::default()
         },
     );

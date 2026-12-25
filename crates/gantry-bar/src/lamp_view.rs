@@ -8,8 +8,10 @@
 
 use crate::anim::AnimClock;
 use crate::peek::{PeekHandle, attach_hover_peek};
+use bar_anchor::Anchor;
+use gantry::runner::run_action;
 use gantry_core::config::{BarPosition, LampConfig, LampStyle};
-use gantry_core::protocol::{LampFrame, LampTone};
+use gantry_core::protocol::{LampAction, LampFrame, LampTone};
 use gantry_core::spring::ease_out_cubic;
 use gantry_core::theme::{Palette, PaletteId};
 use gtk::{cairo, gdk, prelude::*};
@@ -31,9 +33,20 @@ struct LampViewState {
     overflow_max_chars: Option<i32>,
 }
 
+struct ActionSlot {
+    id: String,
+    btn: gtk::Button,
+    icon_name: Rc<RefCell<String>>,
+    icon_area: gtk::DrawingArea,
+    label: gtk::Label,
+    cmd: Rc<RefCell<String>>,
+    palette: Rc<RefCell<Palette>>,
+    is_red: Rc<std::cell::Cell<bool>>,
+}
+
 #[derive(Clone)]
 pub struct LampWidget {
-    overlay: gtk::Overlay,
+    container: gtk::Box,
     btn: gtk::Button,
     inner_overlay: gtk::Overlay,
     backdrop: gtk::DrawingArea,
@@ -41,6 +54,10 @@ pub struct LampWidget {
     art: gtk::DrawingArea,
     label: gtk::Label,
     chrome: gtk::DrawingArea,
+    actions_revealer: gtk::Revealer,
+    actions_box: gtk::Box,
+    action_slots: Rc<RefCell<Vec<ActionSlot>>>,
+    anchor_for: Rc<dyn Fn(&gtk::Widget) -> Anchor>,
     state: Rc<RefCell<LampViewState>>,
     cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>>,
     peek: PeekHandle,
@@ -59,8 +76,16 @@ impl LampWidget {
         bar_height: i32,
         show_value: bool,
         anim: AnimClock,
+        anchor_for: Rc<dyn Fn(&gtk::Widget) -> Anchor>,
     ) -> Self {
+        let container = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        container.set_hexpand(false);
+        container.set_vexpand(false);
+        container.set_valign(gtk::Align::Center);
+
         let overlay = gtk::Overlay::new();
+        overlay.set_hexpand(false);
+        overlay.set_vexpand(false);
         overlay.set_valign(gtk::Align::Center);
 
         let btn = gtk::Button::new();
@@ -118,6 +143,23 @@ impl LampWidget {
         overlay.set_child(Some(&btn));
         overlay.add_overlay(&chrome);
 
+        let actions_box = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        actions_box.add_css_class("gantry-action-strip");
+        actions_box.set_hexpand(false);
+        actions_box.set_vexpand(false);
+        actions_box.set_valign(gtk::Align::Center);
+
+        let actions_revealer = gtk::Revealer::new();
+        actions_revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+        actions_revealer.set_transition_duration(180);
+        actions_revealer.set_hexpand(false);
+        actions_revealer.set_vexpand(false);
+        actions_revealer.set_valign(gtk::Align::Center);
+        actions_revealer.set_child(Some(&actions_box));
+
+        container.append(&overlay);
+        container.append(&actions_revealer);
+
         let peek = attach_hover_peek(&btn, id.clone(), lcfg.clone(), frame.clone());
         let state = Rc::new(RefCell::new(LampViewState {
             id,
@@ -135,7 +177,7 @@ impl LampWidget {
         let cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>> =
             Rc::new(RefCell::new(None));
         let lw = Self {
-            overlay,
+            container,
             btn,
             inner_overlay,
             backdrop,
@@ -143,6 +185,10 @@ impl LampWidget {
             art,
             label,
             chrome,
+            actions_revealer,
+            actions_box,
+            action_slots: Rc::new(RefCell::new(vec![])),
+            anchor_for,
             state,
             cached_art,
             peek,
@@ -238,7 +284,7 @@ impl LampWidget {
     }
 
     pub fn widget(&self) -> gtk::Widget {
-        self.overlay.clone().upcast()
+        self.container.clone().upcast()
     }
 
     pub fn button(&self) -> &gtk::Button {
@@ -451,6 +497,148 @@ impl LampWidget {
         self.canvas.queue_draw();
         self.art.queue_draw();
         self.chrome.queue_draw();
+        self.sync_actions(frame.as_ref().map(|f| f.actions.as_slice()).unwrap_or(&[]));
+    }
+
+    fn sync_actions(&self, actions: &[LampAction]) {
+        let palette = self.state.borrow().palette.clone();
+        let has_actions = !actions.is_empty();
+        if has_actions {
+            self.container.add_css_class("gantry-lamp-capsule");
+        } else {
+            self.container.remove_css_class("gantry-lamp-capsule");
+        }
+        self.actions_revealer.set_visible(has_actions);
+        self.actions_revealer.set_reveal_child(has_actions);
+        if !has_actions {
+            return;
+        }
+
+        let same_ids = {
+            let slots = self.action_slots.borrow();
+            slots.len() == actions.len() && slots.iter().zip(actions).all(|(s, a)| s.id == a.id)
+        };
+        if same_ids {
+            let slots = self.action_slots.borrow();
+            for (slot, act) in slots.iter().zip(actions) {
+                let red = act.tone.as_deref() == Some("red");
+                slot.is_red.set(red);
+                if red {
+                    slot.btn.add_css_class("tone-red");
+                } else {
+                    slot.btn.remove_css_class("tone-red");
+                }
+                *slot.icon_name.borrow_mut() = act.icon.clone();
+                *slot.cmd.borrow_mut() = act.cmd.clone();
+                *slot.palette.borrow_mut() = palette.clone();
+                slot.btn.set_tooltip_text(act.tooltip.as_deref());
+                match act.label.as_deref().filter(|s| !s.is_empty()) {
+                    Some(txt) => {
+                        slot.label.set_text(txt);
+                        slot.label.set_visible(true);
+                    }
+                    None => {
+                        slot.label.set_text("");
+                        slot.label.set_visible(false);
+                    }
+                }
+                slot.icon_area.queue_draw();
+            }
+            return;
+        }
+
+        while let Some(child) = self.actions_box.first_child() {
+            self.actions_box.remove(&child);
+        }
+        let mut new_slots = Vec::with_capacity(actions.len());
+        for act in actions {
+            let btn = gtk::Button::new();
+            btn.add_css_class("gantry-action-btn");
+            btn.set_focus_on_click(false);
+            btn.set_hexpand(false);
+            btn.set_vexpand(false);
+            btn.set_valign(gtk::Align::Center);
+            let red = act.tone.as_deref() == Some("red");
+            if red {
+                btn.add_css_class("tone-red");
+            }
+            btn.set_tooltip_text(act.tooltip.as_deref());
+
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            inner.set_hexpand(false);
+            inner.set_vexpand(false);
+            inner.set_halign(gtk::Align::Center);
+            inner.set_valign(gtk::Align::Center);
+
+            let icon_name = Rc::new(RefCell::new(act.icon.clone()));
+            let pal_rc = Rc::new(RefCell::new(palette.clone()));
+            let is_red = Rc::new(std::cell::Cell::new(red));
+            let icon_area = gtk::DrawingArea::new();
+            icon_area.set_content_width(12);
+            icon_area.set_content_height(12);
+            icon_area.set_hexpand(false);
+            icon_area.set_vexpand(false);
+            icon_area.set_valign(gtk::Align::Center);
+            {
+                let ic = Rc::clone(&icon_name);
+                let pal = Rc::clone(&pal_rc);
+                let red_flag = Rc::clone(&is_red);
+                icon_area.set_draw_func(move |_, cr, w, h| {
+                    draw_action_icon(
+                        cr,
+                        w as f64,
+                        h as f64,
+                        &ic.borrow(),
+                        &pal.borrow(),
+                        red_flag.get(),
+                    );
+                });
+            }
+
+            let lbl = gtk::Label::new(None);
+            lbl.set_single_line_mode(true);
+            lbl.set_hexpand(false);
+            lbl.set_vexpand(false);
+            lbl.set_valign(gtk::Align::Center);
+            match act.label.as_deref().filter(|s| !s.is_empty()) {
+                Some(txt) => {
+                    lbl.set_text(txt);
+                    lbl.set_visible(true);
+                }
+                None => lbl.set_visible(false),
+            }
+
+            inner.append(&icon_area);
+            inner.append(&lbl);
+            btn.set_child(Some(&inner));
+
+            let cmd_rc = Rc::new(RefCell::new(act.cmd.clone()));
+            {
+                let cmd_click = Rc::clone(&cmd_rc);
+                let anchor_for = Rc::clone(&self.anchor_for);
+                let btn_ref = btn.clone();
+                btn.connect_clicked(move |_| {
+                    let cmd = cmd_click.borrow().clone();
+                    let anchor = anchor_for(btn_ref.upcast_ref());
+                    if let Err(e) = run_action(&cmd, Some(&anchor), "gantry") {
+                        eprintln!("gantry-bar: inline action failed: {e}");
+                    }
+                });
+            }
+
+            self.actions_box.append(&btn);
+            new_slots.push(ActionSlot {
+                id: act.id.clone(),
+                btn,
+                icon_name,
+                icon_area,
+                label: lbl,
+                cmd: cmd_rc,
+                palette: pal_rc,
+                is_red,
+            });
+        }
+        *self.action_slots.borrow_mut() = new_slots;
     }
 
     fn load_art_surface_cached(&self, path: &Path) -> bool {
@@ -771,10 +959,17 @@ fn instrument_label(
             .then(|| f.inferred_count_badge())
             .flatten()
             .map(|b| (b, false)),
-        "logbook" => show_value
-            .then(|| f.inferred_count_badge())
-            .flatten()
-            .map(|b| (b, false)),
+        "logbook" => {
+            if f.has_class("recording")
+                && let Some(ts) = f.format_elapsed()
+            {
+                return Some((ts, false));
+            }
+            show_value
+                .then(|| f.inferred_count_badge())
+                .flatten()
+                .map(|b| (b, false))
+        }
         "points" => points_label(lcfg, frame, show_value),
         "coupler" => show_value
             .then(|| {
@@ -1400,6 +1595,71 @@ fn draw_chrome_overlay(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, 
         set_hex(cr, &pal.bright, 1.0);
         let _ = cr.fill();
     }
+
+    // Micro Logbook mark-tick strip along the bottom edge while recording.
+    if st.id == "logbook"
+        && let Some(f) = st.frame.as_ref()
+        && f.has_class("recording")
+        && !f.marks.is_empty()
+    {
+        let bw = (w - 10.0).max(6.0);
+        let y = h - 4.8;
+        rounded_rect(cr, 5.0, y, bw, 2.0, 1.0);
+        set_hex(cr, &pal.ink, 0.28);
+        let _ = cr.fill();
+        for &m in &f.marks {
+            let tx = 5.0 + m.clamp(0.0, 1.0) * bw;
+            rounded_rect(cr, (tx - 1.2).max(5.0), y - 0.3, 2.4, 2.6, 1.0);
+            set_hex(cr, &pal.yellow, 0.96);
+            let _ = cr.fill();
+        }
+    }
+}
+
+fn draw_action_icon(
+    cr: &cairo::Context,
+    w: f64,
+    h: f64,
+    icon: &str,
+    pal: &Palette,
+    red_tone: bool,
+) {
+    let col = if red_tone { &pal.red } else { &pal.fg };
+    set_hex(cr, col, 0.95);
+    cr.set_line_width(1.3);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    match icon {
+        "flag" => {
+            cr.move_to(cx - 2.8, cy + 4.2);
+            cr.line_to(cx - 2.8, cy - 4.0);
+            let _ = cr.stroke();
+            cr.move_to(cx - 2.8, cy - 3.8);
+            cr.line_to(cx + 3.4, cy - 1.6);
+            cr.line_to(cx - 2.8, cy + 0.6);
+            cr.close_path();
+            let _ = cr.fill();
+        }
+        "note" => {
+            rounded_rect(cr, cx - 3.6, cy - 4.2, 7.2, 8.4, 1.2);
+            let _ = cr.stroke();
+            cr.move_to(cx - 1.8, cy - 1.2);
+            cr.line_to(cx + 1.8, cy - 1.2);
+            cr.move_to(cx - 1.8, cy + 1.5);
+            cr.line_to(cx + 1.0, cy + 1.5);
+            let _ = cr.stroke();
+        }
+        "stop" => {
+            rounded_rect(cr, cx - 3.2, cy - 3.2, 6.4, 6.4, 1.3);
+            let _ = cr.fill();
+        }
+        _ => {
+            cr.arc(cx, cy, 2.2, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+        }
+    }
 }
 
 fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -1824,5 +2084,20 @@ mod tests {
         assert!(lamp_needs_pulse("waybill", &frame("▤ 1", "needs-you")));
         assert!(lamp_needs_pulse("tannoy", &frame("Track", "playing")));
         assert!(!lamp_needs_pulse("switchyard", &frame("◆", "idle")));
+    }
+
+    #[test]
+    fn logbook_recording_shows_elapsed_even_without_show_value() {
+        let cfg = LampConfig::default();
+        let rec = LampFrame {
+            text: "◉ 00:14:22".into(),
+            class: ClassField::One("recording meeting".into()),
+            elapsed: Some(862),
+            ..Default::default()
+        };
+        assert_eq!(
+            instrument_label("logbook", &cfg, Some(&rec), true, false),
+            Some(("14:22".into(), false))
+        );
     }
 }
