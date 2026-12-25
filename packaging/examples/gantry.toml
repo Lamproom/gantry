@@ -24,7 +24,6 @@ desk = ["telegraph", "lineside", "layover", "daypress", "depot", "concourse", "p
 
 [workspaces]
 style = "tape"          # tape, rail, shapes, blueprint, heat, or text
-# Accepted but not applied yet in 0.5.1:
 # ignore_workspaces = ["^1[1-9]$", "^[2-9][0-9]+$"]   # workspaces to leave off the bar
 # show_window_icons = true                            # app icons on each workspace
 
@@ -64,4 +63,4 @@ shrink = ["window", "tannoy.text", "timetable.event"]
 # Per monitor, by connector name.
 # [monitors.DP-3]
 # hide = ["tray", "timetable"]   # module ids (or group members) to leave off this monitor
-# show_tray = false              # accepted but not applied yet in 0.5.1
+# show_tray = false              # leave the tray off this monitor
