@@ -109,7 +109,7 @@ esac
 
 run=()
 if command -v lowprio >/dev/null 2>&1; then
-  run=(env LOWPRIO_HERE=1 lowprio)
+  run=(env LOWPRIO_HERE=1 LOWPRIO_ONCE=1 lowprio)
 fi
 
 for p in $platforms; do
