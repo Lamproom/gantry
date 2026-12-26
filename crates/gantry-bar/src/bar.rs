@@ -4,8 +4,8 @@
 use crate::anim::AnimClock;
 use crate::compositor;
 use crate::edit::{self, EditAction};
-use crate::lamp_view::{LampWidget, lamp_highlight_tone, lamp_needs_pulse};
-use crate::tray::{self, TrayHandle, TraySnapshot, build_tray_pill};
+use crate::lamp_view::{LampWidget, SharedArtCache, lamp_highlight_tone};
+use crate::tray::{self, TrayHandle, TraySnapshot, populate_tray_pill};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
 use gantry::runner::{LampEvent, Supervisor, run_action};
@@ -13,11 +13,12 @@ use gantry_core::anchor::{WidgetRect, build_anchor};
 use gantry_core::config::{BarForm, BarPosition, Config, LampConfig, LampStyle, WorkspaceStyle};
 use gantry_core::discover::effective_lamps;
 use gantry_core::ipc::{
-    Command as IpcCommand, Reply, StatusSnapshot, lamps_socket_path, parse_push_line, socket_path,
+    Command as IpcCommand, Reply, StatusSnapshot, format_lamp_update_line, lamps_socket_path,
+    parse_push_line, socket_path,
 };
 use gantry_core::overflow::{OverflowSlot, solve_widths};
 use gantry_core::protocol::{ClassField, DayStrip, LampAction, LampFrame, LampTone, Tank};
-use gantry_core::theme::Palette;
+use gantry_core::theme::{Palette, PaletteRgba};
 use gantry_core::workspace::{
     ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title,
 };
@@ -31,6 +32,8 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +51,7 @@ enum Msg {
     Hypr(WorkspaceSnapshot),
     Tray(TraySnapshot),
     Ipc(IpcCommand, std::sync::mpsc::Sender<Reply>),
+    SubscribeLamps(SyncSender<Arc<str>>),
     ReloadConfig,
     MonitorsChanged,
     Quit,
@@ -66,19 +70,25 @@ struct SurfaceSlot {
     quiet_controls: Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
     ws_view: Option<WorkspaceView>,
     window_label: Option<gtk::Label>,
+    tray_box: Option<gtk::Box>,
     structure_key: String,
 }
 
 struct BarState {
     cfg: Config,
+    palette: Palette,
+    palette_rgba: PaletteRgba,
     lamps_cfg: BTreeMap<String, LampConfig>,
     frames: HashMap<String, LampFrame>,
     prev_highlights: HashMap<String, (Option<LampTone>, Option<String>)>,
     demo_gen: u64,
     demo_saved: HashMap<String, Option<LampFrame>>,
     hypr: WorkspaceSnapshot,
+    track_heat: Arc<AtomicBool>,
     tray: TraySnapshot,
     tray_handle: Option<TrayHandle>,
+    shared_art: SharedArtCache,
+    subscribers: Vec<SyncSender<Arc<str>>>,
     quiet_open: bool,
     editing: bool,
     visible: bool,
@@ -114,8 +124,12 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
 
     let lamps_cfg = effective_lamps(&cfg);
     let palette = Palette::resolve(&cfg.theme);
+    let palette_rgba = PaletteRgba::from_palette(&palette);
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&palette.to_css(&cfg));
+    let track_heat = Arc::new(AtomicBool::new(
+        cfg.workspaces.style == WorkspaceStyle::Heat,
+    ));
 
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
@@ -150,17 +164,22 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
 
     let state = Rc::new(RefCell::new(BarState {
         cfg,
+        palette,
+        palette_rgba,
         lamps_cfg,
         frames,
         prev_highlights: HashMap::new(),
         demo_gen: 0,
         demo_saved: HashMap::new(),
         hypr,
+        track_heat: Arc::clone(&track_heat),
         tray: TraySnapshot {
             items: vec![],
             steam_running: false,
         },
         tray_handle: None,
+        shared_art: Rc::new(RefCell::new(None)),
+        subscribers: Vec::new(),
         quiet_open: false,
         editing: false,
         visible: true,
@@ -191,7 +210,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
 
     // Start compositor-agnostic IPC event stream (Hyprland / sway / niri).
     let hypr_tx = tx.clone();
-    compositor::start(move |snap| {
+    compositor::start(track_heat, move |snap| {
         let _ = hypr_tx.send_blocking(Msg::Hypr(snap));
     });
 
@@ -283,46 +302,146 @@ fn classify_highlight_transition(
     }
 }
 
+fn refresh_palette(st: &mut BarState) {
+    st.palette = Palette::resolve(&st.cfg.theme);
+    st.palette_rgba = PaletteRgba::from_palette(&st.palette);
+    st.provider.load_from_string(&st.palette.to_css(&st.cfg));
+}
+
+fn broadcast_lamp_update(st: &mut BarState, id: &str, frame: &LampFrame) {
+    if st.subscribers.is_empty() {
+        return;
+    }
+    let Ok(line) = format_lamp_update_line(id, frame) else {
+        return;
+    };
+    let payload: Arc<str> = Arc::from(line);
+    st.subscribers
+        .retain(|tx| tx.try_send(Arc::clone(&payload)).is_ok());
+}
+
 fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: String, frame: LampFrame) {
-    let transition = {
+    let (transition, rebuild_indices) = {
         let mut st = state.borrow_mut();
+        if st.frames.get(&id) == Some(&frame) {
+            return;
+        }
         let next_hl = lamp_highlight_tone(&id, Some(&frame));
         let next_count = frame.inferred_count_badge();
         let prev = st
             .prev_highlights
             .insert(id.clone(), (next_hl, next_count.clone()));
+        let transition =
+            classify_highlight_transition(prev.as_ref(), next_hl, next_count.as_deref());
+        broadcast_lamp_update(&mut st, &id, &frame);
         st.frames.insert(id.clone(), frame);
-        classify_highlight_transition(prev.as_ref(), next_hl, next_count.as_deref())
-    };
-    update_pulse_flag(state);
-    {
-        let st = state.borrow();
-        for s in &st.surfaces {
+
+        let update_overlays = id == "points" || id == "logbook";
+        let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
+        let show_value = st
+            .lamps_cfg
+            .get(&id)
+            .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+        let frame_ref = st.frames.get(&id);
+        let mut rebuild = Vec::new();
+        for (idx, s) in st.surfaces.iter().enumerate() {
+            let key = surface_structure_key(
+                &st.cfg,
+                &st.lamps_cfg,
+                &st.frames,
+                &s.monitor_name,
+                st.quiet_open,
+            );
+            if key != s.structure_key {
+                rebuild.push(idx);
+                continue;
+            }
             if let HighlightTransition::Animate(next, animate) = transition {
+                s.anim.sync_highlight(&id, next, animate);
+            }
+            if let Some(lw) = s.lamp_widgets.get(&id) {
+                lw.update(
+                    frame_ref.cloned(),
+                    &st.palette_rgba,
+                    st.cfg.lamps.style,
+                    st.cfg.position,
+                    st.cfg.height,
+                    show_value,
+                );
+            }
+            if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
+                ws.update_overlays(ov);
+            }
+        }
+        (transition, rebuild)
+    };
+    for idx in rebuild_indices {
+        rebuild_surface_at(state, idx);
+        if let HighlightTransition::Animate(next, animate) = transition {
+            let st = state.borrow();
+            if let Some(s) = st.surfaces.get(idx) {
                 s.anim.sync_highlight(&id, next, animate);
             }
         }
     }
-    update_or_rerender(state);
 }
 
 fn apply_frame_clear(state: &Rc<RefCell<BarState>>, id: String) {
-    let transition = {
+    let (transition, rebuild_indices) = {
         let mut st = state.borrow_mut();
+        if st.frames.remove(&id).is_none() {
+            return;
+        }
         let prev = st.prev_highlights.insert(id.clone(), (None, None));
-        st.frames.remove(&id);
-        classify_highlight_transition(prev.as_ref(), None, None)
-    };
-    update_pulse_flag(state);
-    {
-        let st = state.borrow();
-        for s in &st.surfaces {
+        let transition = classify_highlight_transition(prev.as_ref(), None, None);
+
+        let update_overlays = id == "points" || id == "logbook";
+        let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
+        let show_value = st
+            .lamps_cfg
+            .get(&id)
+            .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+        let mut rebuild = Vec::new();
+        for (idx, s) in st.surfaces.iter().enumerate() {
+            let key = surface_structure_key(
+                &st.cfg,
+                &st.lamps_cfg,
+                &st.frames,
+                &s.monitor_name,
+                st.quiet_open,
+            );
+            if key != s.structure_key {
+                rebuild.push(idx);
+                continue;
+            }
             if let HighlightTransition::Animate(next, animate) = transition {
+                s.anim.sync_highlight(&id, next, animate);
+            }
+            if let Some(lw) = s.lamp_widgets.get(&id) {
+                lw.update(
+                    None,
+                    &st.palette_rgba,
+                    st.cfg.lamps.style,
+                    st.cfg.position,
+                    st.cfg.height,
+                    show_value,
+                );
+            }
+            if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
+                ws.update_overlays(ov);
+            }
+        }
+        (transition, rebuild)
+    };
+    for idx in rebuild_indices {
+        rebuild_surface_at(state, idx);
+        if let HighlightTransition::Animate(next, animate) = transition {
+            let st = state.borrow();
+            if let Some(s) = st.surfaces.get(idx) {
                 s.anim.sync_highlight(&id, next, animate);
             }
         }
     }
-    update_or_rerender(state);
 }
 
 fn demo_frame_for(id: &str, severity: &str) -> LampFrame {
@@ -529,24 +648,57 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
             apply_frame_highlight(state, ev.id, ev.frame);
         }
         Msg::Hypr(snap) => {
-            {
-                let mut st = state.borrow_mut();
-                if st.hypr == snap {
-                    return;
-                }
-                st.hypr = snap;
+            let mut st = state.borrow_mut();
+            if st.hypr == snap {
+                return;
             }
-            update_or_rerender(state);
+            let ws_changed = st.hypr.monitors != snap.monitors
+                || st.hypr.workspaces != snap.workspaces
+                || st.hypr.clients != snap.clients
+                || st.hypr.urgent_addresses != snap.urgent_addresses
+                || (st.cfg.workspaces.style == WorkspaceStyle::Heat && st.hypr.heat != snap.heat);
+            st.hypr = snap;
+            for s in &st.surfaces {
+                if ws_changed && let Some(ws) = &s.ws_view {
+                    ws.update_snapshot(&st.hypr);
+                }
+                if let Some(lbl) = &s.window_label {
+                    let max_chars = window_char_budget(&st.cfg, s.monitor_size.0);
+                    update_window_label(lbl, &st.hypr, &s.monitor_name, max_chars);
+                }
+            }
         }
         Msg::Tray(snap) => {
-            {
-                let mut st = state.borrow_mut();
-                if st.tray == snap {
-                    return;
-                }
-                st.tray = snap;
+            let mut st = state.borrow_mut();
+            if st.tray == snap {
+                return;
             }
-            rerender_all(state);
+            st.tray = snap;
+            if let Some(handle) = st.tray_handle.as_ref() {
+                for s in &st.surfaces {
+                    if let Some(pill) = &s.tray_box {
+                        populate_tray_pill(pill, &st.tray, &st.cfg.tray, handle, st.cfg.height);
+                    }
+                }
+            }
+        }
+        Msg::SubscribeLamps(sub_tx) => {
+            let mut st = state.borrow_mut();
+            let mut ids: Vec<&String> = st.frames.keys().collect();
+            ids.sort();
+            let mut alive = true;
+            for id in ids {
+                if let Some(frame) = st.frames.get(id)
+                    && let Ok(line) = format_lamp_update_line(id, frame)
+                    && sub_tx.try_send(Arc::from(line)).is_err()
+                {
+                    alive = false;
+                    break;
+                }
+            }
+            if alive {
+                st.subscribers.push(sub_tx);
+            }
         }
         Msg::ReloadConfig => {
             apply_reload(state);
@@ -573,8 +725,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                         } else {
                             st.cfg.theme = name;
                         }
-                        let pal = Palette::resolve(&st.cfg.theme);
-                        st.provider.load_from_string(&pal.to_css(&st.cfg));
+                        refresh_palette(&mut st);
                     }
                     rerender_all(state);
                     Reply::Ok
@@ -582,7 +733,10 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                 IpcCommand::SetWorkspaceStyle { style } => {
                     {
                         let mut st = state.borrow_mut();
-                        st.cfg.workspaces.style = parse_ws_style(&style);
+                        let next_style = parse_ws_style(&style);
+                        st.cfg.workspaces.style = next_style;
+                        st.track_heat
+                            .store(next_style == WorkspaceStyle::Heat, Ordering::Relaxed);
                     }
                     rerender_all(state);
                     Reply::Ok
@@ -616,6 +770,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
                     Reply::Ok
                 }
                 IpcCommand::DemoPulse { id } => start_demo_pulse(state, id),
+                IpcCommand::SubscribeLamps => Reply::Ok,
                 IpcCommand::Status => {
                     let st = state.borrow();
                     let mut lamps = st
@@ -660,6 +815,7 @@ fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
         }
         Msg::Quit => {
             let mut st = state.borrow_mut();
+            st.subscribers.clear();
             st.supervisor.take();
             for s in st.surfaces.drain(..) {
                 for lw in s.lamp_widgets.values() {
@@ -769,8 +925,6 @@ fn apply_reload(state: &Rc<RefCell<BarState>>) {
         if let Some(sup) = st.supervisor.as_mut() {
             sup.reconcile(&next_lamps);
         }
-        let pal = Palette::resolve(&cfg.theme);
-        st.provider.load_from_string(&pal.to_css(&cfg));
         let reserved = slot_reserved(&cfg);
         for s in &mut st.surfaces {
             apply_layer_geometry(&s.window, &cfg);
@@ -778,8 +932,13 @@ fn apply_reload(state: &Rc<RefCell<BarState>>) {
             s.root_box.set_valign(edge_align(cfg.position));
             s.reserved = reserved;
         }
+        st.track_heat.store(
+            cfg.workspaces.style == WorkspaceStyle::Heat,
+            Ordering::Relaxed,
+        );
         st.cfg = cfg;
         st.lamps_cfg = next_lamps;
+        refresh_palette(&mut st);
     }
     rerender_all(state);
 }
@@ -854,6 +1013,7 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
             quiet_controls: Vec::new(),
             ws_view: None,
             window_label: None,
+            tray_box: None,
             structure_key: String::new(),
         });
     }
@@ -862,25 +1022,15 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
     rerender_all(state);
 }
 
-fn update_pulse_flag(state: &Rc<RefCell<BarState>>) {
-    let st = state.borrow();
-    let any_pulse = st.frames.iter().any(|(id, f)| lamp_needs_pulse(id, f));
-    for s in &st.surfaces {
-        s.anim.set_active_pulse(any_pulse);
-    }
-}
-
 fn surface_structure_key(
     cfg: &Config,
     lamps_cfg: &BTreeMap<String, LampConfig>,
     frames: &HashMap<String, LampFrame>,
-    hypr: &WorkspaceSnapshot,
-    mon_name: &str,
+    _mon_name: &str,
     quiet_open: bool,
 ) -> String {
     let mut parts = vec![
         format!("q={quiet_open}"),
-        format!("w={}", active_window_class_title(hypr, mon_name).is_some()),
         format!("ws={:?}", cfg.workspaces.style),
         format!("ls={:?}", cfg.lamps.style),
         format!("sv={}", cfg.lamps.show_values),
@@ -897,210 +1047,170 @@ fn surface_structure_key(
     parts.join("|")
 }
 
-/// Updates existing widgets in-place when structural layout has not changed,
-/// avoiding GTK widget churn on every lamp tick or workspace event.
-fn update_or_rerender(state: &Rc<RefCell<BarState>>) {
-    let needs_rebuild = {
+fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
+    let (
+        cfg,
+        palette_rgba,
+        lamps_cfg,
+        frames,
+        hypr,
+        tray_snap,
+        tray_handle,
+        shared_art,
+        quiet_open,
+        mon_name,
+        mon_size,
+        window,
+        root_box,
+        anim,
+        prev_x,
+    ) = {
         let st = state.borrow();
-        let palette = Palette::resolve(&st.cfg.theme);
-        let overlays = build_ws_overlays(&st.frames);
-        let mut rebuild = false;
-        for s in &st.surfaces {
-            let key = surface_structure_key(
-                &st.cfg,
-                &st.lamps_cfg,
-                &st.frames,
-                &st.hypr,
-                &s.monitor_name,
-                st.quiet_open,
-            );
-            if key != s.structure_key {
-                rebuild = true;
-                continue;
+        let Some(s) = st.surfaces.get(idx) else {
+            return;
+        };
+        let mut captured_x = s.prev_x.clone();
+        for (k, w) in &s.pill_widgets {
+            if let Some(b) = w.compute_bounds(&s.window) {
+                captured_x.insert(k.clone(), b.x() as f64);
             }
-            for (id, lw) in &s.lamp_widgets {
-                let show_value = st
-                    .lamps_cfg
-                    .get(id)
-                    .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
-                lw.update(
-                    st.frames.get(id).cloned(),
-                    &palette,
-                    st.cfg.lamps.style,
-                    st.cfg.position,
-                    st.cfg.height,
-                    show_value,
-                );
-            }
-            if let Some(ws) = &s.ws_view {
-                ws.update(
-                    st.cfg.workspaces.style,
-                    &palette,
-                    &st.cfg.font,
-                    st.cfg.workspaces.show_window_icons,
-                    st.cfg.height,
-                    &st.hypr,
-                    &overlays,
-                );
-            }
-            if let Some(lbl) = &s.window_label
-                && let Some((cls, title)) = active_window_class_title(&st.hypr, &s.monitor_name)
-            {
-                let rewritten = rewrite_window_title(&cls, &title);
-                lbl.set_text(&clamp_chars(&rewritten, 52));
-            }
-            apply_overflow_budgets(
-                &st.cfg,
-                s.monitor_size.0,
-                &s.lamp_widgets,
-                s.window_label.as_ref(),
-            );
         }
-        rebuild
+        for lw in s.lamp_widgets.values() {
+            lw.dispose();
+        }
+        (
+            st.cfg.clone(),
+            st.palette_rgba,
+            st.lamps_cfg.clone(),
+            st.frames.clone(),
+            st.hypr.clone(),
+            st.tray.clone(),
+            st.tray_handle.clone(),
+            Rc::clone(&st.shared_art),
+            st.quiet_open,
+            s.monitor_name.clone(),
+            s.monitor_size,
+            s.window.clone(),
+            s.root_box.clone(),
+            s.anim.clone(),
+            captured_x,
+        )
     };
-    if needs_rebuild {
-        rerender_all(state);
+
+    anim.clear_targets();
+    anim.clear_ambient();
+    let mut pill_widgets = HashMap::new();
+    let mut lamp_widgets = HashMap::new();
+    let mut quiet_controls = Vec::new();
+    let mut ws_view = None;
+    let mut window_label = None;
+    let mut tray_box = None;
+    let start = build_side(
+        state,
+        &cfg,
+        &palette_rgba,
+        &lamps_cfg,
+        &frames,
+        &hypr,
+        &tray_snap,
+        tray_handle.as_ref(),
+        &shared_art,
+        quiet_open,
+        &cfg.layout.left,
+        &mon_name,
+        mon_size,
+        &window,
+        &anim,
+        &mut pill_widgets,
+        &mut lamp_widgets,
+        &mut quiet_controls,
+        &mut ws_view,
+        &mut window_label,
+        &mut tray_box,
+    );
+    let center = if cfg.layout.center.is_empty() {
+        None
+    } else {
+        Some(build_side(
+            state,
+            &cfg,
+            &palette_rgba,
+            &lamps_cfg,
+            &frames,
+            &hypr,
+            &tray_snap,
+            tray_handle.as_ref(),
+            &shared_art,
+            quiet_open,
+            &cfg.layout.center,
+            &mon_name,
+            mon_size,
+            &window,
+            &anim,
+            &mut pill_widgets,
+            &mut lamp_widgets,
+            &mut quiet_controls,
+            &mut ws_view,
+            &mut window_label,
+            &mut tray_box,
+        ))
+    };
+    let end = build_side(
+        state,
+        &cfg,
+        &palette_rgba,
+        &lamps_cfg,
+        &frames,
+        &hypr,
+        &tray_snap,
+        tray_handle.as_ref(),
+        &shared_art,
+        quiet_open,
+        &cfg.layout.right,
+        &mon_name,
+        mon_size,
+        &window,
+        &anim,
+        &mut pill_widgets,
+        &mut lamp_widgets,
+        &mut quiet_controls,
+        &mut ws_view,
+        &mut window_label,
+        &mut tray_box,
+    );
+    populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
+    apply_overflow_budgets(&cfg, mon_size.0, &lamp_widgets, window_label.as_ref());
+    seed_settled_highlights(&anim, &frames);
+    if let Some(ws) = ws_view.as_ref() {
+        ws.re_register_anim();
+    }
+    for lw in lamp_widgets.values() {
+        lw.re_register_anim();
+    }
+    for (id, w) in &pill_widgets {
+        if let (Some(&old_x), Some(b)) = (prev_x.get(id), w.compute_bounds(&window)) {
+            anim.trigger_flip(id, old_x - b.x() as f64);
+        }
+    }
+    let key = surface_structure_key(&cfg, &lamps_cfg, &frames, &mon_name, quiet_open);
+
+    let mut st = state.borrow_mut();
+    if let Some(slot) = st.surfaces.get_mut(idx) {
+        slot.prev_x = prev_x;
+        slot.pill_widgets = pill_widgets;
+        slot.lamp_widgets = lamp_widgets;
+        slot.quiet_controls = quiet_controls;
+        slot.ws_view = ws_view;
+        slot.window_label = window_label;
+        slot.tray_box = tray_box;
+        slot.structure_key = key;
     }
 }
 
 fn rerender_all(state: &Rc<RefCell<BarState>>) {
-    update_pulse_flag(state);
-    let st = state.borrow();
-    let cfg = st.cfg.clone();
-    let lamps_cfg = st.lamps_cfg.clone();
-    let frames = st.frames.clone();
-    let hypr = st.hypr.clone();
-    let tray_snap = st.tray.clone();
-    let tray_handle = st.tray_handle.clone();
-    let quiet_open = st.quiet_open;
-    let surfaces: Vec<_> = st
-        .surfaces
-        .iter()
-        .map(|s| {
-            let mut captured_x = s.prev_x.clone();
-            for (k, w) in &s.pill_widgets {
-                if let Some(b) = w.compute_bounds(&s.window) {
-                    captured_x.insert(k.clone(), b.x() as f64);
-                }
-            }
-            for lw in s.lamp_widgets.values() {
-                lw.dispose();
-            }
-            (
-                s.monitor_name.clone(),
-                s.monitor_size,
-                s.window.clone(),
-                s.root_box.clone(),
-                s.anim.clone(),
-                captured_x,
-            )
-        })
-        .collect();
-    drop(st);
-
-    let mut next_data = Vec::with_capacity(surfaces.len());
-    for (mon_name, mon_size, window, root_box, anim, prev_x) in surfaces {
-        anim.clear_targets();
-        let mut pill_widgets = HashMap::new();
-        let mut lamp_widgets = HashMap::new();
-        let mut quiet_controls = Vec::new();
-        let mut ws_view = None;
-        let mut window_label = None;
-        let start = build_side(
-            state,
-            &cfg,
-            &lamps_cfg,
-            &frames,
-            &hypr,
-            &tray_snap,
-            tray_handle.as_ref(),
-            quiet_open,
-            &cfg.layout.left,
-            &mon_name,
-            mon_size,
-            &window,
-            &anim,
-            &mut pill_widgets,
-            &mut lamp_widgets,
-            &mut quiet_controls,
-            &mut ws_view,
-            &mut window_label,
-        );
-        let center = if cfg.layout.center.is_empty() {
-            None
-        } else {
-            Some(build_side(
-                state,
-                &cfg,
-                &lamps_cfg,
-                &frames,
-                &hypr,
-                &tray_snap,
-                tray_handle.as_ref(),
-                quiet_open,
-                &cfg.layout.center,
-                &mon_name,
-                mon_size,
-                &window,
-                &anim,
-                &mut pill_widgets,
-                &mut lamp_widgets,
-                &mut quiet_controls,
-                &mut ws_view,
-                &mut window_label,
-            ))
-        };
-        let end = build_side(
-            state,
-            &cfg,
-            &lamps_cfg,
-            &frames,
-            &hypr,
-            &tray_snap,
-            tray_handle.as_ref(),
-            quiet_open,
-            &cfg.layout.right,
-            &mon_name,
-            mon_size,
-            &window,
-            &anim,
-            &mut pill_widgets,
-            &mut lamp_widgets,
-            &mut quiet_controls,
-            &mut ws_view,
-            &mut window_label,
-        );
-        populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
-        apply_overflow_budgets(&cfg, mon_size.0, &lamp_widgets, window_label.as_ref());
-        seed_settled_highlights(&anim, &frames);
-        for lw in lamp_widgets.values() {
-            lw.re_register_anim();
-        }
-        for (id, w) in &pill_widgets {
-            if let (Some(&old_x), Some(b)) = (prev_x.get(id), w.compute_bounds(&window)) {
-                anim.trigger_flip(id, old_x - b.x() as f64);
-            }
-        }
-        let key = surface_structure_key(&cfg, &lamps_cfg, &frames, &hypr, &mon_name, quiet_open);
-        next_data.push((
-            prev_x,
-            pill_widgets,
-            lamp_widgets,
-            quiet_controls,
-            ws_view,
-            window_label,
-            key,
-        ));
-    }
-    let mut st = state.borrow_mut();
-    for (slot, (px, pw, lw, qc, wv, wl, key)) in st.surfaces.iter_mut().zip(next_data) {
-        slot.prev_x = px;
-        slot.pill_widgets = pw;
-        slot.lamp_widgets = lw;
-        slot.quiet_controls = qc;
-        slot.ws_view = wv;
-        slot.window_label = wl;
-        slot.structure_key = key;
+    let count = state.borrow().surfaces.len();
+    for idx in 0..count {
+        rebuild_surface_at(state, idx);
     }
 }
 
@@ -1108,11 +1218,13 @@ fn rerender_all(state: &Rc<RefCell<BarState>>) {
 fn build_side(
     state: &Rc<RefCell<BarState>>,
     cfg: &Config,
+    palette_rgba: &PaletteRgba,
     lamps_cfg: &BTreeMap<String, LampConfig>,
     frames: &HashMap<String, LampFrame>,
     hypr: &WorkspaceSnapshot,
     tray_snap: &TraySnapshot,
     tray_handle: Option<&TrayHandle>,
+    shared_art: &SharedArtCache,
     quiet_open: bool,
     entries: &[String],
     mon_name: &str,
@@ -1124,6 +1236,7 @@ fn build_side(
     quiet_controls: &mut Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
     ws_view_slot: &mut Option<WorkspaceView>,
     window_label_slot: &mut Option<gtk::Label>,
+    tray_box_slot: &mut Option<gtk::Box>,
 ) -> gtk::Box {
     let side = gtk::Box::new(gtk::Orientation::Horizontal, cfg.spacing);
     side.set_valign(edge_align(cfg.position));
@@ -1148,7 +1261,17 @@ fn build_side(
                 let is_quiet_slot = lcfg.quiet_in.as_deref() == Some(group_name)
                     && frame.is_none_or(|f| f.is_quiet(&lcfg.quiet_classes));
                 let lw = build_lamp_widget(
-                    state, member, lcfg, frame, cfg, mon_name, mon_size, window, anim,
+                    state,
+                    member,
+                    lcfg,
+                    frame,
+                    cfg,
+                    *palette_rgba,
+                    mon_name,
+                    mon_size,
+                    window,
+                    anim,
+                    Rc::clone(shared_art),
                 );
                 let w = lw.widget();
                 lamp_widgets.insert(member.clone(), lw);
@@ -1177,8 +1300,7 @@ fn build_side(
                 chevron.set_content_height((cfg.height - 8).clamp(24, 32));
                 chevron.set_halign(gtk::Align::Center);
                 chevron.set_valign(gtk::Align::Center);
-                let dim_hex = Palette::resolve(&cfg.theme).dim;
-                let (dr, dg, db) = parse_hex_rgb(&dim_hex);
+                let (dr, dg, db, _) = palette_rgba.dim;
                 let open_draw = Rc::clone(&open_cell);
                 chevron.set_draw_func(move |_, cr, w, h| {
                     let cx = w as f64 * 0.5;
@@ -1236,13 +1358,12 @@ fn build_side(
 
         match entry.as_str() {
             "workspaces" => {
-                let palette = Palette::resolve(&cfg.theme);
                 let overlays = build_ws_overlays(frames);
                 let view = WorkspaceView::new(
                     mon_name.to_owned(),
                     cfg.workspaces.style,
                     cfg.workspaces.ignore_workspaces.clone(),
-                    palette,
+                    *palette_rgba,
                     cfg.font.clone(),
                     cfg.workspaces.show_window_icons,
                     cfg.height,
@@ -1258,20 +1379,18 @@ fn build_side(
                 side.append(&pill);
             }
             "window" => {
-                if let Some((cls, title)) = active_window_class_title(hypr, mon_name) {
-                    let rewritten = rewrite_window_title(&cls, &title);
-                    if !rewritten.is_empty() {
-                        let pill = make_pill(cfg, 0);
-                        let lbl = gtk::Label::new(Some(&clamp_chars(&rewritten, 52)));
-                        lbl.add_css_class("gantry-window");
-                        lbl.set_single_line_mode(true);
-                        lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                        lbl.set_max_width_chars(48);
-                        pill.append(&lbl);
-                        *window_label_slot = Some(lbl);
-                        side.append(&pill);
-                    }
-                }
+                let pill = make_pill(cfg, 0);
+                let lbl = gtk::Label::new(None);
+                lbl.add_css_class("gantry-window");
+                lbl.set_single_line_mode(true);
+                lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                lbl.set_max_width_chars(48);
+                pill.append(&lbl);
+                let max_chars = window_char_budget(cfg, mon_size.0);
+                update_window_label(&lbl, hypr, mon_name, max_chars);
+                *window_label_slot = Some(lbl);
+                pill_widgets.insert("window".into(), pill.clone().upcast());
+                side.append(&pill);
             }
             "tray" => {
                 let show_tray = cfg
@@ -1279,11 +1398,10 @@ fn build_side(
                     .get(mon_name)
                     .and_then(|m| m.show_tray)
                     .unwrap_or(true);
-                if show_tray
-                    && let Some(handle) = tray_handle
-                    && let Some(pill) =
-                        build_tray_pill(tray_snap, &cfg.tray, handle, cfg.position, cfg.height)
-                {
+                if show_tray && let Some(handle) = tray_handle {
+                    let pill = make_pill(cfg, 2);
+                    populate_tray_pill(&pill, tray_snap, &cfg.tray, handle, cfg.height);
+                    *tray_box_slot = Some(pill.clone());
                     pill_widgets.insert("tray".into(), pill.clone().upcast());
                     side.append(&pill);
                 }
@@ -1298,7 +1416,17 @@ fn build_side(
                 }
                 let pill = make_pill(cfg, 0);
                 let lw = build_lamp_widget(
-                    state, id, lcfg, frame, cfg, mon_name, mon_size, window, anim,
+                    state,
+                    id,
+                    lcfg,
+                    frame,
+                    cfg,
+                    *palette_rgba,
+                    mon_name,
+                    mon_size,
+                    window,
+                    anim,
+                    Rc::clone(shared_art),
                 );
                 let w = lw.widget();
                 lamp_widgets.insert(id.to_owned(), lw);
@@ -1447,7 +1575,12 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
             rerender_all(state);
         }
         EditAction::SetWsStyle(style) => {
-            state.borrow_mut().cfg.workspaces.style = style;
+            {
+                let mut st = state.borrow_mut();
+                st.cfg.workspaces.style = style;
+                st.track_heat
+                    .store(style == WorkspaceStyle::Heat, Ordering::Relaxed);
+            }
             rerender_all(state);
         }
         EditAction::SetLampStyle(style) => {
@@ -1463,8 +1596,7 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
                 } else {
                     st.cfg.theme = name;
                 }
-                let pal = Palette::resolve(&st.cfg.theme);
-                st.provider.load_from_string(&pal.to_css(&st.cfg));
+                refresh_palette(&mut st);
             }
             rerender_all(state);
         }
@@ -1487,39 +1619,53 @@ fn build_lamp_widget(
     lcfg: &LampConfig,
     frame: Option<&LampFrame>,
     cfg: &Config,
+    palette: PaletteRgba,
     mon_name: &str,
     mon_size: (f64, f64),
     window: &gtk::ApplicationWindow,
     anim: &AnimClock,
+    shared_art: SharedArtCache,
 ) -> LampWidget {
-    let palette = Palette::resolve(&cfg.theme);
     let anchor_for: Rc<dyn Fn(&gtk::Widget) -> bar_anchor::Anchor> = Rc::new({
-        let win = window.clone();
+        let win_weak = window.downgrade();
         let mname = mon_name.to_owned();
         let pos = cfg.position;
         let inset = cfg.edge_margin();
         let left_margin = cfg.margins[3] as f64;
         let cfg_h = cfg.height;
         move |w: &gtk::Widget| {
-            let live_h = win.height().max(cfg_h) as f64;
+            let (live_h, rect) = if let Some(win) = win_weak.upgrade() {
+                let h = win.height().max(cfg_h) as f64;
+                let r = w
+                    .compute_bounds(&win)
+                    .map(|b| WidgetRect {
+                        x: b.x() as f64 + left_margin,
+                        y: b.y() as f64,
+                        width: b.width() as f64,
+                        height: b.height() as f64,
+                    })
+                    .unwrap_or(WidgetRect {
+                        x: left_margin,
+                        y: 0.0,
+                        width: w.width() as f64,
+                        height: w.height() as f64,
+                    });
+                (h, r)
+            } else {
+                (
+                    cfg_h as f64,
+                    WidgetRect {
+                        x: left_margin,
+                        y: 0.0,
+                        width: w.width() as f64,
+                        height: w.height() as f64,
+                    },
+                )
+            };
             let live_reserved = match pos {
                 BarPosition::Top => [0.0, live_h + inset, 0.0, 0.0],
                 BarPosition::Bottom => [0.0, 0.0, 0.0, live_h + inset],
             };
-            let rect = w
-                .compute_bounds(&win)
-                .map(|b| WidgetRect {
-                    x: b.x() as f64 + left_margin,
-                    y: b.y() as f64,
-                    width: b.width() as f64,
-                    height: b.height() as f64,
-                })
-                .unwrap_or(WidgetRect {
-                    x: left_margin,
-                    y: 0.0,
-                    width: w.width() as f64,
-                    height: w.height() as f64,
-                });
             build_anchor(
                 Some(mname.clone()),
                 pos,
@@ -1540,44 +1686,42 @@ fn build_lamp_widget(
         cfg.height,
         cfg.lamp_show_value(lcfg),
         anim.clone(),
+        shared_art,
         Rc::clone(&anchor_for),
     );
     let btn = lw.button().clone();
 
-    let make_anchor = {
-        let af = Rc::clone(&anchor_for);
-        let w = lw.widget();
-        move || af(&w)
-    };
-
     {
         let st_click = Rc::clone(state);
         let id_owned = id.to_owned();
-        let btn_ref = btn.clone();
         let cmd_opt = lcfg.on_click.clone();
-        let anchor_fn = make_anchor.clone();
-        btn.connect_clicked(move |_| {
-            let (editing, summary, live_frame, is_parked, show_value) = {
+        let anchor_fn = Rc::clone(&anchor_for);
+        btn.connect_clicked(move |btn| {
+            let edit_ctx = {
                 let st = st_click.borrow();
-                let sum = st
-                    .supervisor
-                    .as_ref()
-                    .and_then(|sup| sup.summaries().into_iter().find(|s| s.id == id_owned));
-                let fr = st.frames.get(&id_owned).cloned();
-                let parked = st
-                    .lamps_cfg
-                    .get(&id_owned)
-                    .is_some_and(|l| l.quiet_in.is_some());
-                let sv = st
-                    .lamps_cfg
-                    .get(&id_owned)
-                    .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
-                (st.editing, sum, fr, parked, sv)
+                if st.editing {
+                    let sum = st
+                        .supervisor
+                        .as_ref()
+                        .and_then(|sup| sup.summary_of(&id_owned));
+                    let fr = st.frames.get(&id_owned).cloned();
+                    let parked = st
+                        .lamps_cfg
+                        .get(&id_owned)
+                        .is_some_and(|l| l.quiet_in.is_some());
+                    let sv = st
+                        .lamps_cfg
+                        .get(&id_owned)
+                        .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+                    Some((sum, fr, parked, sv))
+                } else {
+                    None
+                }
             };
-            if editing {
+            if let Some((summary, live_frame, is_parked, show_value)) = edit_ctx {
                 let st_cb = Rc::clone(&st_click);
                 edit::show_inspector_popover(
-                    &btn_ref,
+                    btn,
                     &id_owned,
                     summary.as_ref(),
                     live_frame.as_ref(),
@@ -1588,9 +1732,11 @@ fn build_lamp_widget(
                 return;
             }
             if let Some(cmd) = &cmd_opt {
-                let a = anchor_fn();
-                if let Err(e) = run_action(cmd, Some(&a), "gantry") {
-                    eprintln!("gantry-bar: click action failed: {e}");
+                let a = anchor_fn(btn.upcast_ref());
+                match run_action(cmd, Some(&a), "gantry") {
+                    Ok(Some(child)) => crate::reap_child(child),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("gantry-bar: click action failed: {e}"),
                 }
             }
         });
@@ -1599,7 +1745,7 @@ fn build_lamp_widget(
     if lcfg.on_click_right.is_some() || lcfg.on_click_middle.is_some() {
         let right = lcfg.on_click_right.clone();
         let middle = lcfg.on_click_middle.clone();
-        let anchor_fn = make_anchor.clone();
+        let anchor_fn = Rc::clone(&anchor_for);
         let gesture = gtk::GestureClick::new();
         gesture.set_button(0);
         gesture.connect_pressed(move |g, _, _, _| {
@@ -1608,9 +1754,13 @@ fn build_lamp_widget(
                 2 => middle.as_deref(),
                 _ => None,
             };
-            if let Some(c) = cmd {
-                let a = anchor_fn();
-                let _ = run_action(c, Some(&a), "gantry");
+            if let Some(c) = cmd
+                && let Some(w) = g.widget()
+            {
+                let a = anchor_fn(&w);
+                if let Ok(Some(child)) = run_action(c, Some(&a), "gantry") {
+                    crate::reap_child(child);
+                }
             }
         });
         btn.add_controller(gesture);
@@ -1628,8 +1778,10 @@ fn build_lamp_widget(
             } else {
                 None
             };
-            if let Some(c) = cmd {
-                let _ = run_action(c, None, "gantry");
+            if let Some(c) = cmd
+                && let Ok(Some(child)) = run_action(c, None, "gantry")
+            {
+                crate::reap_child(child);
             }
             glib::Propagation::Stop
         });
@@ -1639,17 +1791,20 @@ fn build_lamp_widget(
     lw
 }
 
-fn parse_hex_rgb(s: &str) -> (f64, f64, f64) {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix('#')
-        && hex.len() == 6
-    {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(97) as f64 / 255.0;
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(110) as f64 / 255.0;
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(136) as f64 / 255.0;
-        return (r, g, b);
+fn update_window_label(lbl: &gtk::Label, hypr: &WorkspaceSnapshot, mon_name: &str, max_chars: i32) {
+    let text = active_window_class_title(hypr, mon_name)
+        .map(|(cls, title)| clamp_chars(&rewrite_window_title(&cls, &title), 52))
+        .unwrap_or_default();
+    if lbl.text().as_str() != text {
+        lbl.set_text(&text);
     }
-    (0.38, 0.43, 0.53)
+    lbl.set_max_width_chars(max_chars.max(0));
+    if let Some(parent) = lbl.parent() {
+        let vis = max_chars > 2 && !text.is_empty();
+        if parent.is_visible() != vis {
+            parent.set_visible(vis);
+        }
+    }
 }
 
 fn clamp_chars(s: &str, max: usize) -> String {
@@ -1679,11 +1834,37 @@ fn start_ipc_server(tx: async_channel::Sender<Msg>) -> Option<SocketCleanup> {
     let cleanup = SocketCleanup(path);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().unwrap_or(stream));
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut reader = BufReader::new(stream);
             let mut line = String::new();
             if reader.read_line(&mut line).is_ok()
                 && let Ok(cmd) = serde_json::from_str::<IpcCommand>(line.trim())
             {
+                if matches!(cmd, IpcCommand::SubscribeLamps) {
+                    let mut writer = reader.into_inner();
+                    let _ = writer.set_read_timeout(None);
+                    let _ = writer.set_write_timeout(Some(Duration::from_millis(500)));
+                    let Ok(ack) = serde_json::to_string(&Reply::Ok) else {
+                        continue;
+                    };
+                    if writer.write_all(ack.as_bytes()).is_err()
+                        || writer.write_all(b"\n").is_err()
+                        || writer.flush().is_err()
+                    {
+                        continue;
+                    }
+                    let (sub_tx, sub_rx) = std::sync::mpsc::sync_channel::<Arc<str>>(256);
+                    if tx.send_blocking(Msg::SubscribeLamps(sub_tx)).is_ok() {
+                        std::thread::spawn(move || {
+                            while let Ok(payload) = sub_rx.recv() {
+                                if writer.write_all(payload.as_bytes()).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    continue;
+                }
                 let (rtx, rrx) = std::sync::mpsc::channel();
                 let _ = tx.send_blocking(Msg::Ipc(cmd, rtx));
                 let reply = rrx
@@ -1739,14 +1920,16 @@ fn start_lamps_socket_server(tx: async_channel::Sender<Msg>) -> Option<SocketCle
 }
 
 fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
-    let (app, cfg, lamps_cfg, frames, hypr) = {
+    let (app, cfg, palette_rgba, lamps_cfg, frames, hypr, shared_art) = {
         let st = state.borrow();
         (
             st.app.clone(),
             st.cfg.clone(),
+            st.palette_rgba,
             st.lamps_cfg.clone(),
             st.frames.clone(),
             st.hypr.clone(),
+            Rc::clone(&st.shared_art),
         )
     };
 
@@ -1784,6 +1967,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     let mut shoot_quiet = Vec::new();
     let mut shoot_ws = None;
     let mut shoot_wl = None;
+    let mut shoot_tray_box = None;
     let shoot_tray = TraySnapshot {
         items: vec![],
         steam_running: true,
@@ -1792,11 +1976,13 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     let start = build_side(
         state,
         &cfg,
+        &palette_rgba,
         &lamps_cfg,
         &frames,
         &hypr,
         &shoot_tray,
         Some(&shoot_tray_handle),
+        &shared_art,
         false,
         &cfg.layout.left,
         "DP-3",
@@ -1808,6 +1994,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &mut shoot_quiet,
         &mut shoot_ws,
         &mut shoot_wl,
+        &mut shoot_tray_box,
     );
     let center = if cfg.layout.center.is_empty() {
         None
@@ -1815,11 +2002,13 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         Some(build_side(
             state,
             &cfg,
+            &palette_rgba,
             &lamps_cfg,
             &frames,
             &hypr,
             &shoot_tray,
             Some(&shoot_tray_handle),
+            &shared_art,
             false,
             &cfg.layout.center,
             "DP-3",
@@ -1831,16 +2020,19 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
             &mut shoot_quiet,
             &mut shoot_ws,
             &mut shoot_wl,
+            &mut shoot_tray_box,
         ))
     };
     let end = build_side(
         state,
         &cfg,
+        &palette_rgba,
         &lamps_cfg,
         &frames,
         &hypr,
         &shoot_tray,
         Some(&shoot_tray_handle),
+        &shared_art,
         false,
         &cfg.layout.right,
         "DP-3",
@@ -1852,6 +2044,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &mut shoot_quiet,
         &mut shoot_ws,
         &mut shoot_wl,
+        &mut shoot_tray_box,
     );
     populate_root_box(&root, &start, center.as_ref(), &end, cfg.position);
     apply_overflow_budgets(&cfg, mon_size.0, &shoot_lamps, shoot_wl.as_ref());
@@ -1993,6 +2186,14 @@ fn compute_flex_char_budgets(
     out
 }
 
+fn window_char_budget(cfg: &Config, mon_w: f64) -> i32 {
+    let fixed_estimate_px = if mon_w >= 2000.0 { 1120.0 } else { 940.0 };
+    compute_flex_char_budgets(cfg, mon_w, fixed_estimate_px)
+        .get("window")
+        .copied()
+        .unwrap_or(48)
+}
+
 fn apply_overflow_budgets(
     cfg: &Config,
     mon_w: f64,
@@ -2006,7 +2207,7 @@ fn apply_overflow_budgets(
         let chars = budgets.get("window").copied().unwrap_or(48);
         lbl.set_max_width_chars(chars.max(0));
         if let Some(parent) = lbl.parent() {
-            parent.set_visible(chars > 2);
+            parent.set_visible(chars > 2 && !lbl.text().is_empty());
         }
     }
     if let Some(lw) = lamp_widgets.get("tannoy") {

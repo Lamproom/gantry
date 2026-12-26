@@ -5,6 +5,8 @@ use crate::hypr_ipc;
 use gantry_core::workspace::{WorkspaceSnapshot, parse_niri_snapshot, parse_sway_snapshot};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread;
 use std::time::Duration;
 
@@ -16,14 +18,14 @@ const SWAY_GET_OUTPUTS: u32 = 3;
 const SWAY_GET_TREE: u32 = 4;
 
 /// Starts the appropriate IPC listener for the active Wayland compositor.
-pub fn start<F>(on_snapshot: F)
+pub fn start<F>(track_heat: Arc<AtomicBool>, on_snapshot: F)
 where
     F: Fn(WorkspaceSnapshot) + Send + 'static,
 {
     match bar_anchor::compositor() {
         Some("sway") => start_sway(on_snapshot),
         Some("niri") => start_niri(on_snapshot),
-        _ => hypr_ipc::start(on_snapshot),
+        _ => hypr_ipc::start(track_heat, on_snapshot),
     }
 }
 

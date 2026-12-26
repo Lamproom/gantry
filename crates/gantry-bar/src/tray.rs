@@ -3,11 +3,11 @@
 //! Friends toggle/menu (retiring `tray-activate.py`, `steam-friends.sh`, and
 //! `steam-menu.xml`).
 
-use gantry_core::config::{BarPosition, TrayConfig};
+use gantry_core::config::TrayConfig;
 use gantry_core::workspace::{parse_hypr_clients, parse_hypr_monitors};
 use gtk::{gdk, glib, prelude::*};
-use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -170,6 +170,7 @@ struct WatcherState {
 
 struct WatcherObj {
     shared: Arc<Mutex<WatcherState>>,
+    tracked: Arc<Mutex<HashSet<String>>>,
     tx: async_channel::Sender<TrayBusEvent>,
 }
 
@@ -192,6 +193,13 @@ impl WatcherObj {
             {
                 let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 st.items.insert(key, (bus.clone(), path.clone()));
+            }
+            {
+                let mut tracked = self.tracked.lock().unwrap_or_else(|e| e.into_inner());
+                tracked.insert(bus.clone());
+                if let Some(s) = sender {
+                    tracked.insert(s.to_owned());
+                }
             }
             let _ = self.tx.send_blocking(TrayBusEvent::Registered(bus, path));
         }
@@ -360,13 +368,18 @@ where
         }
     };
 
-    // Steam process watcher (direct /proc scan, zero pgrep forks).
+    // Steam process watcher (cached PID check when running, 30s /proc scan fallback when absent).
     {
         let steam_flag = Arc::clone(&steam_flag);
         let emit = emit_snapshot.clone();
         thread::spawn(move || {
+            let mut cached_pid: Option<u32> = None;
             loop {
-                let running = is_steam_running();
+                let alive = cached_pid.is_some_and(is_pid_steam);
+                if !alive {
+                    cached_pid = find_steam_pid();
+                }
+                let running = cached_pid.is_some();
                 let changed = {
                     let mut st = steam_flag.lock().unwrap_or_else(|e| e.into_inner());
                     let c = *st != running;
@@ -376,7 +389,12 @@ where
                 if changed {
                     emit();
                 }
-                thread::sleep(Duration::from_secs(5));
+                let sleep_dur = if running {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(30)
+                };
+                thread::sleep(sleep_dur);
             }
         });
     }
@@ -389,6 +407,7 @@ where
         thread::spawn(move || {
             let (ev_tx, ev_rx) = async_channel::unbounded::<TrayBusEvent>();
             let shared = Arc::new(Mutex::new(WatcherState::default()));
+            let tracked = Arc::new(Mutex::new(HashSet::<String>::new()));
             let conn = match zbus::block_on(
                 zbus::connection::Builder::session()
                     .method_timeout(Duration::from_millis(800))
@@ -396,6 +415,7 @@ where
                         WATCHER_PATH,
                         WatcherObj {
                             shared: Arc::clone(&shared),
+                            tracked: Arc::clone(&tracked),
                             tx: ev_tx.clone(),
                         },
                     )
@@ -529,6 +549,7 @@ where
                     zbus::block_on(MessageStream::for_match_rule(rule_owner, &conn, None))
             {
                 let tx_owner = ev_tx.clone();
+                let tracked_owner = Arc::clone(&tracked);
                 thread::spawn(move || {
                     loop {
                         let next = zbus::block_on(std::future::poll_fn(|cx| {
@@ -543,6 +564,15 @@ where
                                     && !old_owner.is_empty()
                                     && new_owner.is_empty()
                                 {
+                                    let is_tracked = {
+                                        let set =
+                                            tracked_owner.lock().unwrap_or_else(|e| e.into_inner());
+                                        set.contains(&old_owner)
+                                            || (!name.is_empty() && set.contains(&name))
+                                    };
+                                    if !is_tracked {
+                                        continue;
+                                    }
                                     let send_old = tx_owner
                                         .send_blocking(TrayBusEvent::Unregistered(
                                             old_owner.clone(),
@@ -605,6 +635,13 @@ where
                     TrayBusEvent::Registered(bus, path) => {
                         if let Some(item) = query_sni_item(&conn, &bus, &path) {
                             let key = item.key.clone();
+                            {
+                                let mut set = tracked.lock().unwrap_or_else(|e| e.into_inner());
+                                set.insert(item.bus.clone());
+                                if !item.unique_owner.is_empty() {
+                                    set.insert(item.unique_owner.clone());
+                                }
+                            }
                             items_bg
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -622,19 +659,39 @@ where
                         }
                     }
                     TrayBusEvent::Unregistered(bus) => {
-                        let removed: Vec<String> = {
+                        let (removed, stale_names) = {
                             let mut map = items_bg.lock().unwrap_or_else(|e| e.into_inner());
                             let keys: Vec<String> = map
                                 .iter()
                                 .filter(|(_, it)| matches_bus_name(it, &bus))
                                 .map(|(k, _)| k.clone())
                                 .collect();
+                            let mut dropped_names = HashSet::new();
                             for k in &keys {
-                                map.remove(k);
+                                if let Some(it) = map.remove(k) {
+                                    dropped_names.insert(it.bus);
+                                    if !it.unique_owner.is_empty() {
+                                        dropped_names.insert(it.unique_owner);
+                                    }
+                                }
                             }
-                            keys
+                            if !dropped_names.is_empty() {
+                                for it in map.values() {
+                                    dropped_names.remove(&it.bus);
+                                    if !it.unique_owner.is_empty() {
+                                        dropped_names.remove(&it.unique_owner);
+                                    }
+                                }
+                            }
+                            (keys, dropped_names)
                         };
                         if !removed.is_empty() {
+                            if !stale_names.is_empty() {
+                                let mut set = tracked.lock().unwrap_or_else(|e| e.into_inner());
+                                for n in &stale_names {
+                                    set.remove(n);
+                                }
+                            }
                             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                             for k in &removed {
                                 st.items.remove(k);
@@ -663,11 +720,19 @@ where
                         let mut changed = false;
                         for (b, p) in targets {
                             if let Some(updated) = query_sni_item(&conn, &b, &p) {
-                                items_bg
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(updated.key.clone(), updated);
-                                changed = true;
+                                let mut map = items_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                if map.get(&updated.key) != Some(&updated) {
+                                    {
+                                        let mut set =
+                                            tracked.lock().unwrap_or_else(|e| e.into_inner());
+                                        set.insert(updated.bus.clone());
+                                        if !updated.unique_owner.is_empty() {
+                                            set.insert(updated.unique_owner.clone());
+                                        }
+                                    }
+                                    map.insert(updated.key.clone(), updated);
+                                    changed = true;
+                                }
                             }
                         }
                         if changed {
@@ -682,6 +747,24 @@ where
     TrayHandle { conn: conn_slot }
 }
 
+fn get_all_props(
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+) -> Option<HashMap<String, OwnedVariant>> {
+    let msg = zbus::block_on(conn.call_method(
+        Some(bus),
+        path,
+        Some(PROPS_IFACE),
+        "GetAll",
+        &(SNI_IFACE,),
+    ))
+    .ok()?;
+    msg.body()
+        .deserialize::<HashMap<String, OwnedVariant>>()
+        .ok()
+}
+
 fn get_prop(conn: &Connection, bus: &str, path: &str, prop: &str) -> Option<OwnedVariant> {
     let msg = zbus::block_on(conn.call_method(
         Some(bus),
@@ -694,29 +777,27 @@ fn get_prop(conn: &Connection, bus: &str, path: &str, prop: &str) -> Option<Owne
     msg.body().deserialize::<OwnedVariant>().ok()
 }
 
-fn prop_string(conn: &Connection, bus: &str, path: &str, prop: &str) -> String {
-    get_prop(conn, bus, path, prop)
-        .and_then(|v| match &*v {
-            Variant::Str(s) => Some(s.to_string()),
-            Variant::ObjectPath(p) => Some(p.to_string()),
-            _ => None,
-        })
-        .unwrap_or_default()
+fn variant_string(v: &Variant<'_>) -> Option<String> {
+    match v {
+        Variant::Str(s) => Some(s.to_string()),
+        Variant::ObjectPath(p) => Some(p.to_string()),
+        Variant::Variant(inner) => variant_string(inner),
+        _ => None,
+    }
 }
 
-fn prop_bool(conn: &Connection, bus: &str, path: &str, prop: &str) -> bool {
-    get_prop(conn, bus, path, prop)
-        .and_then(|v| match &*v {
-            Variant::Bool(b) => Some(*b),
-            _ => None,
-        })
-        .unwrap_or(false)
+fn variant_bool(v: &Variant<'_>) -> Option<bool> {
+    match v {
+        Variant::Bool(b) => Some(*b),
+        Variant::Variant(inner) => variant_bool(inner),
+        _ => None,
+    }
 }
 
-fn prop_pixmap(conn: &Connection, bus: &str, path: &str, prop: &str) -> Option<RgbaIcon> {
-    let v = get_prop(conn, bus, path, prop)?;
-    let arr = match &*v {
+fn variant_pixmap(v: &Variant<'_>) -> Option<RgbaIcon> {
+    let arr = match v {
         Variant::Array(a) => a,
+        Variant::Variant(inner) => return variant_pixmap(inner),
         _ => return None,
     };
     // Pick the pixmap closest to 22-32 px.
@@ -759,6 +840,52 @@ fn prop_pixmap(conn: &Connection, bus: &str, path: &str, prop: &str) -> Option<R
     best
 }
 
+fn prop_string(
+    all: Option<&HashMap<String, OwnedVariant>>,
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    prop: &str,
+) -> String {
+    if let Some(map) = all {
+        return map
+            .get(prop)
+            .and_then(|v| variant_string(v))
+            .unwrap_or_default();
+    }
+    get_prop(conn, bus, path, prop)
+        .and_then(|v| variant_string(&v))
+        .unwrap_or_default()
+}
+
+fn prop_bool(
+    all: Option<&HashMap<String, OwnedVariant>>,
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    prop: &str,
+) -> bool {
+    if let Some(map) = all {
+        return map.get(prop).and_then(|v| variant_bool(v)).unwrap_or(false);
+    }
+    get_prop(conn, bus, path, prop)
+        .and_then(|v| variant_bool(&v))
+        .unwrap_or(false)
+}
+
+fn prop_pixmap(
+    all: Option<&HashMap<String, OwnedVariant>>,
+    conn: &Connection,
+    bus: &str,
+    path: &str,
+    prop: &str,
+) -> Option<RgbaIcon> {
+    if let Some(map) = all {
+        return map.get(prop).and_then(|v| variant_pixmap(v));
+    }
+    get_prop(conn, bus, path, prop).and_then(|v| variant_pixmap(&v))
+}
+
 fn resolve_unique_owner(conn: &Connection, bus: &str) -> String {
     if bus.starts_with(':') {
         return bus.to_owned();
@@ -777,33 +904,35 @@ fn resolve_unique_owner(conn: &Connection, bus: &str) -> String {
 
 fn query_sni_item(conn: &Connection, bus: &str, path: &str) -> Option<TrayItem> {
     let unique_owner = resolve_unique_owner(conn, bus);
-    let id = prop_string(conn, bus, path, "Id");
+    let all = get_all_props(conn, bus, path).filter(|m| m.contains_key("Id"));
+    let all_ref = all.as_ref();
+    let id = prop_string(all_ref, conn, bus, path, "Id");
     if id.is_empty() {
         return None;
     }
-    let title = prop_string(conn, bus, path, "Title");
-    let status = prop_string(conn, bus, path, "Status");
+    let title = prop_string(all_ref, conn, bus, path, "Title");
+    let status = prop_string(all_ref, conn, bus, path, "Status");
     let is_attention = status.eq_ignore_ascii_case("NeedsAttention");
     let icon_name = if is_attention {
-        let att = prop_string(conn, bus, path, "AttentionIconName");
+        let att = prop_string(all_ref, conn, bus, path, "AttentionIconName");
         if att.is_empty() {
-            prop_string(conn, bus, path, "IconName")
+            prop_string(all_ref, conn, bus, path, "IconName")
         } else {
             att
         }
     } else {
-        prop_string(conn, bus, path, "IconName")
+        prop_string(all_ref, conn, bus, path, "IconName")
     };
-    let icon_theme_path = prop_string(conn, bus, path, "IconThemePath");
+    let icon_theme_path = prop_string(all_ref, conn, bus, path, "IconThemePath");
     let icon_pixmap = if is_attention {
-        prop_pixmap(conn, bus, path, "AttentionIconPixmap")
-            .or_else(|| prop_pixmap(conn, bus, path, "IconPixmap"))
+        prop_pixmap(all_ref, conn, bus, path, "AttentionIconPixmap")
+            .or_else(|| prop_pixmap(all_ref, conn, bus, path, "IconPixmap"))
     } else {
-        prop_pixmap(conn, bus, path, "IconPixmap")
+        prop_pixmap(all_ref, conn, bus, path, "IconPixmap")
     };
-    let overlay_pixmap = prop_pixmap(conn, bus, path, "OverlayIconPixmap");
-    let menu_path = prop_string(conn, bus, path, "Menu");
-    let item_is_menu = prop_bool(conn, bus, path, "ItemIsMenu");
+    let overlay_pixmap = prop_pixmap(all_ref, conn, bus, path, "OverlayIconPixmap");
+    let menu_path = prop_string(all_ref, conn, bus, path, "Menu");
+    let item_is_menu = prop_bool(all_ref, conn, bus, path, "ItemIsMenu");
     let tooltip = if title.is_empty() {
         id.clone()
     } else {
@@ -911,24 +1040,30 @@ fn parse_dbusmenu_node(v: &Variant<'_>) -> Option<MenuEntry> {
     })
 }
 
-/// Checks `/proc/<pid>/comm == "steam"` directly (zero `pgrep` forks).
-pub fn is_steam_running() -> bool {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
-    };
+fn is_pid_steam(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|comm| comm.trim() == "steam")
+}
+
+fn find_steam_pid() -> Option<u32> {
+    let entries = std::fs::read_dir("/proc").ok()?;
     for e in entries.flatten() {
         let name = e.file_name();
-        let s = name.to_string_lossy();
-        if !s.chars().all(|c| c.is_ascii_digit()) {
+        let Some(s) = name.to_str() else { continue };
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        if let Ok(comm) = std::fs::read_to_string(e.path().join("comm"))
-            && comm.trim() == "steam"
-        {
-            return true;
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if is_pid_steam(pid) {
+            return Some(pid);
         }
     }
-    false
+    None
+}
+
+/// Checks `/proc/<pid>/comm == "steam"` directly (zero `pgrep` forks).
+#[allow(dead_code)]
+pub fn is_steam_running() -> bool {
+    find_steam_pid().is_some()
 }
 
 /// Toggles Steam's floating Friends List directly via Hyprland IPC (retires `steam-friends.sh`).
@@ -967,27 +1102,34 @@ pub fn toggle_steam_friends() {
             }
             return;
         }
-        spawn_detached("steam", &["steam://open/friends"]);
+        if let Some(child) = spawn_detached("steam", &["steam://open/friends"]) {
+            crate::reap_child(child);
+        }
     });
 }
 
-fn spawn_detached(bin: &str, args: &[&str]) {
-    let _ = Command::new(bin)
+fn spawn_detached(bin: &str, args: &[&str]) -> Option<Child> {
+    Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn();
+        .spawn()
+        .ok()
 }
 
-/// Builds the GTK4 tray pill widget for one monitor surface.
-pub fn build_tray_pill(
+/// Populates a persistent tray pill container in-place and toggles its visibility.
+pub fn populate_tray_pill(
+    pill: &gtk::Box,
     snapshot: &TraySnapshot,
     cfg: &TrayConfig,
     handle: &TrayHandle,
-    position: BarPosition,
     bar_height: i32,
-) -> Option<gtk::Box> {
+) -> bool {
+    while let Some(child) = pill.first_child() {
+        pill.remove(&child);
+    }
+
     let visible_items: Vec<&TrayItem> = snapshot
         .items
         .iter()
@@ -996,16 +1138,11 @@ pub fn build_tray_pill(
         .collect();
 
     if visible_items.is_empty() && !(cfg.steam_friends && snapshot.steam_running) {
-        return None;
+        pill.set_visible(false);
+        return false;
     }
 
     let icon_px = (bar_height - 16).clamp(18, 22);
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-    pill.add_css_class("gantry-pill");
-    pill.set_valign(match position {
-        BarPosition::Top => gtk::Align::Start,
-        BarPosition::Bottom => gtk::Align::End,
-    });
 
     if cfg.steam_friends && snapshot.steam_running {
         let btn = gtk::Button::with_label("\u{f1b6}");
@@ -1019,9 +1156,12 @@ pub fn build_tray_pill(
         });
         let right = gtk::GestureClick::new();
         right.set_button(3);
-        let btn_ref = btn.clone();
-        right.connect_pressed(move |_, _, _, _| {
-            show_steam_menu(&btn_ref);
+        right.connect_pressed(|g, _, _, _| {
+            if let Some(w) = g.widget()
+                && let Ok(b) = w.downcast::<gtk::Button>()
+            {
+                show_steam_menu(&b);
+            }
         });
         btn.add_controller(right);
         pill.append(&btn);
@@ -1045,15 +1185,14 @@ pub fn build_tray_pill(
             let h = handle.clone();
             let it = item.clone();
             let focus_ws = focus_workspace_for_item(&item.id, &cfg.focus_map);
-            let btn_ref = btn.clone();
-            btn.connect_clicked(move |_| {
+            btn.connect_clicked(move |btn| {
                 let token = gdk::Display::default().and_then(|d| {
                     let ctx = d.app_launch_context();
                     ctx.startup_notify_id(None::<&gtk::gio::AppInfo>, &[])
                         .map(|g| g.to_string())
                 });
                 if it.item_is_menu {
-                    open_sni_menu(&btn_ref, &h, &it);
+                    open_sni_menu(btn, &h, &it);
                 } else {
                     h.activate(&it, 0, 0, token, focus_ws);
                 }
@@ -1064,11 +1203,14 @@ pub fn build_tray_pill(
         {
             let h = handle.clone();
             let it = item.clone();
-            let btn_ref = btn.clone();
             let right = gtk::GestureClick::new();
             right.set_button(3);
-            right.connect_pressed(move |_, _, _, _| {
-                open_sni_menu(&btn_ref, &h, &it);
+            right.connect_pressed(move |g, _, _, _| {
+                if let Some(w) = g.widget()
+                    && let Ok(b) = w.downcast::<gtk::Button>()
+                {
+                    open_sni_menu(&b, &h, &it);
+                }
             });
             btn.add_controller(right);
         }
@@ -1076,7 +1218,8 @@ pub fn build_tray_pill(
         pill.append(&btn);
     }
 
-    Some(pill)
+    pill.set_visible(true);
+    true
 }
 
 fn render_tray_icon(item: &TrayItem, icon_px: i32) -> Option<gtk::Widget> {
@@ -1089,7 +1232,13 @@ fn render_tray_icon(item: &TrayItem, icon_px: i32) -> Option<gtk::Widget> {
         if let Some(display) = gdk::Display::default() {
             let theme = gtk::IconTheme::for_display(&display);
             if !item.icon_theme_path.is_empty() {
-                theme.add_search_path(&item.icon_theme_path);
+                let already = theme
+                    .search_path()
+                    .iter()
+                    .any(|p| p.as_os_str() == item.icon_theme_path.as_str());
+                if !already {
+                    theme.add_search_path(&item.icon_theme_path);
+                }
             }
             if theme.has_icon(&item.icon_name) {
                 let img = gtk::Image::from_icon_name(&item.icon_name);
@@ -1118,6 +1267,12 @@ fn render_tray_icon(item: &TrayItem, icon_px: i32) -> Option<gtk::Widget> {
     None
 }
 
+fn spawn_and_reap(bin: &str, args: &[&str]) {
+    if let Some(child) = spawn_detached(bin, args) {
+        crate::reap_child(child);
+    }
+}
+
 fn show_steam_menu(parent: &gtk::Button) {
     let pop = gtk::Popover::new();
     pop.set_parent(parent);
@@ -1126,13 +1281,13 @@ fn show_steam_menu(parent: &gtk::Button) {
     let entries: &[(&str, fn())] = &[
         ("Friends List", toggle_steam_friends),
         ("Library", || {
-            spawn_detached("steam", &["steam://open/games"])
+            spawn_and_reap("steam", &["steam://open/games"])
         }),
-        ("Store", || spawn_detached("steam", &["steam://open/store"])),
+        ("Store", || spawn_and_reap("steam", &["steam://open/store"])),
         ("Settings", || {
-            spawn_detached("steam", &["steam://open/settings"])
+            spawn_and_reap("steam", &["steam://open/settings"])
         }),
-        ("Exit Steam", || spawn_detached("steam", &["-shutdown"])),
+        ("Exit Steam", || spawn_and_reap("steam", &["-shutdown"])),
     ];
     for (idx, (label, action)) in entries.iter().enumerate() {
         if idx == 4 {
@@ -1140,10 +1295,12 @@ fn show_steam_menu(parent: &gtk::Button) {
         }
         let b = gtk::Button::with_label(label);
         b.add_css_class("gantry-menu-item");
-        let pop_close = pop.clone();
+        let pop_weak = pop.downgrade();
         let act = *action;
         b.connect_clicked(move |_| {
-            pop_close.popdown();
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
             act();
         });
         box_.append(&b);
@@ -1154,18 +1311,39 @@ fn show_steam_menu(parent: &gtk::Button) {
 }
 
 fn open_sni_menu(parent: &gtk::Button, handle: &TrayHandle, item: &TrayItem) {
-    let entries = handle.fetch_menu(item);
-    if entries.is_empty() {
-        return;
-    }
-    let pop = gtk::Popover::new();
-    pop.set_parent(parent);
-    pop.add_css_class("gantry-popover");
-    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    populate_menu_box(&box_, &entries, &pop, handle, &item.bus, &item.menu_path);
-    pop.set_child(Some(&box_));
-    pop.connect_closed(|p| p.unparent());
-    pop.popup();
+    let parent_weak = parent.downgrade();
+    let h_fetch = handle.clone();
+    let it = item.clone();
+    let (tx, rx) = async_channel::bounded::<Vec<MenuEntry>>(1);
+    thread::spawn(move || {
+        let entries = h_fetch.fetch_menu(&it);
+        let _ = tx.send_blocking(entries);
+    });
+    let h_ui = handle.clone();
+    let bus = item.bus.clone();
+    let menu_path = item.menu_path.clone();
+    glib::spawn_future_local(async move {
+        let Ok(entries) = rx.recv().await else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let Some(parent) = parent_weak.upgrade() else {
+            return;
+        };
+        if !parent.is_mapped() {
+            return;
+        }
+        let pop = gtk::Popover::new();
+        pop.set_parent(&parent);
+        pop.add_css_class("gantry-popover");
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        populate_menu_box(&box_, &entries, &pop, &h_ui, &bus, &menu_path);
+        pop.set_child(Some(&box_));
+        pop.connect_closed(|p| p.unparent());
+        pop.popup();
+    });
 }
 
 fn populate_menu_box(
@@ -1193,12 +1371,14 @@ fn populate_menu_box(
         b.add_css_class("gantry-menu-item");
         b.set_sensitive(entry.enabled);
         let h = handle.clone();
-        let pop = root_pop.clone();
+        let pop_weak = root_pop.downgrade();
         let b_str = bus.to_owned();
         let m_str = menu_path.to_owned();
         let eid = entry.id;
         b.connect_clicked(move |_| {
-            pop.popdown();
+            if let Some(p) = pop_weak.upgrade() {
+                p.popdown();
+            }
             h.send_menu_click(b_str.clone(), m_str.clone(), eid);
         });
         container.append(&b);

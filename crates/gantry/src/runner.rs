@@ -11,7 +11,7 @@ use gantry_core::ipc::LampSummary;
 use gantry_core::protocol::LampFrame;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -123,28 +123,16 @@ impl Supervisor {
         let mut out: Vec<LampSummary> = self
             .lamps
             .iter()
-            .map(|(id, m)| {
-                let mut st = m.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                if let Some(pid) = st.pid {
-                    st.rss_kib = read_rss_kib(pid);
-                }
-                let (quiet, text) = match &st.last_frame {
-                    Some(f) => (f.is_quiet(&m.quiet_classes), f.text.clone()),
-                    None => (false, String::new()),
-                };
-                LampSummary {
-                    id: id.clone(),
-                    pid: st.pid,
-                    rss_kib: st.rss_kib,
-                    restarts: st.restarts,
-                    last_latency_us: st.last_latency_us,
-                    quiet,
-                    text,
-                }
-            })
+            .map(|(id, m)| build_summary(id, m))
             .collect();
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+
+    /// Returns a summary for a single supervised lamp, reading `/proc` only for that PID.
+    pub fn summary_of(&self, id: &str) -> Option<LampSummary> {
+        let m = self.lamps.get(id)?;
+        Some(build_summary(id, m))
     }
 
     pub fn active_count(&self) -> usize {
@@ -160,6 +148,26 @@ impl Drop for Supervisor {
                 m.shutdown();
             }
         }
+    }
+}
+
+fn build_summary(id: &str, m: &ManagedLamp) -> LampSummary {
+    let mut st = m.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(pid) = st.pid {
+        st.rss_kib = read_rss_kib(pid);
+    }
+    let (quiet, text) = match &st.last_frame {
+        Some(f) => (f.is_quiet(&m.quiet_classes), f.text.clone()),
+        None => (false, String::new()),
+    };
+    LampSummary {
+        id: id.to_owned(),
+        pid: st.pid,
+        rss_kib: st.rss_kib,
+        restarts: st.restarts,
+        last_latency_us: st.last_latency_us,
+        quiet,
+        text,
     }
 }
 
@@ -227,16 +235,23 @@ fn spawn_lamp(
                     let start = Instant::now();
                     if let Some(frame) = LampFrame::parse_line(&line) {
                         let latency_us = start.elapsed().as_micros() as u64;
-                        {
+                        let changed = {
                             let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_latency_us = latency_us;
-                            st.last_frame = Some(frame.clone());
+                            if st.last_frame.as_ref() == Some(&frame) {
+                                false
+                            } else {
+                                st.last_frame = Some(frame.clone());
+                                true
+                            }
+                        };
+                        if changed {
+                            on_event(LampEvent {
+                                id: t_id.clone(),
+                                frame,
+                                latency_us,
+                            });
                         }
-                        on_event(LampEvent {
-                            id: t_id.clone(),
-                            frame,
-                            latency_us,
-                        });
                     }
                 }
             }
@@ -323,10 +338,15 @@ pub fn read_rss_kib(pid: u32) -> u64 {
 
 /// Spawns a click/scroll action detached, handing Gantry's exact widget rect to
 /// `bar-anchor` both via environment variables and `bar-click.json`.
-pub fn run_action(cmd: &str, anchor: Option<&bar_anchor::Anchor>, bar_ns: &str) -> Result<()> {
+/// Returns the spawned `Child` so callers can reap it without ignoring `SIGCHLD`.
+pub fn run_action(
+    cmd: &str,
+    anchor: Option<&bar_anchor::Anchor>,
+    bar_ns: &str,
+) -> Result<Option<Child>> {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let mut proc_cmd = Command::new("sh");
     proc_cmd
@@ -341,10 +361,10 @@ pub fn run_action(cmd: &str, anchor: Option<&bar_anchor::Anchor>, bar_ns: &str) 
         }
         proc_cmd.env(bar_anchor::handoff::ENV_BAR, bar_ns);
     }
-    proc_cmd
+    let child = proc_cmd
         .spawn()
         .with_context(|| format!("failed to launch action: {trimmed}"))?;
-    Ok(())
+    Ok(Some(child))
 }
 
 #[cfg(test)]
@@ -405,5 +425,36 @@ mod tests {
         assert_eq!(shell_exec_cmd("rh bar"), "exec rh bar");
         assert_eq!(shell_exec_cmd("a | b"), "a | b");
         assert_eq!(shell_exec_cmd("exec foo"), "exec foo");
+    }
+
+    #[test]
+    fn run_action_returns_reapable_child() {
+        assert!(run_action("   ", None, "gantry").unwrap().is_none());
+        let mut child = run_action("true", None, "gantry").unwrap().unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn supervisor_deduplicates_unchanged_frames() {
+        let (tx, rx) = mpsc::channel::<LampEvent>();
+        let mut sup = Supervisor::new(
+            1,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        let mut cfg = BTreeMap::new();
+        cfg.insert(
+            "dedup".into(),
+            LampConfig {
+                exec: r#"sh -c 'echo "{\"text\":\"same\",\"class\":\"ok\"}"; echo "{\"text\":\"same\",\"class\":\"ok\"}"; echo "{\"text\":\"next\",\"class\":\"ok\"}"; sleep 30'"#.into(),
+                ..Default::default()
+            },
+        );
+        sup.reconcile(&cfg);
+        let ev1 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let ev2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(ev1.frame.text, "same");
+        assert_eq!(ev2.frame.text, "next");
     }
 }

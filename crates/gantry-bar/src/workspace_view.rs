@@ -3,7 +3,7 @@
 
 use crate::anim::AnimClock;
 use gantry_core::config::WorkspaceStyle;
-use gantry_core::theme::Palette;
+use gantry_core::theme::{PaletteRgba, Rgba};
 use gantry_core::workspace::{
     AppShape, ClientInfo, WorkspaceInfo, WorkspaceSnapshot, compute_tape_columns,
     window_class_shape, workspace_ignored,
@@ -16,7 +16,7 @@ use std::f64::consts::PI;
 use std::rc::Rc;
 
 /// Extra live cross-lamp overlay pips drawn inside workspaces.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceOverlays {
     pub muted_workspaces: Vec<i64>,
     /// `None` = off, `Some(true)` = recording/dictating (red), `Some(false)` = app mic (frost).
@@ -27,10 +27,9 @@ struct WsViewState {
     mon_name: String,
     style: WorkspaceStyle,
     ignore: Vec<String>,
-    palette: Palette,
+    palette: PaletteRgba,
     font: String,
     show_window_icons: bool,
-    bar_height: i32,
     snapshot: WorkspaceSnapshot,
     overlays: WorkspaceOverlays,
     hit_rects: Vec<(f64, f64, i64)>,
@@ -50,7 +49,7 @@ impl WorkspaceView {
         mon_name: String,
         style: WorkspaceStyle,
         ignore: Vec<String>,
-        palette: Palette,
+        palette: PaletteRgba,
         font: String,
         show_window_icons: bool,
         bar_height: i32,
@@ -71,7 +70,6 @@ impl WorkspaceView {
             palette,
             font,
             show_window_icons,
-            bar_height,
             snapshot,
             overlays,
             hit_rects: Vec::new(),
@@ -79,7 +77,7 @@ impl WorkspaceView {
         }));
 
         let view = Self { area, state, anim };
-        view.anim.register_target(&view.area);
+        view.anim.register_ws_target(&view.area);
 
         // Compute initial content width so parent pill sizes correctly.
         let initial_w = compute_total_width(&view.state.borrow());
@@ -141,31 +139,35 @@ impl WorkspaceView {
         self.area.clone().upcast()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update(
-        &self,
-        style: WorkspaceStyle,
-        palette: &Palette,
-        font: &str,
-        show_window_icons: bool,
-        bar_height: i32,
-        snapshot: &WorkspaceSnapshot,
-        overlays: &WorkspaceOverlays,
-    ) {
-        {
+    pub fn update_snapshot(&self, snapshot: &WorkspaceSnapshot) {
+        let next_w = {
             let mut st = self.state.borrow_mut();
-            st.style = style;
-            st.palette = palette.clone();
-            st.font = font.to_owned();
-            st.show_window_icons = show_window_icons;
-            st.bar_height = bar_height;
             st.snapshot = snapshot.clone();
-            st.overlays = overlays.clone();
+            compute_total_width(&st).ceil() as i32
+        };
+        if self.area.content_width() != next_w {
+            self.area.set_content_width(next_w);
         }
-        self.area.set_content_height((bar_height - 6).clamp(24, 34));
-        let w = compute_total_width(&self.state.borrow());
-        self.area.set_content_width(w.ceil() as i32);
         self.area.queue_draw();
+    }
+
+    pub fn update_overlays(&self, overlays: &WorkspaceOverlays) {
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            if st.overlays == *overlays {
+                false
+            } else {
+                st.overlays = overlays.clone();
+                true
+            }
+        };
+        if changed {
+            self.area.queue_draw();
+        }
+    }
+
+    pub fn re_register_anim(&self) {
+        self.anim.register_ws_target(&self.area);
     }
 }
 
@@ -283,7 +285,7 @@ fn draw_workspaces(
         return;
     }
     let (mon_x, mon_y, mon_w, mon_h) = monitor_bounds(&st.snapshot, &st.mon_name);
-    let pal = st.palette.clone();
+    let pal = st.palette;
     let font = st.font.clone();
     let show_icons = st.show_window_icons;
     let style = st.style;
@@ -296,7 +298,7 @@ fn draw_workspaces(
         if ws.id == 10 && idx > 0 {
             // Dashed vertical separator before WS 10 agent playpen siding.
             let sx = x + 3.5;
-            set_hex(cr, &pal.dim, 0.55);
+            set_rgba(cr, pal.dim, 0.55);
             cr.set_line_width(1.0);
             cr.set_dash(&[2.0, 2.0], 0.0);
             cr.move_to(sx, 5.0);
@@ -321,9 +323,9 @@ fn draw_workspaces(
     let (fx, fw, f_init) = anim.ws_focus();
     if active_target.is_some() && f_init && fw > 1.0 {
         rounded_rect(cr, fx, 2.0, fw, height - 4.0, 7.0);
-        set_hex(cr, &pal.hover_bg, 0.92);
+        set_rgba(cr, pal.hover_bg, 0.92);
         let _ = cr.fill_preserve();
-        set_hex(cr, &pal.frost, 0.55);
+        set_rgba(cr, pal.frost, 0.55);
         cr.set_line_width(1.2);
         let _ = cr.stroke();
     }
@@ -333,7 +335,7 @@ fn draw_workspaces(
         let mid_y = height * 0.52;
         let x0 = slots[0].0 + 8.0;
         let x1 = slots[slots.len() - 1].0 + slots[slots.len() - 1].1 - 8.0;
-        set_hex(cr, &pal.dim, 0.45);
+        set_rgba(cr, pal.dim, 0.45);
         cr.set_line_width(1.5);
         cr.move_to(x0, mid_y);
         cr.line_to(x1, mid_y);
@@ -354,7 +356,7 @@ fn draw_workspaces(
 
         if ws.urgent {
             rounded_rect(cr, *sx, 2.0, *sw, height - 4.0, 7.0);
-            set_hex(cr, &pal.red, 0.85);
+            set_rgba(cr, pal.red, 0.85);
             let _ = cr.fill();
         }
 
@@ -379,7 +381,7 @@ fn draw_workspaces(
         // Cross-lamp overlay pip: Points muted workspace (amber).
         if st.overlays.muted_workspaces.contains(&ws.id) {
             cr.arc(*sx + *sw - 4.0, 5.0, 2.2, 0.0, 2.0 * PI);
-            set_hex(cr, &pal.yellow, 1.0);
+            set_rgba(cr, pal.yellow, 1.0);
             let _ = cr.fill();
         }
         // Cross-lamp overlay pip: Logbook active mic on active workspace.
@@ -387,7 +389,7 @@ fn draw_workspaces(
             && let Some(rec) = st.overlays.mic_recording
         {
             cr.arc(*sx + *sw - 4.0, height - 5.0, 2.2, 0.0, 2.0 * PI);
-            set_hex(cr, if rec { &pal.red } else { &pal.frost }, 1.0);
+            set_rgba(cr, if rec { pal.red } else { pal.frost }, 1.0);
             let _ = cr.fill();
         }
 
@@ -406,15 +408,22 @@ fn draw_centered_text(cr: &cairo::Context, x: f64, h: f64, text: &str, font: &st
     let _ = cr.show_text(text);
 }
 
-fn draw_ws_num(cr: &cairo::Context, x: f64, h: f64, ws: &WorkspaceInfo, font: &str, pal: &Palette) {
+fn draw_ws_num(
+    cr: &cairo::Context,
+    x: f64,
+    h: f64,
+    ws: &WorkspaceInfo,
+    font: &str,
+    pal: &PaletteRgba,
+) {
     let color = if ws.urgent {
-        &pal.well_bg
+        pal.well_bg
     } else if ws.active {
-        &pal.bright
+        pal.bright
     } else {
-        &pal.dim
+        pal.dim
     };
-    set_hex(cr, color, if ws.active || ws.urgent { 1.0 } else { 0.85 });
+    set_rgba(cr, color, if ws.active || ws.urgent { 1.0 } else { 0.85 });
     draw_centered_text(cr, x, h, &ws.id.to_string(), font, 13.0);
 }
 
@@ -430,7 +439,7 @@ fn draw_tape_slot(
     mon_w: f64,
     show_window_icons: bool,
     font: &str,
-    pal: &Palette,
+    pal: &PaletteRgba,
 ) {
     draw_ws_num(cr, x + 5.0, h, ws, font, pal);
     let mut cx = x + (if ws.id >= 10 { 26.0 } else { 18.0 });
@@ -442,7 +451,7 @@ fn draw_tape_slot(
         let dots = ws.windows.min(4);
         for _ in 0..dots {
             rounded_rect(cr, cx, col_y + 2.0, 7.0, (col_h - 4.0).max(8.0), 2.5);
-            set_hex(cr, if ws.active { &pal.frost } else { &pal.dim }, 0.7);
+            set_rgba(cr, if ws.active { pal.frost } else { pal.dim }, 0.7);
             let _ = cr.fill();
             cx += 9.5;
         }
@@ -452,28 +461,28 @@ fn draw_tape_slot(
         let cw = (col.width_ratio * 28.0).clamp(10.0, 30.0);
         rounded_rect(cr, cx, col_y, cw, col_h, 3.0);
         if col.in_viewport && ws.active {
-            set_hex(cr, &pal.frost, 0.36);
+            set_rgba(cr, pal.frost, 0.36);
             let _ = cr.fill_preserve();
-            set_hex(cr, &pal.frost, 0.95);
+            set_rgba(cr, pal.frost, 0.95);
             cr.set_line_width(1.1);
             let _ = cr.stroke();
         } else if col.in_viewport {
-            set_hex(cr, &pal.fg, 0.25);
+            set_rgba(cr, pal.fg, 0.25);
             let _ = cr.fill_preserve();
-            set_hex(cr, &pal.dim, 0.7);
+            set_rgba(cr, pal.dim, 0.7);
             cr.set_line_width(0.8);
             let _ = cr.stroke();
         } else {
-            set_hex(cr, &pal.dim, 0.22);
+            set_rgba(cr, pal.dim, 0.22);
             let _ = cr.fill();
         }
         if show_window_icons && cw >= 14.0 {
             let icon_color = if col.in_viewport && ws.active {
-                &pal.bright
+                pal.bright
             } else if col.in_viewport {
-                &pal.fg
+                pal.fg
             } else {
-                &pal.dim
+                pal.dim
             };
             draw_app_shape(cr, col.shape, cx + cw * 0.5, h * 0.5, 3.4, icon_color);
         }
@@ -488,18 +497,18 @@ fn draw_rail_slot(
     h: f64,
     ws: &WorkspaceInfo,
     clients: &[&ClientInfo],
-    pal: &Palette,
+    pal: &PaletteRgba,
 ) {
     let mid_y = h * 0.52;
     if ws.id == 10 {
-        set_hex(cr, &pal.yellow, 0.8);
+        set_rgba(cr, pal.yellow, 0.8);
         cr.set_line_width(1.2);
         cr.move_to(x + 2.0, mid_y);
         cr.line_to(x + w * 0.4, mid_y - 6.0);
         cr.line_to(x + w - 2.0, mid_y - 6.0);
         let _ = cr.stroke();
     } else if ws.windows > 0 || !clients.is_empty() {
-        set_hex(cr, if ws.active { &pal.frost } else { &pal.dim }, 0.75);
+        set_rgba(cr, if ws.active { pal.frost } else { pal.dim }, 0.75);
         cr.set_line_width(1.3);
         cr.move_to(x + 3.0, mid_y);
         cr.line_to(x + 7.0, mid_y - 6.0);
@@ -509,14 +518,14 @@ fn draw_rail_slot(
     }
     let node_r = if ws.active { 3.5 } else { 2.5 };
     cr.arc(x + 9.0, mid_y, node_r, 0.0, 2.0 * PI);
-    set_hex(
+    set_rgba(
         cr,
         if ws.urgent {
-            &pal.well_bg
+            pal.well_bg
         } else if ws.active {
-            &pal.frost
+            pal.frost
         } else {
-            &pal.dim
+            pal.dim
         },
         1.0,
     );
@@ -524,7 +533,7 @@ fn draw_rail_slot(
     let count = clients.len().max(ws.windows).min(5);
     for i in 0..count {
         cr.arc(x + 17.0 + i as f64 * 6.0, mid_y - 6.0, 2.0, 0.0, 2.0 * PI);
-        set_hex(cr, if ws.active { &pal.bright } else { &pal.fg }, 0.9);
+        set_rgba(cr, if ws.active { pal.bright } else { pal.fg }, 0.9);
         let _ = cr.fill();
     }
 }
@@ -538,17 +547,17 @@ fn draw_shapes_slot(
     ws: &WorkspaceInfo,
     clients: &[&ClientInfo],
     font: &str,
-    pal: &Palette,
+    pal: &PaletteRgba,
 ) {
     draw_ws_num(cr, x + 5.0, h, ws, font, pal);
     let mut cx = x + (if ws.id >= 10 { 26.0 } else { 19.0 });
     let cy = h * 0.5;
     let color = if ws.urgent {
-        &pal.well_bg
+        pal.well_bg
     } else if ws.active {
-        &pal.frost
+        pal.frost
     } else {
-        &pal.fg
+        pal.fg
     };
     if clients.is_empty() {
         for _ in 0..ws.windows.min(5) {
@@ -560,7 +569,7 @@ fn draw_shapes_slot(
     for c in clients.iter().take(5) {
         let shape = window_class_shape(&c.class);
         let sc = if shape == AppShape::Agent && ws.id == 10 {
-            &pal.yellow
+            pal.yellow
         } else {
             color
         };
@@ -569,8 +578,8 @@ fn draw_shapes_slot(
     }
 }
 
-fn draw_app_shape(cr: &cairo::Context, shape: AppShape, cx: f64, cy: f64, r: f64, hex: &str) {
-    set_hex(cr, hex, 0.95);
+fn draw_app_shape(cr: &cairo::Context, shape: AppShape, cx: f64, cy: f64, r: f64, color: Rgba) {
+    set_rgba(cr, color, 0.95);
     match shape {
         AppShape::Browser => {
             cr.arc(cx, cy, r, 0.0, 2.0 * PI);
@@ -645,7 +654,7 @@ fn draw_blueprint_slot(
     mon_w: f64,
     mon_h: f64,
     font: &str,
-    pal: &Palette,
+    pal: &PaletteRgba,
 ) {
     if clients.is_empty() && ws.windows == 0 {
         draw_ws_num(cr, x + 7.0, h, ws, font, pal);
@@ -656,9 +665,9 @@ fn draw_blueprint_slot(
     let fw = (w - 8.0).max(20.0);
     let fh = (h - 8.0).max(12.0);
     rounded_rect(cr, fx, fy, fw, fh, 2.5);
-    set_hex(cr, &pal.well_bg, 0.72);
+    set_rgba(cr, pal.well_bg, 0.72);
     let _ = cr.fill_preserve();
-    set_hex(cr, if ws.active { &pal.frost } else { &pal.dim }, 0.6);
+    set_rgba(cr, if ws.active { pal.frost } else { pal.dim }, 0.6);
     cr.set_line_width(0.9);
     let _ = cr.stroke();
 
@@ -674,14 +683,14 @@ fn draw_blueprint_slot(
         let bw = (rw * (fw - 3.0) - 1.2).max(2.5);
         let bh = (rh * (fh - 3.0)).max(3.0);
         cr.rectangle(bx + 0.6, by, bw, bh);
-        set_hex(
+        set_rgba(
             cr,
             if c.floating {
-                &pal.yellow
+                pal.yellow
             } else if ws.active {
-                &pal.frost
+                pal.frost
             } else {
-                &pal.fg
+                pal.fg
             },
             if ws.active { 0.82 } else { 0.48 },
         );
@@ -698,31 +707,31 @@ fn draw_heat_slot(
     ws: &WorkspaceInfo,
     heat: f64,
     font: &str,
-    pal: &Palette,
+    pal: &PaletteRgba,
 ) {
     let ratio = heat.clamp(0.1, 1.0);
     let bar_h = (h - 9.0) * ratio;
     let color = if ws.urgent {
-        &pal.well_bg
+        pal.well_bg
     } else if ratio > 0.72 {
-        &pal.orange
+        pal.orange
     } else if ws.active {
-        &pal.frost
+        pal.frost
     } else {
-        &pal.green
+        pal.green
     };
     rounded_rect(cr, x + 4.0, h - 4.5 - bar_h, w - 8.0, bar_h, 2.5);
-    set_hex(cr, color, if ws.active { 0.92 } else { 0.68 });
+    set_rgba(cr, color, if ws.active { 0.92 } else { 0.68 });
     let _ = cr.fill();
     let nx = if ws.id >= 10 { x + 4.5 } else { x + 8.0 };
     let color_num = if ws.urgent || ratio > 0.72 {
-        &pal.well_bg
+        pal.well_bg
     } else if ws.active {
-        &pal.bright
+        pal.bright
     } else {
-        &pal.fg
+        pal.fg
     };
-    set_hex(cr, color_num, 1.0);
+    set_rgba(cr, color_num, 1.0);
     draw_centered_text(cr, nx, h, &ws.id.to_string(), font, 12.0);
 }
 
@@ -733,21 +742,21 @@ fn draw_text_slot(
     h: f64,
     ws: &WorkspaceInfo,
     font: &str,
-    pal: &Palette,
+    pal: &PaletteRgba,
 ) {
     let label = if ws.windows > 0 {
         format!("{}·{}", ws.id, ws.windows)
     } else {
         ws.id.to_string()
     };
-    set_hex(
+    set_rgba(
         cr,
         if ws.urgent {
-            &pal.well_bg
+            pal.well_bg
         } else if ws.active {
-            &pal.bright
+            pal.bright
         } else {
-            &pal.fg
+            pal.fg
         },
         1.0,
     );
@@ -764,30 +773,6 @@ fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
-fn set_hex(cr: &cairo::Context, s: &str, alpha_mul: f64) {
-    let (r, g, b, a) = parse_color(s);
+fn set_rgba(cr: &cairo::Context, (r, g, b, a): Rgba, alpha_mul: f64) {
     cr.set_source_rgba(r, g, b, a * alpha_mul);
-}
-
-fn parse_color(s: &str) -> (f64, f64, f64, f64) {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix('#')
-        && hex.len() == 6
-    {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(200) as f64 / 255.0;
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(200) as f64 / 255.0;
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(200) as f64 / 255.0;
-        return (r, g, b, 1.0);
-    }
-    if let Some(inner) = t.strip_prefix("rgba(").and_then(|x| x.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() == 4 {
-            let r = parts[0].trim().parse::<f64>().unwrap_or(129.0) / 255.0;
-            let g = parts[1].trim().parse::<f64>().unwrap_or(161.0) / 255.0;
-            let b = parts[2].trim().parse::<f64>().unwrap_or(193.0) / 255.0;
-            let a = parts[3].trim().parse::<f64>().unwrap_or(0.2);
-            return (r, g, b, a);
-        }
-    }
-    (0.53, 0.75, 0.82, 1.0)
 }

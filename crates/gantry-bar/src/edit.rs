@@ -153,36 +153,44 @@ pub fn show_inspector_popover(
     {
         let cb = Rc::clone(&on_action);
         let id_s = id.to_owned();
-        let p = pop.clone();
+        let p = pop.downgrade();
         left_btn.connect_clicked(move |_| {
-            p.popdown();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
             cb(EditAction::MoveLeft(id_s.clone()));
         });
     }
     {
         let cb = Rc::clone(&on_action);
         let id_s = id.to_owned();
-        let p = pop.clone();
+        let p = pop.downgrade();
         right_btn.connect_clicked(move |_| {
-            p.popdown();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
             cb(EditAction::MoveRight(id_s.clone()));
         });
     }
     {
         let cb = Rc::clone(&on_action);
         let id_s = id.to_owned();
-        let p = pop.clone();
+        let p = pop.downgrade();
         park_btn.connect_clicked(move |_| {
-            p.popdown();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
             cb(EditAction::ToggleQuiet(id_s.clone()));
         });
     }
     {
         let cb = Rc::clone(&on_action);
         let id_s = id.to_owned();
-        let p = pop.clone();
+        let p = pop.downgrade();
         val_btn.connect_clicked(move |_| {
-            p.popdown();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
             cb(EditAction::ToggleShowValue(id_s.clone()));
         });
     }
@@ -243,17 +251,21 @@ pub fn show_inspector_popover(
     done_btn.add_css_class("gantry-menu-item");
     {
         let cb = Rc::clone(&on_action);
-        let p = pop.clone();
+        let p = pop.downgrade();
         save_btn.connect_clicked(move |_| {
-            p.popdown();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
             cb(EditAction::Save);
         });
     }
     {
         let cb = Rc::clone(&on_action);
-        let p = pop.clone();
+        let p = pop.downgrade();
         done_btn.connect_clicked(move |_| {
-            p.popdown();
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
             cb(EditAction::Done);
         });
     }

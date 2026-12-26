@@ -6,31 +6,266 @@
 //! cover art textures cached by path, validates Pango markup before applying it,
 //! and overlays Fresnel urgency bloom + continuous progress underlines.
 
-use crate::anim::AnimClock;
+use crate::anim::{AnimClock, LampAmbient};
 use crate::peek::{PeekHandle, attach_hover_peek};
 use bar_anchor::Anchor;
 use gantry::runner::run_action;
 use gantry_core::config::{BarPosition, LampConfig, LampStyle};
-use gantry_core::protocol::{LampAction, LampFrame, LampTone};
+use gantry_core::protocol::{DayStrip, LampAction, LampFrame, LampTone, Tank};
 use gantry_core::spring::ease_out_cubic;
-use gantry_core::theme::{Palette, PaletteId};
+use gantry_core::theme::{PaletteId, PaletteRgba, Rgba};
 use gtk::{cairo, gdk, prelude::*};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+/// Decoded, prescaled cover-art cache shared across all monitor surfaces.
+pub type SharedArtCache = Rc<RefCell<Option<(PathBuf, i32, cairo::ImageSurface)>>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SwitchyardAspect {
+    Red,
+    Amber,
+    #[default]
+    Green,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct CachedLampVisual {
+    tone: LampTone,
+    highlight: Option<LampTone>,
+    inverted: bool,
+    sheen_mode: SheenMode,
+    is_playing: bool,
+    has_chrome: bool,
+    progress: Option<f64>,
+    rings: [f64; 3],
+    aspect: SwitchyardAspect,
+    broker_fill: f64,
+    broker_asking: bool,
+    logbook_active: bool,
+    logbook_recording: bool,
+    logbook_levels: [Option<f64>; 5],
+    logbook_marks: Vec<f64>,
+    tanks: Vec<Tank>,
+    points_vol: f64,
+    points_muted: bool,
+    coupler_bat: f64,
+    coupler_lights_on: bool,
+    strip: Option<DayStrip>,
+}
+
+impl Default for CachedLampVisual {
+    fn default() -> Self {
+        Self {
+            tone: LampTone::Dim,
+            highlight: None,
+            inverted: false,
+            sheen_mode: SheenMode::None,
+            is_playing: false,
+            has_chrome: false,
+            progress: None,
+            rings: [0.14, 0.30, 0.22],
+            aspect: SwitchyardAspect::Green,
+            broker_fill: 0.0,
+            broker_asking: false,
+            logbook_active: false,
+            logbook_recording: false,
+            logbook_levels: [None; 5],
+            logbook_marks: Vec::new(),
+            tanks: Vec::new(),
+            points_vol: 0.5,
+            points_muted: false,
+            coupler_bat: 0.8,
+            coupler_lights_on: false,
+            strip: None,
+        }
+    }
+}
+
+fn default_tanks() -> Vec<Tank> {
+    vec![
+        Tank {
+            label: "AG".into(),
+            fill: 0.8,
+            status: None,
+        },
+        Tank {
+            label: "EL".into(),
+            fill: 0.2,
+            status: None,
+        },
+        Tank {
+            label: "SU".into(),
+            fill: 0.85,
+            status: None,
+        },
+        Tank {
+            label: "ME".into(),
+            fill: 0.15,
+            status: None,
+        },
+    ]
+}
+
+fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
+    let tone = frame.map_or(LampTone::Dim, |f| f.tone_for(id));
+    let highlight = lamp_highlight_tone(id, frame);
+    let inverted = highlight == Some(LampTone::Red);
+    let sheen_mode = lamp_sheen_mode(id, frame);
+    let is_playing = id == "tannoy" && frame.is_some_and(|f| f.has_class("playing"));
+    let progress = (id == "tannoy")
+        .then(|| frame.and_then(LampFrame::inferred_progress))
+        .flatten();
+    let strip = (id == "timetable")
+        .then(|| frame.and_then(|f| f.strip.clone()))
+        .flatten();
+    let logbook_recording = id == "logbook"
+        && frame.is_some_and(|f| f.has_class("recording") || f.has_class("dictating"));
+    let logbook_marks = if id == "logbook"
+        && let Some(f) = frame
+        && f.has_class("recording")
+        && !f.marks.is_empty()
+    {
+        f.marks.clone()
+    } else {
+        Vec::new()
+    };
+    let has_chrome = progress.is_some() || strip.is_some() || !logbook_marks.is_empty();
+
+    let rings = if id == "roundhouse" {
+        frame
+            .and_then(LampFrame::inferred_roundhouse_rings)
+            .unwrap_or([0.14, 0.30, 0.22])
+    } else {
+        [0.14, 0.30, 0.22]
+    };
+    let aspect = match frame.and_then(|f| f.aspect.as_deref()) {
+        Some("red") => SwitchyardAspect::Red,
+        Some("amber") => SwitchyardAspect::Amber,
+        Some(_) => SwitchyardAspect::Green,
+        None => match tone {
+            LampTone::Red => SwitchyardAspect::Red,
+            LampTone::Yellow | LampTone::Orange => SwitchyardAspect::Amber,
+            _ => SwitchyardAspect::Green,
+        },
+    };
+    let (broker_fill, broker_asking) = if id == "broker" {
+        let fill = frame
+            .and_then(|f| {
+                f.grants
+                    .first()
+                    .copied()
+                    .or(f.ring)
+                    .or_else(|| f.percentage.map(|p| p / 100.0))
+            })
+            .unwrap_or(0.0);
+        let asking = frame.is_some_and(|f| f.asking || f.has_class("asking"));
+        (fill, asking)
+    } else {
+        (0.0, false)
+    };
+    let lb_active = id == "logbook" && logbook_active(frame);
+    let mut logbook_levels = [None; 5];
+    if lb_active && let Some(f) = frame {
+        for (i, slot) in logbook_levels.iter_mut().enumerate() {
+            *slot = f.levels.get(i).copied();
+        }
+    }
+    let tanks = if id == "tender" {
+        frame
+            .map(LampFrame::inferred_tender_tanks)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(default_tanks)
+    } else {
+        Vec::new()
+    };
+    let (points_vol, points_muted) = if id == "points" {
+        let vol = frame
+            .and_then(LampFrame::inferred_points_vol)
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0);
+        let muted = frame.is_some_and(|f| f.has_class("muted") || f.has_class("warn"));
+        (vol, muted)
+    } else {
+        (0.5, false)
+    };
+    let (coupler_bat, coupler_lights_on) = if id == "coupler" {
+        let bat = frame
+            .and_then(LampFrame::inferred_coupler_bat)
+            .unwrap_or(0.8);
+        let on = frame.is_some_and(LampFrame::inferred_coupler_lights_on);
+        (bat, on)
+    } else {
+        (0.8, false)
+    };
+
+    CachedLampVisual {
+        tone,
+        highlight,
+        inverted,
+        sheen_mode,
+        is_playing,
+        has_chrome,
+        progress,
+        rings,
+        aspect,
+        broker_fill,
+        broker_asking,
+        logbook_active: lb_active,
+        logbook_recording,
+        logbook_levels,
+        logbook_marks,
+        tanks,
+        points_vol,
+        points_muted,
+        coupler_bat,
+        coupler_lights_on,
+        strip,
+    }
+}
+
+impl CachedLampVisual {
+    fn ambient_for(&self, id: &str) -> LampAmbient {
+        LampAmbient {
+            sheen: self.sheen_mode,
+            art_playing: id == "tannoy" && self.is_playing,
+            live_audio: id == "logbook"
+                && self.logbook_recording
+                && self.logbook_levels.iter().any(Option::is_none),
+        }
+    }
+}
 
 struct LampViewState {
     id: String,
     lcfg: LampConfig,
     frame: Option<LampFrame>,
-    palette: Palette,
+    palette: PaletteRgba,
+    visual: CachedLampVisual,
     style: LampStyle,
     position: BarPosition,
     bar_height: i32,
     show_value: bool,
     has_visible_label: bool,
     overflow_max_chars: Option<i32>,
+    initialized: bool,
+    last_tone_cls: Option<&'static str>,
+    last_is_icon_slot: bool,
+    last_is_icon_only: bool,
+    last_label_text: String,
+    last_label_markup: bool,
+    last_label_visible: bool,
+    last_canvas_w: i32,
+    last_canvas_h: i32,
+    last_art_px: i32,
+    last_art_path: Option<PathBuf>,
+    last_art_visible: bool,
+    last_backdrop_visible: bool,
+    last_chrome_visible: bool,
+    last_actions: Vec<LampAction>,
+    last_palette: Option<PaletteRgba>,
 }
 
 struct ActionSlot {
@@ -40,8 +275,9 @@ struct ActionSlot {
     icon_area: gtk::DrawingArea,
     label: gtk::Label,
     cmd: Rc<RefCell<String>>,
-    palette: Rc<RefCell<Palette>>,
-    is_red: Rc<std::cell::Cell<bool>>,
+    fg_rgba: Rc<Cell<Rgba>>,
+    red_rgba: Rc<Cell<Rgba>>,
+    is_red: Rc<Cell<bool>>,
 }
 
 #[derive(Clone)]
@@ -59,7 +295,7 @@ pub struct LampWidget {
     action_slots: Rc<RefCell<Vec<ActionSlot>>>,
     anchor_for: Rc<dyn Fn(&gtk::Widget) -> Anchor>,
     state: Rc<RefCell<LampViewState>>,
-    cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>>,
+    shared_art: SharedArtCache,
     peek: PeekHandle,
     anim: AnimClock,
 }
@@ -70,12 +306,13 @@ impl LampWidget {
         id: String,
         lcfg: LampConfig,
         frame: Option<LampFrame>,
-        palette: Palette,
+        palette: PaletteRgba,
         style: LampStyle,
         position: BarPosition,
         bar_height: i32,
         show_value: bool,
         anim: AnimClock,
+        shared_art: SharedArtCache,
         anchor_for: Rc<dyn Fn(&gtk::Widget) -> Anchor>,
     ) -> Self {
         let container = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -97,6 +334,7 @@ impl LampWidget {
 
         let backdrop = gtk::DrawingArea::new();
         backdrop.set_can_target(false);
+        backdrop.set_visible(false);
         // Align::Fill without hexpand/vexpand so Overlay's main child never
         // propagates expand upward into pills and side boxes.
         backdrop.set_halign(gtk::Align::Fill);
@@ -137,6 +375,7 @@ impl LampWidget {
 
         let chrome = gtk::DrawingArea::new();
         chrome.set_can_target(false);
+        chrome.set_visible(false);
         chrome.set_halign(gtk::Align::Fill);
         chrome.set_valign(gtk::Align::Fill);
 
@@ -166,16 +405,31 @@ impl LampWidget {
             lcfg,
             frame,
             palette,
+            visual: CachedLampVisual::default(),
             style,
             position,
             bar_height,
             show_value,
             has_visible_label: false,
             overflow_max_chars: None,
+            initialized: false,
+            last_tone_cls: None,
+            last_is_icon_slot: false,
+            last_is_icon_only: false,
+            last_label_text: String::new(),
+            last_label_markup: false,
+            last_label_visible: false,
+            last_canvas_w: 0,
+            last_canvas_h: 0,
+            last_art_px: art_px,
+            last_art_path: None,
+            last_art_visible: false,
+            last_backdrop_visible: false,
+            last_chrome_visible: false,
+            last_actions: Vec::new(),
+            last_palette: None,
         }));
 
-        let cached_art: Rc<RefCell<Option<(PathBuf, cairo::ImageSurface)>>> =
-            Rc::new(RefCell::new(None));
         let lw = Self {
             container,
             btn,
@@ -190,7 +444,7 @@ impl LampWidget {
             action_slots: Rc::new(RefCell::new(vec![])),
             anchor_for,
             state,
-            cached_art,
+            shared_art,
             peek,
             anim,
         };
@@ -198,10 +452,11 @@ impl LampWidget {
         {
             let anim_pos = lw.anim.clone();
             let st_pos = Rc::clone(&lw.state);
-            let row_ref = row.clone().upcast::<gtk::Widget>();
+            let row_weak = row.downgrade();
             lw.inner_overlay
                 .connect_get_child_position(move |ov, child| {
-                    if child != &row_ref {
+                    let row_ref = row_weak.upgrade()?;
+                    if child != row_ref.upcast_ref::<gtk::Widget>() {
                         return None;
                     }
                     let st = st_pos.borrow();
@@ -244,17 +499,15 @@ impl LampWidget {
         });
 
         let st_art = Rc::clone(&lw.state);
-        let cache_art = Rc::clone(&lw.cached_art);
+        let cache_art = Rc::clone(&lw.shared_art);
         let anim_art = lw.anim.clone();
         lw.art.set_draw_func(move |_, cr, w, h| {
             let (pal, playing) = {
                 let st = st_art.borrow();
-                let is_playing =
-                    st.id == "tannoy" && st.frame.as_ref().is_some_and(|f| f.has_class("playing"));
-                (st.palette.clone(), is_playing)
+                (st.palette, st.visual.is_playing)
             };
             let cache = cache_art.borrow();
-            if let Some((_, surf)) = cache.as_ref() {
+            if let Some((_, _, surf)) = cache.as_ref() {
                 draw_cover_art(
                     cr,
                     w as f64,
@@ -268,17 +521,19 @@ impl LampWidget {
         });
 
         let st_chrome = Rc::clone(&lw.state);
-        let anim_chrome = lw.anim.clone();
         lw.chrome.set_draw_func(move |_, cr, w, h| {
             let st = st_chrome.borrow();
-            draw_chrome_overlay(cr, w as f64, h as f64, &st, &anim_chrome);
+            draw_chrome_overlay(cr, w as f64, h as f64, &st);
         });
 
-        lw.anim.register_target(&lw.backdrop);
-        lw.anim.register_target(&lw.canvas);
-        lw.anim.register_target(&lw.art);
-        lw.anim.register_target(&lw.chrome);
-        lw.anim.register_alloc_target(&lw.inner_overlay);
+        let id_reg = lw.state.borrow().id.clone();
+        lw.anim.register_lamp_targets(
+            &id_reg,
+            &lw.backdrop,
+            &lw.canvas,
+            &lw.art,
+            &lw.inner_overlay,
+        );
         lw.sync_visuals();
         lw
     }
@@ -295,7 +550,7 @@ impl LampWidget {
     pub fn update(
         &self,
         frame: Option<LampFrame>,
-        palette: &Palette,
+        palette: &PaletteRgba,
         style: LampStyle,
         position: BarPosition,
         bar_height: i32,
@@ -305,7 +560,7 @@ impl LampWidget {
         {
             let mut st = self.state.borrow_mut();
             st.frame = frame;
-            st.palette = palette.clone();
+            st.palette = *palette;
             st.style = style;
             st.position = position;
             st.bar_height = bar_height;
@@ -349,15 +604,47 @@ impl LampWidget {
     }
 
     pub fn re_register_anim(&self) {
-        self.anim.register_target(&self.backdrop);
-        self.anim.register_target(&self.canvas);
-        self.anim.register_target(&self.art);
-        self.anim.register_target(&self.chrome);
-        self.anim.register_alloc_target(&self.inner_overlay);
+        let (id, amb) = {
+            let st = self.state.borrow();
+            (st.id.clone(), st.visual.ambient_for(&st.id))
+        };
+        self.anim.register_lamp_targets(
+            &id,
+            &self.backdrop,
+            &self.canvas,
+            &self.art,
+            &self.inner_overlay,
+        );
+        self.anim.set_lamp_ambient(&id, amb);
     }
 
     fn sync_visuals(&self) {
-        let (id, lcfg, frame, style, show_value) = {
+        let (
+            id,
+            lcfg,
+            frame,
+            style,
+            show_value,
+            bar_height,
+            palette,
+            prev_visual,
+            initialized,
+            prev_tone_cls,
+            prev_icon_slot,
+            prev_icon_only,
+            prev_lbl_text,
+            prev_lbl_markup,
+            prev_lbl_vis,
+            prev_canvas_w,
+            prev_canvas_h,
+            prev_art_px,
+            prev_art_path,
+            prev_art_vis,
+            prev_bg_vis,
+            prev_chrome_vis,
+            prev_actions,
+            prev_palette,
+        ) = {
             let st = self.state.borrow();
             (
                 st.id.clone(),
@@ -365,63 +652,86 @@ impl LampWidget {
                 st.frame.clone(),
                 st.style,
                 st.show_value,
+                st.bar_height,
+                st.palette,
+                st.visual.clone(),
+                st.initialized,
+                st.last_tone_cls,
+                st.last_is_icon_slot,
+                st.last_is_icon_only,
+                st.last_label_text.clone(),
+                st.last_label_markup,
+                st.last_label_visible,
+                st.last_canvas_w,
+                st.last_canvas_h,
+                st.last_art_px,
+                st.last_art_path.clone(),
+                st.last_art_visible,
+                st.last_backdrop_visible,
+                st.last_chrome_visible,
+                st.last_actions.clone(),
+                st.last_palette,
             )
         };
 
-        // Reset tone classes cleanly.
-        for cls in [
-            "tone-dim",
-            "tone-frost",
-            "tone-blue",
-            "tone-green",
-            "tone-yellow",
-            "tone-orange",
-            "tone-red",
-            "tone-purple",
-            "tone-inverted",
-        ] {
-            self.btn.remove_css_class(cls);
-        }
-        let tone = frame.as_ref().map_or(LampTone::Dim, |f| f.tone_for(&id));
-        let highlight = lamp_highlight_tone(&id, frame.as_ref());
-        let is_inverted = highlight == Some(LampTone::Red);
+        let visual = compute_visual(&id, frame.as_ref());
+        let tone = visual.tone;
+        let is_inverted = visual.inverted;
 
-        // Cover art handling (Tannoy): fixed-size rounded Cairo surface, never intrinsic GtkPicture size.
-        let art_px = (self.state.borrow().bar_height - 10).clamp(20, 30);
-        self.art.set_content_width(art_px);
-        self.art.set_content_height(art_px);
-        let icon_path = frame
-            .as_ref()
-            .and_then(|f| f.split_icon_and_text().0)
-            .filter(|p| p.exists());
-        if let Some(path) = icon_path
-            && style != LampStyle::Fresnel
-        {
-            if self.load_art_surface_cached(&path) {
-                self.art.set_visible(true);
-                self.art.queue_draw();
+        // Cover art handling (Tannoy): fixed-size prescaled Cairo surface shared across monitors.
+        let art_px = (bar_height - 10).clamp(20, 30);
+        if !initialized || art_px != prev_art_px {
+            self.art.set_content_width(art_px);
+            self.art.set_content_height(art_px);
+        }
+        let icon_path = if style != LampStyle::Fresnel {
+            frame
+                .as_ref()
+                .and_then(|f| f.split_icon_and_text().0)
+                .filter(|p| p.exists())
+        } else {
+            None
+        };
+        let mut art_changed = false;
+        let has_art = if let Some(path) = icon_path.as_ref() {
+            let need_load =
+                !initialized || prev_art_path.as_ref() != Some(path) || art_px != prev_art_px;
+            if need_load {
+                art_changed = true;
+                self.load_art_surface_cached(path, art_px)
             } else {
-                self.art.set_visible(false);
+                prev_art_vis
             }
         } else {
-            *self.cached_art.borrow_mut() = None;
-            self.art.set_visible(false);
+            if id == "tannoy" && prev_art_path.is_some() {
+                *self.shared_art.borrow_mut() = None;
+            }
+            false
+        };
+        if !initialized || has_art != prev_art_vis {
+            self.art.set_visible(has_art);
         }
-        let has_art = self.art.is_visible();
 
         // Determine micro-instrument canvas width + visible label per style.
-        let canvas_h = (self.state.borrow().bar_height - 8).clamp(24, 32);
+        let canvas_h = (bar_height - 8).clamp(24, 32);
         let canvas_w = match style {
             LampStyle::Fresnel => 20,
             LampStyle::Waybar => 0,
             LampStyle::Instruments => instrument_width(&id, frame.as_ref()),
         };
 
-        if canvas_w > 0 {
-            self.canvas.set_content_width(canvas_w);
-            self.canvas.set_content_height(canvas_h);
-            self.canvas.set_visible(true);
-        } else {
+        let canvas_visible = canvas_w > 0;
+        if canvas_visible {
+            if !initialized || canvas_w != prev_canvas_w {
+                self.canvas.set_content_width(canvas_w);
+            }
+            if !initialized || canvas_h != prev_canvas_h {
+                self.canvas.set_content_height(canvas_h);
+            }
+            if !initialized || prev_canvas_w <= 0 {
+                self.canvas.set_visible(true);
+            }
+        } else if !initialized || prev_canvas_w > 0 {
             self.canvas.set_visible(false);
         }
 
@@ -432,44 +742,60 @@ impl LampWidget {
                 .map(|b| (b, false)),
             LampStyle::Waybar => Some(classic_label_for(&id, &lcfg, frame.as_ref(), show_value)),
             LampStyle::Instruments => {
-                instrument_label(&id, &lcfg, frame.as_ref(), canvas_w > 0, show_value)
+                instrument_label(&id, &lcfg, frame.as_ref(), canvas_visible, show_value)
             }
         };
 
         let mut has_alnum_label = false;
         let mut is_icon_only = false;
         let mut has_visible_label = false;
+        let mut next_lbl_text = String::new();
+        let mut next_lbl_markup = false;
         match label_spec {
             Some((txt, allow_markup)) if !txt.is_empty() => {
                 let plain = LampFrame::strip_pango(&txt);
                 let trimmed = plain.trim();
                 has_alnum_label = trimmed.chars().any(char::is_alphanumeric);
                 is_icon_only = !has_alnum_label && trimmed.chars().count() <= 2;
-                if allow_markup && !is_inverted && gtk::pango::parse_markup(&txt, '\0').is_ok() {
-                    self.label.set_markup(&txt);
-                } else {
-                    self.label.set_use_markup(false);
-                    self.label.set_text(&plain);
+                let use_markup =
+                    allow_markup && !is_inverted && gtk::pango::parse_markup(&txt, '\0').is_ok();
+                let desired_text = if use_markup { txt } else { plain };
+                if !initialized || desired_text != prev_lbl_text || use_markup != prev_lbl_markup {
+                    if use_markup {
+                        self.label.set_markup(&desired_text);
+                    } else {
+                        self.label.set_use_markup(false);
+                        self.label.set_text(&desired_text);
+                    }
                 }
-                self.label.set_visible(true);
+                if !initialized || !prev_lbl_vis {
+                    self.label.set_visible(true);
+                }
                 has_visible_label = true;
+                next_lbl_text = desired_text;
+                next_lbl_markup = use_markup;
                 self.apply_max_chars();
             }
             _ => {
-                self.label.set_visible(false);
+                if !initialized || prev_lbl_vis {
+                    self.label.set_visible(false);
+                }
             }
         }
-        self.state.borrow_mut().has_visible_label = has_visible_label;
-        if is_icon_only {
-            self.label.add_css_class("gantry-icon");
-        } else {
-            self.label.remove_css_class("gantry-icon");
+        if !initialized || is_icon_only != prev_icon_only {
+            if is_icon_only {
+                self.label.add_css_class("gantry-icon");
+            } else {
+                self.label.remove_css_class("gantry-icon");
+            }
         }
         let is_icon_slot = !has_art && !has_alnum_label && (!has_visible_label || is_icon_only);
-        if is_icon_slot {
-            self.btn.add_css_class("gantry-lamp-icon");
-        } else {
-            self.btn.remove_css_class("gantry-lamp-icon");
+        if !initialized || is_icon_slot != prev_icon_slot {
+            if is_icon_slot {
+                self.btn.add_css_class("gantry-lamp-icon");
+            } else {
+                self.btn.remove_css_class("gantry-lamp-icon");
+            }
         }
         // Keep active numeric/device text readable instead of dim #616e88.
         let keep_fg = tone == LampTone::Dim
@@ -485,23 +811,112 @@ impl LampWidget {
                     | "telegraph"
                     | "tablet"
             );
-        if is_inverted {
-            self.btn.add_css_class("tone-inverted");
+        let next_tone_cls = if is_inverted {
+            Some("tone-inverted")
         } else if !keep_fg && frame.is_some() {
-            self.btn.add_css_class(tone.css_class());
+            Some(tone.css_class())
         } else if frame.is_none() && id == "power" {
-            self.btn.add_css_class("tone-dim");
+            Some("tone-dim")
+        } else {
+            None
+        };
+        if !initialized || next_tone_cls != prev_tone_cls {
+            if let Some(old) = prev_tone_cls {
+                self.btn.remove_css_class(old);
+            }
+            if let Some(new_cls) = next_tone_cls {
+                self.btn.add_css_class(new_cls);
+            }
         }
 
-        self.backdrop.queue_draw();
-        self.canvas.queue_draw();
-        self.art.queue_draw();
-        self.chrome.queue_draw();
-        self.sync_actions(frame.as_ref().map(|f| f.actions.as_slice()).unwrap_or(&[]));
+        let backdrop_visible = visual.highlight.is_some() || self.anim.has_visible_curtain(&id);
+        if !initialized
+            || backdrop_visible != prev_bg_vis
+            || self.backdrop.is_visible() != backdrop_visible
+        {
+            self.backdrop.set_visible(backdrop_visible);
+        }
+        let chrome_visible = visual.has_chrome;
+        if !initialized || chrome_visible != prev_chrome_vis {
+            self.chrome.set_visible(chrome_visible);
+        }
+
+        let ambient = visual.ambient_for(&id);
+        let pal_changed = !initialized || prev_palette != Some(palette);
+        let visual_changed = !initialized || prev_visual != visual;
+        let bg_dirty = backdrop_visible
+            && (!initialized
+                || pal_changed
+                || prev_visual.highlight != visual.highlight
+                || prev_visual.sheen_mode != visual.sheen_mode);
+        let canvas_dirty = canvas_visible && (visual_changed || pal_changed);
+        let art_dirty =
+            has_art && (art_changed || pal_changed || prev_visual.is_playing != visual.is_playing);
+        let chrome_dirty = chrome_visible
+            && (!initialized
+                || pal_changed
+                || prev_visual.progress != visual.progress
+                || prev_visual.is_playing != visual.is_playing
+                || prev_visual.strip != visual.strip
+                || prev_visual.logbook_marks != visual.logbook_marks);
+
+        let next_actions = frame.as_ref().map(|f| f.actions.as_slice()).unwrap_or(&[]);
+        let actions_changed =
+            !initialized || prev_actions.as_slice() != next_actions || pal_changed;
+        let next_actions_owned = if actions_changed {
+            Some(next_actions.to_vec())
+        } else {
+            None
+        };
+
+        {
+            let mut st = self.state.borrow_mut();
+            st.visual = visual;
+            st.has_visible_label = has_visible_label;
+            st.initialized = true;
+            st.last_tone_cls = next_tone_cls;
+            st.last_is_icon_slot = is_icon_slot;
+            st.last_is_icon_only = is_icon_only;
+            st.last_label_text = next_lbl_text;
+            st.last_label_markup = next_lbl_markup;
+            st.last_label_visible = has_visible_label;
+            st.last_canvas_w = canvas_w;
+            st.last_canvas_h = canvas_h;
+            st.last_art_px = art_px;
+            st.last_art_path = has_art.then(|| icon_path.clone()).flatten();
+            st.last_art_visible = has_art;
+            st.last_backdrop_visible = backdrop_visible;
+            st.last_chrome_visible = chrome_visible;
+            if let Some(owned) = next_actions_owned {
+                st.last_actions = owned;
+            }
+            st.last_palette = Some(palette);
+        }
+
+        self.anim.set_lamp_ambient(&id, ambient);
+
+        if bg_dirty {
+            self.backdrop.queue_draw();
+        }
+        if canvas_dirty {
+            self.canvas.queue_draw();
+        }
+        if art_dirty {
+            self.art.queue_draw();
+        }
+        if chrome_dirty {
+            self.chrome.queue_draw();
+        }
+        if actions_changed {
+            self.sync_actions(next_actions);
+        }
     }
 
     fn sync_actions(&self, actions: &[LampAction]) {
-        let palette = self.state.borrow().palette.clone();
+        let (fg_rgba, red_rgba) = {
+            let st = self.state.borrow();
+            (st.palette.fg, st.palette.red)
+        };
         let has_actions = !actions.is_empty();
         if has_actions {
             self.container.add_css_class("gantry-lamp-capsule");
@@ -522,15 +937,23 @@ impl LampWidget {
             let slots = self.action_slots.borrow();
             for (slot, act) in slots.iter().zip(actions) {
                 let red = act.tone.as_deref() == Some("red");
-                slot.is_red.set(red);
-                if red {
-                    slot.btn.add_css_class("tone-red");
-                } else {
-                    slot.btn.remove_css_class("tone-red");
+                let icon_changed = *slot.icon_name.borrow() != act.icon;
+                let pal_changed = slot.fg_rgba.get() != fg_rgba || slot.red_rgba.get() != red_rgba;
+                let red_changed = slot.is_red.get() != red;
+                if red_changed {
+                    slot.is_red.set(red);
+                    if red {
+                        slot.btn.add_css_class("tone-red");
+                    } else {
+                        slot.btn.remove_css_class("tone-red");
+                    }
                 }
-                *slot.icon_name.borrow_mut() = act.icon.clone();
+                if icon_changed {
+                    *slot.icon_name.borrow_mut() = act.icon.clone();
+                }
                 *slot.cmd.borrow_mut() = act.cmd.clone();
-                *slot.palette.borrow_mut() = palette.clone();
+                slot.fg_rgba.set(fg_rgba);
+                slot.red_rgba.set(red_rgba);
                 slot.btn.set_tooltip_text(act.tooltip.as_deref());
                 match act.label.as_deref().filter(|s| !s.is_empty()) {
                     Some(txt) => {
@@ -542,7 +965,9 @@ impl LampWidget {
                         slot.label.set_visible(false);
                     }
                 }
-                slot.icon_area.queue_draw();
+                if icon_changed || pal_changed || red_changed {
+                    slot.icon_area.queue_draw();
+                }
             }
             return;
         }
@@ -571,8 +996,9 @@ impl LampWidget {
             inner.set_valign(gtk::Align::Center);
 
             let icon_name = Rc::new(RefCell::new(act.icon.clone()));
-            let pal_rc = Rc::new(RefCell::new(palette.clone()));
-            let is_red = Rc::new(std::cell::Cell::new(red));
+            let fg_rc = Rc::new(Cell::new(fg_rgba));
+            let red_rc = Rc::new(Cell::new(red_rgba));
+            let is_red = Rc::new(Cell::new(red));
             let icon_area = gtk::DrawingArea::new();
             icon_area.set_content_width(12);
             icon_area.set_content_height(12);
@@ -581,17 +1007,16 @@ impl LampWidget {
             icon_area.set_valign(gtk::Align::Center);
             {
                 let ic = Rc::clone(&icon_name);
-                let pal = Rc::clone(&pal_rc);
+                let fg_c = Rc::clone(&fg_rc);
+                let red_c = Rc::clone(&red_rc);
                 let red_flag = Rc::clone(&is_red);
                 icon_area.set_draw_func(move |_, cr, w, h| {
-                    draw_action_icon(
-                        cr,
-                        w as f64,
-                        h as f64,
-                        &ic.borrow(),
-                        &pal.borrow(),
-                        red_flag.get(),
-                    );
+                    let col = if red_flag.get() {
+                        red_c.get()
+                    } else {
+                        fg_c.get()
+                    };
+                    draw_action_icon(cr, w as f64, h as f64, &ic.borrow(), col);
                 });
             }
 
@@ -616,12 +1041,13 @@ impl LampWidget {
             {
                 let cmd_click = Rc::clone(&cmd_rc);
                 let anchor_for = Rc::clone(&self.anchor_for);
-                let btn_ref = btn.clone();
-                btn.connect_clicked(move |_| {
+                btn.connect_clicked(move |btn| {
                     let cmd = cmd_click.borrow().clone();
-                    let anchor = anchor_for(btn_ref.upcast_ref());
-                    if let Err(e) = run_action(&cmd, Some(&anchor), "gantry") {
-                        eprintln!("gantry-bar: inline action failed: {e}");
+                    let anchor = anchor_for(btn.upcast_ref());
+                    match run_action(&cmd, Some(&anchor), "gantry") {
+                        Ok(Some(child)) => crate::reap_child(child),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("gantry-bar: inline action failed: {e}"),
                     }
                 });
             }
@@ -634,18 +1060,34 @@ impl LampWidget {
                 icon_area,
                 label: lbl,
                 cmd: cmd_rc,
-                palette: pal_rc,
+                fg_rgba: fg_rc,
+                red_rgba: red_rc,
                 is_red,
             });
         }
         *self.action_slots.borrow_mut() = new_slots;
     }
 
-    fn load_art_surface_cached(&self, path: &Path) -> bool {
+    fn max_monitor_scale(&self) -> i32 {
+        let monitors = self.art.display().monitors();
+        let mut max_scale = 1;
+        for idx in 0..monitors.n_items() {
+            if let Some(obj) = monitors.item(idx)
+                && let Ok(mon) = obj.downcast::<gdk::Monitor>()
+            {
+                max_scale = max_scale.max(mon.scale_factor());
+            }
+        }
+        max_scale.max(1)
+    }
+
+    fn load_art_surface_cached(&self, path: &Path, art_px: i32) -> bool {
+        let target_px = (art_px * self.max_monitor_scale()).max(art_px);
         {
-            let cache = self.cached_art.borrow();
-            if let Some((cached_path, _)) = cache.as_ref()
+            let cache = self.shared_art.borrow();
+            if let Some((cached_path, cached_px, _)) = cache.as_ref()
                 && cached_path == path
+                && *cached_px == target_px
             {
                 return true;
             }
@@ -657,7 +1099,7 @@ impl LampWidget {
         let h = tex.height();
         // Ignore 1xN placeholder images (e.g. tannoy blank.png).
         if w <= 2 || h <= 2 {
-            *self.cached_art.borrow_mut() = None;
+            *self.shared_art.borrow_mut() = None;
             return false;
         }
         let Ok(stride) = cairo::Format::ARgb32.stride_for_width(w as u32) else {
@@ -666,12 +1108,37 @@ impl LampWidget {
         let stride_u = stride as usize;
         let mut buf = vec![0u8; stride_u * (h as usize)];
         tex.download(&mut buf, stride_u);
-        let Ok(surf) =
+        let Ok(src_surf) =
             cairo::ImageSurface::create_for_data(buf, cairo::Format::ARgb32, w, h, stride)
         else {
             return false;
         };
-        *self.cached_art.borrow_mut() = Some((path.to_path_buf(), surf));
+        let final_surf = if w > target_px || h > target_px {
+            let Ok(dst) = cairo::ImageSurface::create(cairo::Format::ARgb32, target_px, target_px)
+            else {
+                return false;
+            };
+            let Ok(cr) = cairo::Context::new(&dst) else {
+                return false;
+            };
+            let sw = w as f64;
+            let sh = h as f64;
+            let tw = target_px as f64;
+            let scale = (tw / sw).max(tw / sh);
+            let tx = (tw - sw * scale) * 0.5;
+            let ty = (tw - sh * scale) * 0.5;
+            let pat = cairo::SurfacePattern::create(&src_surf);
+            pat.set_filter(cairo::Filter::Good);
+            cr.translate(tx, ty);
+            cr.scale(scale, scale);
+            let _ = cr.set_source(&pat);
+            let _ = cr.paint();
+            drop(cr);
+            dst
+        } else {
+            src_surf
+        };
+        *self.shared_art.borrow_mut() = Some((path.to_path_buf(), target_px, final_surf));
         true
     }
 }
@@ -681,7 +1148,7 @@ fn draw_cover_art(
     w: f64,
     h: f64,
     surf: &cairo::ImageSurface,
-    pal: &Palette,
+    pal: &PaletteRgba,
     playing: bool,
     phase: f64,
 ) {
@@ -704,7 +1171,7 @@ fn draw_cover_art(
     let _ = cr.restore();
 
     rounded_rect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 5.0);
-    set_hex(cr, &pal.pill_border, 0.65);
+    set_rgba(cr, pal.pill_border, 0.65);
     cr.set_line_width(0.8);
     let _ = cr.stroke();
 
@@ -722,7 +1189,7 @@ fn draw_cover_art(
             let bar_h = (lv * 8.0).max(2.0);
             let rx = bx + 1.8 + i as f64 * 2.8;
             rounded_rect(cr, rx, by + bh - 1.5 - bar_h, 1.8, bar_h, 0.8);
-            set_hex(cr, &pal.yellow, 0.96);
+            set_rgba(cr, pal.yellow, 0.96);
             let _ = cr.fill();
         }
     }
@@ -742,8 +1209,9 @@ pub fn lamp_highlight_tone(id: &str, frame: Option<&LampFrame>) -> Option<LampTo
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SheenMode {
+    #[default]
     None,
     Active,
     Waiting,
@@ -772,6 +1240,7 @@ pub fn lamp_sheen_mode(id: &str, frame: Option<&LampFrame>) -> SheenMode {
     }
 }
 
+#[cfg(test)]
 pub fn lamp_needs_pulse(id: &str, frame: &LampFrame) -> bool {
     lamp_sheen_mode(id, Some(frame)) != SheenMode::None
         || (id == "tannoy" && frame.has_class("playing"))
@@ -1001,23 +1470,11 @@ fn clamp_text(s: &str, max: Option<usize>) -> String {
     }
 }
 
-fn tone_hex(tone: LampTone, pal: &Palette) -> &str {
-    match tone {
-        LampTone::Dim => pal.dim.as_str(),
-        LampTone::Frost => pal.frost.as_str(),
-        LampTone::Blue => pal.blue.as_str(),
-        LampTone::Green => pal.green.as_str(),
-        LampTone::Yellow => pal.yellow.as_str(),
-        LampTone::Orange => pal.orange.as_str(),
-        LampTone::Red => pal.red.as_str(),
-        LampTone::Purple => pal.purple.as_str(),
-    }
-}
-
 fn draw_backdrop(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: &AnimClock) {
+    let v = &st.visual;
     let Some((fill, tone, ripple_progress)) = anim
         .curtain_snapshot(&st.id)
-        .or_else(|| lamp_highlight_tone(&st.id, st.frame.as_ref()).map(|t| (1.0, t, None)))
+        .or_else(|| v.highlight.map(|t| (1.0, t, None)))
     else {
         return;
     };
@@ -1037,14 +1494,14 @@ fn draw_backdrop(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: 
 
     if ch > 0.2 {
         if tone == LampTone::Red {
-            set_hex(cr, &pal.red, 0.95);
+            set_rgba(cr, pal.red, 0.95);
             cr.rectangle(0.0, cy0, w, ch);
             let _ = cr.fill();
         } else {
             let _ = cr.save();
             cr.rectangle(0.0, cy0, w, ch);
             cr.clip();
-            let (r, g, b) = parse_rgb(tone_hex(tone, pal));
+            let (r, g, b, _) = pal.tone(tone);
             let grad = cairo::RadialGradient::new(
                 w * 0.5,
                 h * 0.5,
@@ -1063,43 +1520,33 @@ fn draw_backdrop(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: 
 
     // Crisp 115 deg diagonal sheen: continuous during active work, calm periodic
     // glint during waiting/attention alerts.
-    let sheen_mode = lamp_sheen_mode(&st.id, st.frame.as_ref());
-    if fill >= 0.95 && sheen_mode != SheenMode::None {
-        let sweep_t = match sheen_mode {
-            SheenMode::Active => {
-                let period = if tone == LampTone::Red { 1.40 } else { 1.85 };
-                Some((anim.motion_secs() / period).fract())
-            }
-            SheenMode::Waiting => {
-                let cycle = (anim.motion_secs() / 3.40).fract();
-                (cycle < 0.53).then_some(cycle / 0.53)
-            }
-            SheenMode::None => None,
+    let sheen_mode = v.sheen_mode;
+    if fill >= 0.95
+        && sheen_mode != SheenMode::None
+        && let Some(t) = anim.sheen_sweep_t(sheen_mode, tone == LampTone::Red)
+    {
+        let sx = -w * 0.35 + t * (w * 1.70);
+        let bw = (w * 0.26).clamp(8.0, 28.0);
+        let (nx, ny) = (0.906, 0.423);
+        let (r, g, b, peak) = match (tone == LampTone::Red, sheen_mode) {
+            (true, SheenMode::Active) => (1.0, 0.910, 0.922, 0.38),
+            (true, SheenMode::Waiting) => (1.0, 0.910, 0.922, 0.32),
+            (false, SheenMode::Active) => (1.0, 0.973, 0.878, 0.34),
+            (false, SheenMode::Waiting) => (1.0, 0.973, 0.878, 0.28),
+            (_, SheenMode::None) => (1.0, 0.973, 0.878, 0.0),
         };
-        if let Some(t) = sweep_t {
-            let sx = -w * 0.35 + t * (w * 1.70);
-            let bw = (w * 0.26).clamp(8.0, 28.0);
-            let (nx, ny) = (0.906, 0.423);
-            let (r, g, b, peak) = match (tone == LampTone::Red, sheen_mode) {
-                (true, SheenMode::Active) => (1.0, 0.910, 0.922, 0.38),
-                (true, SheenMode::Waiting) => (1.0, 0.910, 0.922, 0.32),
-                (false, SheenMode::Active) => (1.0, 0.973, 0.878, 0.34),
-                (false, SheenMode::Waiting) => (1.0, 0.973, 0.878, 0.28),
-                (_, SheenMode::None) => (1.0, 0.973, 0.878, 0.0),
-            };
-            let sheen = cairo::LinearGradient::new(
-                sx - bw * nx,
-                h * 0.5 - bw * ny,
-                sx + bw * nx,
-                h * 0.5 + bw * ny,
-            );
-            sheen.add_color_stop_rgba(0.0, r, g, b, 0.0);
-            sheen.add_color_stop_rgba(0.38, r, g, b, peak);
-            sheen.add_color_stop_rgba(0.56, r, g, b, peak * 0.25);
-            sheen.add_color_stop_rgba(1.0, r, g, b, 0.0);
-            let _ = cr.set_source(&sheen);
-            let _ = cr.paint();
-        }
+        let sheen = cairo::LinearGradient::new(
+            sx - bw * nx,
+            h * 0.5 - bw * ny,
+            sx + bw * nx,
+            h * 0.5 + bw * ny,
+        );
+        sheen.add_color_stop_rgba(0.0, r, g, b, 0.0);
+        sheen.add_color_stop_rgba(0.38, r, g, b, peak);
+        sheen.add_color_stop_rgba(0.56, r, g, b, peak * 0.25);
+        sheen.add_color_stop_rgba(1.0, r, g, b, 0.0);
+        let _ = cr.set_source(&sheen);
+        let _ = cr.paint();
     }
 
     // Crisp Option 4 radial ripple: pure 1.8 px ease-out ring, clamped for wide pills.
@@ -1111,17 +1558,17 @@ fn draw_backdrop(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: 
         let (rc, ra) = if tone == LampTone::Red {
             (
                 if pal.id == PaletteId::Paper {
-                    pal.ink.as_str()
+                    pal.ink
                 } else {
-                    pal.bright.as_str()
+                    pal.bright
                 },
                 alpha * 0.90,
             )
         } else {
-            (tone_hex(tone, pal), alpha)
+            (pal.tone(tone), alpha)
         };
         cr.arc(w * 0.5, h * 0.5, r, 0.0, 2.0 * PI);
-        set_hex(cr, rc, ra);
+        set_rgba(cr, rc, ra);
         cr.set_line_width(1.8);
         let _ = cr.stroke();
     }
@@ -1131,12 +1578,10 @@ fn draw_backdrop(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: 
 
 fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim: &AnimClock) {
     let pal = &st.palette;
-    let tone = st
-        .frame
-        .as_ref()
-        .map_or(LampTone::Dim, |f| f.tone_for(&st.id));
-    let inverted = lamp_highlight_tone(&st.id, st.frame.as_ref()) == Some(LampTone::Red);
-    let color = tone_hex(tone, pal);
+    let v = &st.visual;
+    let tone = v.tone;
+    let inverted = v.inverted;
+    let color = pal.tone(tone);
     let cy = h * 0.5;
     let phase = anim.pulse_phase();
     let flip = anim.flip_offset(&st.id).clamp(-12.0, 12.0);
@@ -1160,17 +1605,17 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
         let active = tone != LampTone::Dim;
         if active && !inverted {
             cr.arc(cx, cy, 8.0, 0.0, 2.0 * PI);
-            set_hex(cr, color, 0.22);
+            set_rgba(cr, color, 0.22);
             let _ = cr.fill();
         }
         cr.arc(cx, cy, 5.4, 0.0, 2.0 * PI);
-        set_hex(cr, if inverted { &pal.ink } else { &pal.well_bg }, 0.9);
+        set_rgba(cr, if inverted { pal.ink } else { pal.well_bg }, 0.9);
         let _ = cr.fill_preserve();
-        set_hex(cr, if inverted { &pal.ink } else { &pal.dim }, 0.65);
+        set_rgba(cr, if inverted { pal.ink } else { pal.dim }, 0.65);
         cr.set_line_width(1.1);
         let _ = cr.stroke();
         cr.arc(cx, cy, 3.6, 0.0, 2.0 * PI);
-        set_hex(cr, color, if active { 1.0 } else { 0.45 });
+        set_rgba(cr, color, if active { 1.0 } else { 0.45 });
         let _ = cr.fill();
         return;
     }
@@ -1178,93 +1623,75 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
     cr.set_line_cap(cairo::LineCap::Round);
     match st.id.as_str() {
         "roundhouse" => {
-            let rings = st
-                .frame
-                .as_ref()
-                .and_then(LampFrame::inferred_roundhouse_rings)
-                .unwrap_or([0.14, 0.30, 0.22]);
             let cx = w * 0.5;
             let arc_cy = cy + 1.3;
-            let calm_colors = [
-                (pal.fg.as_str(), 0.65),
-                (pal.frost.as_str(), 0.85),
-                (pal.blue.as_str(), 0.75),
-            ];
+            let calm_colors = [(pal.fg, 0.65), (pal.frost, 0.85), (pal.blue, 0.75)];
             for (idx, (&ratio, &(base_c, base_a))) in
-                rings.iter().zip(calm_colors.iter()).enumerate()
+                v.rings.iter().zip(calm_colors.iter()).enumerate()
             {
                 let r = 9.6 - idx as f64 * 3.0;
                 cr.arc(cx, arc_cy, r, PI * 0.75, PI * 2.25);
                 if inverted {
-                    set_hex(cr, &pal.ink, 0.26);
+                    set_rgba(cr, pal.ink, 0.26);
                 } else {
-                    set_hex(cr, &pal.dim, 0.30);
+                    set_rgba(cr, pal.dim, 0.30);
                 }
                 cr.set_line_width(2.0);
                 let _ = cr.stroke();
                 let span = (PI * 1.5) * ratio.clamp(0.05, 1.0);
                 let (rc, ra) = if inverted {
-                    (pal.ink.as_str(), 0.94)
+                    (pal.ink, 0.94)
                 } else if tone == LampTone::Red || ratio >= 0.90 {
-                    (pal.red.as_str(), 0.95)
+                    (pal.red, 0.95)
                 } else if tone == LampTone::Orange || ratio >= 0.80 {
-                    (pal.orange.as_str(), 0.95)
+                    (pal.orange, 0.95)
                 } else if tone == LampTone::Yellow || ratio >= 0.75 {
-                    (pal.yellow.as_str(), 0.95)
+                    (pal.yellow, 0.95)
                 } else {
                     (base_c, base_a)
                 };
                 cr.arc(cx, arc_cy, r, PI * 0.75, PI * 0.75 + span);
-                set_hex(cr, rc, ra);
+                set_rgba(cr, rc, ra);
                 cr.set_line_width(2.0);
                 let _ = cr.stroke();
             }
         }
         "switchyard" => {
-            let active_aspect = st
-                .frame
-                .as_ref()
-                .and_then(|f| f.aspect.as_deref())
-                .unwrap_or(match tone {
-                    LampTone::Red => "red",
-                    LampTone::Yellow | LampTone::Orange => "amber",
-                    _ => "green",
-                });
             let hw = 13.0;
             let hh = 22.0;
             let hx = (w - hw) * 0.5;
             let hy = cy - hh * 0.5;
             rounded_rect(cr, hx, hy, hw, hh, 5.5);
             if inverted {
-                set_hex(cr, &pal.ink, 0.92);
+                set_rgba(cr, pal.ink, 0.92);
                 let _ = cr.fill_preserve();
-                set_hex(cr, &pal.ink, 0.98);
+                set_rgba(cr, pal.ink, 0.98);
             } else {
-                set_hex(cr, &pal.well_bg, 0.95);
+                set_rgba(cr, pal.well_bg, 0.95);
                 let _ = cr.fill_preserve();
-                set_hex(cr, &pal.dim, 0.65);
+                set_rgba(cr, pal.dim, 0.65);
             }
             cr.set_line_width(1.1);
             let _ = cr.stroke();
             let lx = w * 0.5;
-            for (idx, (name, col)) in [
-                ("red", &pal.red),
-                ("amber", &pal.yellow),
-                ("green", &pal.green),
+            for (idx, (aspect, col)) in [
+                (SwitchyardAspect::Red, pal.red),
+                (SwitchyardAspect::Amber, pal.yellow),
+                (SwitchyardAspect::Green, pal.green),
             ]
             .into_iter()
             .enumerate()
             {
                 let ly = hy + 4.4 + idx as f64 * 6.6;
-                let lit = active_aspect == name;
-                if lit && !inverted && name != "green" {
+                let lit = v.aspect == aspect;
+                if lit && !inverted && aspect != SwitchyardAspect::Green {
                     cr.arc(lx, ly, 4.6, 0.0, 2.0 * PI);
-                    set_hex(cr, col, 0.26);
+                    set_rgba(cr, col, 0.26);
                     let _ = cr.fill();
                 }
                 cr.arc(lx, ly, if lit { 2.7 } else { 1.7 }, 0.0, 2.0 * PI);
                 let alpha = if lit {
-                    if name == "green" && tone == LampTone::Green {
+                    if aspect == SwitchyardAspect::Green && tone == LampTone::Green {
                         0.78
                     } else {
                         1.0
@@ -1272,27 +1699,17 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 } else {
                     0.18
                 };
-                set_hex(cr, col, alpha);
+                set_rgba(cr, col, alpha);
                 let _ = cr.fill();
             }
         }
         "broker" => {
             let cx = w * 0.5;
-            let fill = st
-                .frame
-                .as_ref()
-                .and_then(|f| {
-                    f.grants
-                        .first()
-                        .copied()
-                        .or(f.ring)
-                        .or_else(|| f.percentage.map(|p| p / 100.0))
-                })
-                .unwrap_or(0.0);
+            let fill = v.broker_fill;
             cr.arc(cx, cy, 9.0, 0.0, 2.0 * PI);
-            set_hex(
+            set_rgba(
                 cr,
-                if inverted { &pal.ink } else { &pal.dim },
+                if inverted { pal.ink } else { pal.dim },
                 if inverted { 0.26 } else { 0.32 },
             );
             cr.set_line_width(2.2);
@@ -1305,33 +1722,29 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                     -PI / 2.0,
                     -PI / 2.0 + 2.0 * PI * fill.clamp(0.0, 1.0),
                 );
-                set_hex(
+                set_rgba(
                     cr,
-                    if inverted { &pal.ink } else { &pal.frost },
+                    if inverted { pal.ink } else { pal.frost },
                     if inverted { 0.94 } else { 0.95 },
                 );
                 cr.set_line_width(2.2);
                 let _ = cr.stroke();
             }
-            let asking = st
-                .frame
-                .as_ref()
-                .is_some_and(|f| f.asking || f.has_class("asking"));
             cr.arc(cx, cy, 3.0, 0.0, 2.0 * PI);
-            set_hex(
+            set_rgba(
                 cr,
                 if inverted {
-                    &pal.ink
-                } else if asking {
-                    &pal.yellow
+                    pal.ink
+                } else if v.broker_asking {
+                    pal.yellow
                 } else if tone == LampTone::Dim {
-                    &pal.fg
+                    pal.fg
                 } else {
                     color
                 },
                 if inverted {
                     0.94
-                } else if asking {
+                } else if v.broker_asking {
                     1.0
                 } else if tone == LampTone::Dim {
                     0.65
@@ -1342,42 +1755,35 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let _ = cr.fill();
         }
         "logbook" => {
-            if logbook_active(st.frame.as_ref()) {
-                let rec = st
-                    .frame
-                    .as_ref()
-                    .is_some_and(|f| f.has_class("recording") || f.has_class("dictating"));
+            if v.logbook_active {
+                let rec = v.logbook_recording;
                 let bar_w = 2.8;
                 let step = 4.5;
                 let x0 = (w - 20.8) * 0.5;
-                for i in 0..5 {
-                    let lv = st
-                        .frame
-                        .as_ref()
-                        .and_then(|f| f.levels.get(i).copied())
-                        .unwrap_or_else(|| {
-                            if rec {
-                                0.35 + 0.55 * ((phase + i as f64 * 0.9).sin() * 0.5 + 0.5)
-                            } else {
-                                0.28 + 0.25 * (i % 2) as f64
-                            }
-                        });
+                for (i, explicit) in v.logbook_levels.iter().enumerate() {
+                    let lv = explicit.unwrap_or_else(|| {
+                        if rec {
+                            0.35 + 0.55 * ((phase + i as f64 * 0.9).sin() * 0.5 + 0.5)
+                        } else {
+                            0.28 + 0.25 * (i % 2) as f64
+                        }
+                    });
                     let bh = (lv.clamp(0.18, 1.0) * 20.0).max(4.0);
                     rounded_rect(cr, x0 + i as f64 * step, cy - bh * 0.5, bar_w, bh, 1.3);
                     let col = if inverted {
-                        &pal.ink
+                        pal.ink
                     } else if rec {
-                        &pal.red
+                        pal.red
                     } else {
-                        &pal.frost
+                        pal.frost
                     };
-                    set_hex(cr, col, 0.95);
+                    set_rgba(cr, col, 0.95);
                     let _ = cr.fill();
                 }
             } else {
                 // Crisp centered idle microphone glyph inside fixed 22 px slot.
                 let cx = w * 0.5;
-                set_hex(cr, &pal.dim, 0.85);
+                set_rgba(cr, pal.dim, 0.85);
                 cr.set_line_width(1.6);
                 rounded_rect(cr, cx - 3.2, cy - 8.0, 6.4, 9.8, 3.2);
                 let _ = cr.stroke();
@@ -1393,94 +1799,57 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             }
         }
         "tender" => {
-            let tanks = st
-                .frame
-                .as_ref()
-                .map(LampFrame::inferred_tender_tanks)
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| {
-                    vec![
-                        gantry_core::protocol::Tank {
-                            label: "AG".into(),
-                            fill: 0.8,
-                            status: None,
-                        },
-                        gantry_core::protocol::Tank {
-                            label: "EL".into(),
-                            fill: 0.2,
-                            status: None,
-                        },
-                        gantry_core::protocol::Tank {
-                            label: "SU".into(),
-                            fill: 0.85,
-                            status: None,
-                        },
-                        gantry_core::protocol::Tank {
-                            label: "ME".into(),
-                            fill: 0.15,
-                            status: None,
-                        },
-                    ]
-                });
             let tank_w = 4.0;
             let step = 5.6;
             let x0 = (w - 20.8) * 0.5;
             let tank_h = 19.0;
             let y0 = cy - 9.5;
-            for (i, tank) in tanks.iter().take(4).enumerate() {
+            for (i, tank) in v.tanks.iter().take(4).enumerate() {
                 let bx = x0 + i as f64 * step;
                 rounded_rect(cr, bx, y0, tank_w, tank_h, 1.4);
                 if inverted {
-                    set_hex(cr, &pal.ink, 0.26);
+                    set_rgba(cr, pal.ink, 0.26);
                 } else {
-                    set_hex(cr, &pal.dim, 0.28);
+                    set_rgba(cr, pal.dim, 0.28);
                 }
                 let _ = cr.fill();
                 let fh = (tank_h * tank.fill.clamp(0.08, 1.0)).max(3.0);
                 let (c, a) = if inverted {
-                    (&pal.ink, 0.94)
+                    (pal.ink, 0.94)
                 } else if tank.fill < 0.08 {
-                    (&pal.red, 0.95)
+                    (pal.red, 0.95)
                 } else if tank.fill < 0.25 {
-                    (&pal.yellow, 0.95)
+                    (pal.yellow, 0.95)
                 } else {
-                    (&pal.fg, 0.62)
+                    (pal.fg, 0.62)
                 };
                 rounded_rect(cr, bx, y0 + tank_h - fh, tank_w, fh, 1.4);
-                set_hex(cr, c, a);
+                set_rgba(cr, c, a);
                 let _ = cr.fill();
             }
         }
         "points" => {
-            let vol = st
-                .frame
-                .as_ref()
-                .and_then(LampFrame::inferred_points_vol)
-                .unwrap_or(0.5)
-                .clamp(0.0, 1.0);
-            let muted = st
-                .frame
-                .as_ref()
-                .is_some_and(|f| f.has_class("muted") || f.has_class("warn"));
+            let vol = v.points_vol;
+            let muted = v.points_muted;
             let track_x = 1.0;
             let track_w = (w - 2.0).max(8.0);
             rounded_rect(cr, track_x, cy - 2.5, track_w, 5.0, 2.5);
             if inverted {
-                set_hex(cr, &pal.ink, 0.26);
+                set_rgba(cr, pal.ink, 0.26);
             } else {
-                set_hex(cr, &pal.dim, 0.30);
+                set_rgba(cr, pal.dim, 0.30);
             }
             let _ = cr.fill();
             let fw = (track_w * vol).max(3.0);
             rounded_rect(cr, track_x, cy - 2.5, fw, 5.0, 2.5);
-            set_hex(
+            set_rgba(
                 cr,
                 if inverted {
-                    &pal.ink
+                    pal.ink
                 } else if muted {
-                    &pal.yellow
+                    pal.yellow
                 } else {
-                    &pal.frost
+                    pal.frost
                 },
                 if inverted { 0.85 } else { 0.92 },
             );
@@ -1488,56 +1857,48 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let knob_r = 3.5;
             let knob_x = (track_x + fw).clamp(track_x + knob_r, w - 1.0 - knob_r);
             cr.arc(knob_x, cy, knob_r, 0.0, 2.0 * PI);
-            set_hex(
+            set_rgba(
                 cr,
                 if inverted {
-                    &pal.ink
+                    pal.ink
                 } else if muted {
-                    &pal.yellow
+                    pal.yellow
                 } else {
-                    &pal.bright
+                    pal.bright
                 },
                 1.0,
             );
             let _ = cr.fill();
         }
         "coupler" => {
-            let bat = st
-                .frame
-                .as_ref()
-                .and_then(LampFrame::inferred_coupler_bat)
-                .unwrap_or(0.8);
-            let lights_on = st
-                .frame
-                .as_ref()
-                .is_some_and(LampFrame::inferred_coupler_lights_on);
-            let outline = if inverted { &pal.ink } else { &pal.dim };
+            let bat = v.coupler_bat;
+            let outline = if inverted { pal.ink } else { pal.dim };
             rounded_rect(cr, 1.2, cy - 5.5, 16.8, 11.0, 2.3);
-            set_hex(cr, outline, if inverted { 0.94 } else { 0.78 });
+            set_rgba(cr, outline, if inverted { 0.94 } else { 0.78 });
             cr.set_line_width(1.4);
             let _ = cr.stroke();
             rounded_rect(cr, 19.0, cy - 2.5, 2.0, 5.0, 0.8);
-            set_hex(cr, outline, if inverted { 0.94 } else { 0.78 });
+            set_rgba(cr, outline, if inverted { 0.94 } else { 0.78 });
             let _ = cr.fill();
             let (bc, ba) = if inverted {
-                (&pal.ink, 0.94)
+                (pal.ink, 0.94)
             } else if bat < 0.15 {
-                (&pal.red, 0.95)
+                (pal.red, 0.95)
             } else if bat < 0.30 {
-                (&pal.yellow, 0.95)
+                (pal.yellow, 0.95)
             } else {
-                (&pal.fg, 0.72)
+                (pal.fg, 0.72)
             };
             let bw = (12.8 * bat.clamp(0.08, 1.0)).max(2.4);
             rounded_rect(cr, 3.2, cy - 3.5, bw, 7.0, 1.2);
-            set_hex(cr, bc, ba);
+            set_rgba(cr, bc, ba);
             let _ = cr.fill();
-            if lights_on {
+            if v.coupler_lights_on {
                 cr.arc(18.6, cy - 5.8, 3.1, 0.0, 2.0 * PI);
-                set_hex(cr, if inverted { &pal.red } else { &pal.well_bg }, 0.95);
+                set_rgba(cr, if inverted { pal.red } else { pal.well_bg }, 0.95);
                 let _ = cr.fill();
                 cr.arc(18.6, cy - 5.8, 2.1, 0.0, 2.0 * PI);
-                set_hex(cr, if inverted { &pal.ink } else { &pal.yellow }, 0.98);
+                set_rgba(cr, if inverted { pal.ink } else { pal.yellow }, 0.98);
                 let _ = cr.fill();
             }
         }
@@ -1545,87 +1906,71 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
     }
 }
 
-fn draw_chrome_overlay(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, _anim: &AnimClock) {
+fn draw_chrome_overlay(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState) {
     let pal = &st.palette;
+    let v = &st.visual;
 
     // Continuous Tannoy progress underline matching playing/paused tone.
-    if st.id == "tannoy"
-        && let Some(p) = st.frame.as_ref().and_then(LampFrame::inferred_progress)
-    {
-        let playing = st.frame.as_ref().is_some_and(|f| f.has_class("playing"));
+    if let Some(p) = v.progress {
         let bw = (w - 12.0).max(4.0);
         let y = h - 3.0;
         rounded_rect(cr, 6.0, y, bw, 2.2, 1.1);
-        set_hex(cr, &pal.dim, 0.35);
+        set_rgba(cr, pal.dim, 0.35);
         let _ = cr.fill();
         rounded_rect(cr, 6.0, y, (bw * p).max(2.0), 2.2, 1.1);
-        set_hex(
+        set_rgba(
             cr,
-            if playing { &pal.yellow } else { &pal.dim },
-            if playing { 0.95 } else { 0.75 },
+            if v.is_playing { pal.yellow } else { pal.dim },
+            if v.is_playing { 0.95 } else { 0.75 },
         );
         let _ = cr.fill();
     }
 
     // Micro Timetable day-strip ribbon underline.
-    if st.id == "timetable"
-        && let Some(strip) = st.frame.as_ref().and_then(|f| f.strip.as_ref())
-    {
+    if let Some(strip) = v.strip.as_ref() {
         let bw = (w - 10.0).max(8.0);
         let y = h - 2.0;
         rounded_rect(cr, 5.0, y, bw, 1.8, 0.9);
-        set_hex(cr, &pal.dim, 0.25);
+        set_rgba(cr, pal.dim, 0.25);
         let _ = cr.fill();
         for [a, b] in &strip.events {
             let x0 = 5.0 + a.clamp(0.0, 1.0) * bw;
             let x1 = 5.0 + b.clamp(0.0, 1.0) * bw;
             rounded_rect(cr, x0, y, (x1 - x0).max(2.0), 1.8, 0.9);
-            set_hex(cr, &pal.purple, 0.85);
+            set_rgba(cr, pal.purple, 0.85);
             let _ = cr.fill();
         }
         if let Some([a, b]) = strip.next {
             let x0 = 5.0 + a.clamp(0.0, 1.0) * bw;
             let x1 = 5.0 + b.clamp(0.0, 1.0) * bw;
             rounded_rect(cr, x0, y, (x1 - x0).max(2.0), 1.8, 0.9);
-            set_hex(cr, &pal.yellow, 0.95);
+            set_rgba(cr, pal.yellow, 0.95);
             let _ = cr.fill();
         }
         let nx = 5.0 + strip.now.clamp(0.0, 1.0) * bw;
         cr.arc(nx, y + 0.9, 1.8, 0.0, 2.0 * PI);
-        set_hex(cr, &pal.bright, 1.0);
+        set_rgba(cr, pal.bright, 1.0);
         let _ = cr.fill();
     }
 
     // Micro Logbook mark-tick strip along the bottom edge while recording.
-    if st.id == "logbook"
-        && let Some(f) = st.frame.as_ref()
-        && f.has_class("recording")
-        && !f.marks.is_empty()
-    {
+    if !v.logbook_marks.is_empty() {
         let bw = (w - 10.0).max(6.0);
         let y = h - 4.8;
         rounded_rect(cr, 5.0, y, bw, 2.0, 1.0);
-        set_hex(cr, &pal.ink, 0.28);
+        set_rgba(cr, pal.ink, 0.28);
         let _ = cr.fill();
-        for &m in &f.marks {
+        for &m in &v.logbook_marks {
             let tx = 5.0 + m.clamp(0.0, 1.0) * bw;
             rounded_rect(cr, (tx - 1.2).max(5.0), y - 0.3, 2.4, 2.6, 1.0);
-            set_hex(cr, &pal.yellow, 0.96);
+            set_rgba(cr, pal.yellow, 0.96);
             let _ = cr.fill();
         }
     }
 }
 
-fn draw_action_icon(
-    cr: &cairo::Context,
-    w: f64,
-    h: f64,
-    icon: &str,
-    pal: &Palette,
-    red_tone: bool,
-) {
-    let col = if red_tone { &pal.red } else { &pal.fg };
-    set_hex(cr, col, 0.95);
+fn draw_action_icon(cr: &cairo::Context, w: f64, h: f64, icon: &str, col: Rgba) {
+    set_rgba(cr, col, 0.95);
     cr.set_line_width(1.3);
     cr.set_line_cap(cairo::LineCap::Round);
     cr.set_line_join(cairo::LineJoin::Round);
@@ -1672,51 +2017,8 @@ fn rounded_rect(cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     cr.close_path();
 }
 
-fn parse_rgb(s: &str) -> (f64, f64, f64) {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix('#')
-        && hex.len() == 6
-    {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(200) as f64 / 255.0;
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(200) as f64 / 255.0;
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(200) as f64 / 255.0;
-        return (r, g, b);
-    }
-    if let Some(inner) = t.strip_prefix("rgba(").and_then(|x| x.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() == 4 {
-            let r = parts[0].trim().parse::<f64>().unwrap_or(129.0) / 255.0;
-            let g = parts[1].trim().parse::<f64>().unwrap_or(161.0) / 255.0;
-            let b = parts[2].trim().parse::<f64>().unwrap_or(193.0) / 255.0;
-            return (r, g, b);
-        }
-    }
-    (0.53, 0.75, 0.82)
-}
-
-fn set_hex(cr: &cairo::Context, s: &str, alpha_mul: f64) {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix('#')
-        && hex.len() == 6
-    {
-        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(200) as f64 / 255.0;
-        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(200) as f64 / 255.0;
-        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(200) as f64 / 255.0;
-        cr.set_source_rgba(r, g, b, alpha_mul);
-        return;
-    }
-    if let Some(inner) = t.strip_prefix("rgba(").and_then(|x| x.strip_suffix(')')) {
-        let parts: Vec<&str> = inner.split(',').collect();
-        if parts.len() == 4 {
-            let r = parts[0].trim().parse::<f64>().unwrap_or(129.0) / 255.0;
-            let g = parts[1].trim().parse::<f64>().unwrap_or(161.0) / 255.0;
-            let b = parts[2].trim().parse::<f64>().unwrap_or(193.0) / 255.0;
-            let a = parts[3].trim().parse::<f64>().unwrap_or(0.5);
-            cr.set_source_rgba(r, g, b, a * alpha_mul);
-            return;
-        }
-    }
-    cr.set_source_rgba(0.53, 0.75, 0.82, alpha_mul);
+fn set_rgba(cr: &cairo::Context, (r, g, b, a): Rgba, alpha_mul: f64) {
+    cr.set_source_rgba(r, g, b, a * alpha_mul);
 }
 
 #[cfg(test)]

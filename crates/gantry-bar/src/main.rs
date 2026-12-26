@@ -13,6 +13,19 @@ use gtk::glib;
 use gtk::prelude::*;
 use std::path::PathBuf;
 
+/// Reaps a detached child process on the GTK main loop without ignoring `SIGCHLD`.
+pub fn reap_child(child: std::process::Child) {
+    let pid = glib::Pid(child.id() as i32);
+    let ctx = glib::MainContext::default();
+    if ctx.is_owner() {
+        let _ = glib::child_watch_add_local(pid, |_, _| {});
+    } else {
+        ctx.invoke(move || {
+            let _ = glib::child_watch_add_local(pid, |_, _| {});
+        });
+    }
+}
+
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {

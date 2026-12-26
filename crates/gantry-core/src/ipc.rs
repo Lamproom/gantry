@@ -36,6 +36,19 @@ pub enum Command {
     ToggleVisible,
     LampPush { id: String, frame: Box<LampFrame> },
     DemoPulse { id: Option<String> },
+    SubscribeLamps,
+}
+
+/// Formats one NDJSON line emitted to `SubscribeLamps` consumers.
+pub fn format_lamp_update_line(id: &str, frame: &LampFrame) -> serde_json::Result<String> {
+    #[derive(Serialize)]
+    struct LampUpdate<'a> {
+        id: &'a str,
+        frame: &'a LampFrame,
+    }
+    let mut line = serde_json::to_string(&LampUpdate { id, frame })?;
+    line.push('\n');
+    Ok(line)
 }
 
 /// Parses one JSON line sent over `lamps.sock`.
@@ -111,6 +124,24 @@ mod tests {
         };
         let d1 = serde_json::to_string(&demo_one).unwrap();
         assert_eq!(serde_json::from_str::<Command>(&d1).unwrap(), demo_one);
+
+        let sub = Command::SubscribeLamps;
+        let ss = serde_json::to_string(&sub).unwrap();
+        assert_eq!(ss, r#"{"cmd":"subscribe_lamps"}"#);
+        assert_eq!(serde_json::from_str::<Command>(&ss).unwrap(), sub);
+    }
+
+    #[test]
+    fn formats_subscribe_lamps_ndjson_line() {
+        let frame = LampFrame {
+            text: "ok".into(),
+            ..Default::default()
+        };
+        let line = format_lamp_update_line("roundhouse", &frame).unwrap();
+        assert!(line.ends_with('\n'));
+        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(parsed["id"], "roundhouse");
+        assert_eq!(parsed["frame"]["text"], "ok");
     }
 
     #[test]

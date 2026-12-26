@@ -1,10 +1,103 @@
 //! Palette tokens and GTK4 CSS generation backed by `bar_anchor::palette`.
 
 use crate::config::{BarForm, Config};
+use crate::protocol::LampTone;
 use bar_anchor::palette::{self, hex, rgba};
 use std::path::{Path, PathBuf};
 
 pub use bar_anchor::palette::ThemeId as PaletteId;
+
+/// Pre-parsed `(r, g, b, a)` color in `0.0..=1.0`.
+pub type Rgba = (f64, f64, f64, f64);
+
+/// Parses `#rrggbb` or `rgba(r, g, b, a)` into normalized `(r, g, b, a)` without allocating.
+pub fn parse_rgba(s: &str) -> Rgba {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(200) as f64 / 255.0;
+        let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(200) as f64 / 255.0;
+        let b = u8::from_str_radix(&hex[4..6], 16).unwrap_or(200) as f64 / 255.0;
+        return (r, g, b, 1.0);
+    }
+    if let Some(inner) = t.strip_prefix("rgba(").and_then(|x| x.strip_suffix(')')) {
+        let mut parts = inner.split(',');
+        if let (Some(p0), Some(p1), Some(p2), Some(p3), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) {
+            let r = p0.trim().parse::<f64>().unwrap_or(129.0) / 255.0;
+            let g = p1.trim().parse::<f64>().unwrap_or(161.0) / 255.0;
+            let b = p2.trim().parse::<f64>().unwrap_or(193.0) / 255.0;
+            let a = p3.trim().parse::<f64>().unwrap_or(0.5);
+            return (r, g, b, a);
+        }
+    }
+    (0.53, 0.75, 0.82, 1.0)
+}
+
+/// Precomputed RGBA palette colors for allocation-free Cairo drawing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaletteRgba {
+    pub id: PaletteId,
+    pub pill_bg: Rgba,
+    pub pill_border: Rgba,
+    pub hover_bg: Rgba,
+    pub panel_bg: Rgba,
+    pub well_bg: Rgba,
+    pub fg: Rgba,
+    pub bright: Rgba,
+    pub dim: Rgba,
+    pub ink: Rgba,
+    pub frost: Rgba,
+    pub blue: Rgba,
+    pub green: Rgba,
+    pub yellow: Rgba,
+    pub orange: Rgba,
+    pub red: Rgba,
+    pub purple: Rgba,
+}
+
+impl PaletteRgba {
+    pub fn from_palette(p: &Palette) -> Self {
+        Self {
+            id: p.id,
+            pill_bg: parse_rgba(&p.pill_bg),
+            pill_border: parse_rgba(&p.pill_border),
+            hover_bg: parse_rgba(&p.hover_bg),
+            panel_bg: parse_rgba(&p.panel_bg),
+            well_bg: parse_rgba(&p.well_bg),
+            fg: parse_rgba(&p.fg),
+            bright: parse_rgba(&p.bright),
+            dim: parse_rgba(&p.dim),
+            ink: parse_rgba(&p.ink),
+            frost: parse_rgba(&p.frost),
+            blue: parse_rgba(&p.blue),
+            green: parse_rgba(&p.green),
+            yellow: parse_rgba(&p.yellow),
+            orange: parse_rgba(&p.orange),
+            red: parse_rgba(&p.red),
+            purple: parse_rgba(&p.purple),
+        }
+    }
+
+    pub fn tone(&self, tone: LampTone) -> Rgba {
+        match tone {
+            LampTone::Dim => self.dim,
+            LampTone::Frost => self.frost,
+            LampTone::Blue => self.blue,
+            LampTone::Green => self.green,
+            LampTone::Yellow => self.yellow,
+            LampTone::Orange => self.orange,
+            LampTone::Red => self.red,
+            LampTone::Purple => self.purple,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Palette {

@@ -18,15 +18,24 @@ impl Default for ClassField {
 }
 
 impl ClassField {
+    /// Iterates over whitespace-separated CSS class tokens without allocating.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        let (one, many): (Option<&str>, &[String]) = match self {
+            Self::One(s) => (Some(s.as_str()), &[]),
+            Self::Many(v) => (None, v.as_slice()),
+        };
+        one.into_iter()
+            .flat_map(str::split_whitespace)
+            .chain(many.iter().flat_map(|s| s.split_whitespace()))
+    }
+
+    /// Returns true if no non-whitespace CSS class tokens are present.
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
     pub fn as_vec(&self) -> Vec<String> {
-        match self {
-            Self::One(s) => s.split_whitespace().map(str::to_owned).collect(),
-            Self::Many(v) => v
-                .iter()
-                .flat_map(|s| s.split_whitespace())
-                .map(str::to_owned)
-                .collect(),
-        }
+        self.iter().map(str::to_owned).collect()
     }
 }
 
@@ -129,7 +138,7 @@ impl LampFrame {
 
     /// Returns true if any class matches `name`.
     pub fn has_class(&self, name: &str) -> bool {
-        self.classes().iter().any(|c| c == name)
+        self.class.iter().any(|c| c == name)
     }
 
     /// Exact parity with `dot-files/packages/waybar/.config/waybar/scripts/lamp.sh`:
@@ -140,8 +149,10 @@ impl LampFrame {
         if quiet_classes.is_empty() {
             return false;
         }
-        let classes = self.classes();
-        let class_is_quiet = classes.iter().any(|c| quiet_classes.iter().any(|q| q == c));
+        let class_is_quiet = self
+            .class
+            .iter()
+            .any(|c| quiet_classes.iter().any(|q| q == c));
         let has_alnum = self.text.chars().any(char::is_alphanumeric);
         class_is_quiet && !has_alnum
     }
@@ -158,7 +169,7 @@ impl LampFrame {
 
     /// Returns true if the frame requests hiding the pill completely (empty text).
     pub fn is_hidden(&self) -> bool {
-        self.text.is_empty() && self.tooltip.is_empty() && self.classes().is_empty()
+        self.text.is_empty() && self.tooltip.is_empty() && self.class.is_empty()
     }
 
     /// Splits Waybar's `\0icon\x1f<path>\n<text>` prefix emitted by `tannoy bar`
@@ -234,7 +245,7 @@ impl LampFrame {
         if let Some(p) = self.progress {
             return Some(p.clamp(0.0, 1.0));
         }
-        for cls in self.classes() {
+        for cls in self.class.iter() {
             if let Some(n) = cls.strip_prefix("progress-")
                 && let Ok(v) = n.parse::<f64>()
             {
@@ -403,67 +414,31 @@ impl LampFrame {
 
     /// Primary semantic tone derived from Lamproom CSS class conventions.
     pub fn tone(&self) -> LampTone {
-        let cls = self.classes();
-        let any = |names: &[&str]| cls.iter().any(|c| names.contains(&c.as_str()));
-        if any(&[
-            "act",
-            "failed",
-            "alarm",
-            "error",
-            "broken",
-            "dropped",
-            "red",
-            "critical",
-            "recording",
-            "dictating",
-            "api-critical",
-            "credits-out",
-            "now",
-            "open",
-        ]) {
-            LampTone::Red
-        } else if any(&["stale", "api-active"]) {
-            LampTone::Orange
-        } else if any(&[
-            "heads-up",
-            "building",
-            "queued",
-            "needs-you",
-            "asking",
-            "ending",
-            "degraded",
-            "connecting",
-            "signin",
-            "amber",
-            "dnd",
-            "warn",
-            "pinned",
-            "low",
-            "cooldown",
-            "credits-wait",
-            "transcribing",
-            "processing",
-            "soon",
-            "hidden",
-            "paused",
-            "night",
-            "missed",
-            "overdue",
-        ]) {
-            LampTone::Yellow
-        } else if any(&["ok", "calm", "credits-ready", "focus", "own"]) {
-            LampTone::Green
-        } else if any(&[
-            "running", "held", "frost", "mic", "saver", "playing", "next", "in", "picking",
-        ]) {
-            LampTone::Frost
-        } else if any(&["locked"]) {
-            LampTone::Blue
-        } else if any(&["free"]) {
-            LampTone::Purple
-        } else {
-            LampTone::Dim
+        let mut best_rank = u8::MAX;
+        let mut best_tone = LampTone::Dim;
+        for c in self.class.iter() {
+            let (rank, tone) = match c {
+                "act" | "failed" | "alarm" | "error" | "broken" | "dropped" | "red"
+                | "critical" | "recording" | "dictating" | "api-critical" | "credits-out"
+                | "now" | "open" => return LampTone::Red,
+                "stale" | "api-active" => (1, LampTone::Orange),
+                "heads-up" | "building" | "queued" | "needs-you" | "asking" | "ending"
+                | "degraded" | "connecting" | "signin" | "amber" | "dnd" | "warn" | "pinned"
+                | "low" | "cooldown" | "credits-wait" | "transcribing" | "processing" | "soon"
+                | "hidden" | "paused" | "night" | "missed" | "overdue" => (2, LampTone::Yellow),
+                "ok" | "calm" | "credits-ready" | "focus" | "own" => (3, LampTone::Green),
+                "running" | "held" | "frost" | "mic" | "saver" | "playing" | "next" | "in"
+                | "picking" => (4, LampTone::Frost),
+                "locked" => (5, LampTone::Blue),
+                "free" => (6, LampTone::Purple),
+                _ => continue,
+            };
+            if rank < best_rank {
+                best_rank = rank;
+                best_tone = tone;
+            }
         }
+        best_tone
     }
 }
 
@@ -662,6 +637,39 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(waybill.inferred_count_badge().as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn class_field_iter_and_zero_alloc_tone_match_variants() {
+        let one = LampFrame {
+            class: ClassField::One("  free\tlocked   ok ".into()),
+            ..Default::default()
+        };
+        assert!(one.has_class("free"));
+        assert!(one.has_class("locked"));
+        assert!(one.has_class("ok"));
+        assert!(!one.has_class("red"));
+        assert_eq!(one.tone(), LampTone::Green);
+        assert!(!one.is_hidden());
+
+        let many = LampFrame {
+            class: ClassField::Many(vec!["held soon".into(), "  ".into(), "api-active".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            many.class.iter().collect::<Vec<_>>(),
+            vec!["held", "soon", "api-active"]
+        );
+        assert!(many.has_class("soon"));
+        assert_eq!(many.tone(), LampTone::Orange);
+
+        let empty = LampFrame {
+            class: ClassField::Many(vec!["   ".into(), String::new()]),
+            ..Default::default()
+        };
+        assert!(empty.class.is_empty());
+        assert!(empty.is_hidden());
+        assert_eq!(empty.tone(), LampTone::Dim);
     }
 
     #[test]
