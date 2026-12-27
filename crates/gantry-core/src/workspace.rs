@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -538,7 +538,36 @@ pub fn parse_niri_snapshot(
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
 
-    let ws_id_to_idx: BTreeMap<u64, i64> = raw_ws.iter().map(|w| (w.id, w.idx.max(1))).collect();
+    let mut used: BTreeSet<i64> = BTreeSet::new();
+    let mut ws_id_to_idx: BTreeMap<u64, i64> = BTreeMap::new();
+    let mut rest: Vec<&NiriWs> = Vec::new();
+    let mut ordered: Vec<&NiriWs> = raw_ws.iter().collect();
+    ordered.sort_by_key(|w| (w.output.as_deref().unwrap_or(""), w.idx, w.id));
+    for w in ordered {
+        if let Some(n) = w
+            .name
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n >= 1)
+            && used.insert(n)
+        {
+            ws_id_to_idx.insert(w.id, n);
+        } else {
+            rest.push(w);
+        }
+    }
+    for w in rest {
+        let preferred = w.idx.max(1);
+        let assigned = if used.insert(preferred) {
+            preferred
+        } else {
+            let next = used.iter().next_back().copied().unwrap_or(0) + 1;
+            used.insert(next);
+            next
+        };
+        ws_id_to_idx.insert(w.id, assigned);
+    }
 
     let monitors: Vec<MonitorInfo> = outs_map
         .into_values()
@@ -547,7 +576,7 @@ pub fn parse_niri_snapshot(
             let active_id = raw_ws
                 .iter()
                 .find(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_active)
-                .map(|w| w.idx.max(1))
+                .and_then(|w| ws_id_to_idx.get(&w.id).copied())
                 .unwrap_or(1);
             let focused = raw_ws
                 .iter()
@@ -607,16 +636,19 @@ pub fn parse_niri_snapshot(
     let mut workspaces: Vec<WorkspaceInfo> = raw_ws
         .into_iter()
         .map(|w| {
-            let idx = w.idx.max(1);
+            let id = ws_id_to_idx
+                .get(&w.id)
+                .copied()
+                .unwrap_or_else(|| w.idx.max(1));
             WorkspaceInfo {
-                id: idx,
-                name: w.name.unwrap_or_else(|| idx.to_string()),
+                id,
+                name: w.name.unwrap_or_else(|| id.to_string()),
                 monitor: w.output.unwrap_or_default(),
-                windows: ws_counts.get(&idx).copied().unwrap_or(0),
+                windows: ws_counts.get(&id).copied().unwrap_or(0),
                 active: w.is_active,
                 urgent: w.is_urgent,
                 has_fullscreen: false,
-                last_window_title: ws_last_title.remove(&idx).unwrap_or_default(),
+                last_window_title: ws_last_title.remove(&id).unwrap_or_default(),
                 tiled_layout: "scrolling".into(),
             }
         })
@@ -906,5 +938,40 @@ mod tests {
         assert_eq!(n.monitors[0].name, "eDP-1");
         assert_eq!(n.workspaces[0].name, "code");
         assert_eq!(n.clients[0].class, "kitty");
+
+        let g9_out = r#"{"Ok":{"Outputs":{
+            "DP-3":{"name":"DP-3","logical":{"x":0,"y":0,"width":2560,"height":1440,"scale":1.0}},
+            "DP-2":{"name":"DP-2","logical":{"x":2560,"y":0,"width":2560,"height":1440,"scale":1.0}}
+        }}}"#;
+        let g9_ws = r#"{"Ok":{"Workspaces":[
+            {"id":1,"idx":1,"name":"1","output":"DP-3","is_active":false,"is_focused":false,"is_urgent":false},
+            {"id":4,"idx":2,"name":"6","output":"DP-3","is_active":true,"is_focused":true,"is_urgent":false},
+            {"id":5,"idx":1,"name":"2","output":"DP-2","is_active":true,"is_focused":false,"is_urgent":false},
+            {"id":11,"idx":3,"name":null,"output":"DP-3","is_active":false,"is_focused":false,"is_urgent":false},
+            {"id":12,"idx":2,"name":null,"output":"DP-2","is_active":false,"is_focused":false,"is_urgent":false}
+        ]}}"#;
+        let g9_wins = r#"{"Ok":{"Windows":[
+            {"id":77,"title":"Waybill","app_id":"io.github.nathanielinman.Waybill","workspace_id":4,"is_focused":true,"is_floating":false,"is_urgent":false}
+        ]}}"#;
+        let g9 = parse_niri_snapshot(g9_out, g9_ws, g9_wins).unwrap();
+        let ids: Vec<i64> = g9.workspaces.iter().map(|w| w.id).collect();
+        assert_eq!(ids, vec![1, 2, 3, 6, 7]);
+        assert_eq!(g9.clients[0].workspace_id, 6);
+        assert_eq!(
+            g9.monitors
+                .iter()
+                .find(|m| m.name == "DP-3")
+                .unwrap()
+                .active_workspace_id,
+            6
+        );
+        assert_eq!(
+            g9.monitors
+                .iter()
+                .find(|m| m.name == "DP-2")
+                .unwrap()
+                .active_workspace_id,
+            2
+        );
     }
 }
