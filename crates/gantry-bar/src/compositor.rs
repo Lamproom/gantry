@@ -1,8 +1,9 @@
 //! Compositor-agnostic workspace event stream and focus dispatch across
-//! Hyprland, sway, and niri (using `bar-anchor`'s socket lookup rules).
+//! Hyprland, sway, and niri (using `bar-anchor`'s typed compositor APIs).
 
 use crate::hypr_ipc;
-use gantry_core::workspace::{WorkspaceSnapshot, parse_niri_snapshot, parse_sway_snapshot};
+use gantry_core::workspace::{ClientInfo, MonitorInfo, WorkspaceInfo, WorkspaceSnapshot};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -11,74 +12,94 @@ use std::thread;
 use std::time::Duration;
 
 const SWAY_MAGIC: &[u8; 6] = b"i3-ipc";
-const SWAY_RUN_COMMAND: u32 = 0;
-const SWAY_GET_WORKSPACES: u32 = 1;
-const SWAY_SUBSCRIBE: u32 = 2;
-const SWAY_GET_OUTPUTS: u32 = 3;
-const SWAY_GET_TREE: u32 = 4;
 
 /// Starts the appropriate IPC listener for the active Wayland compositor.
 pub fn start<F>(track_heat: Arc<AtomicBool>, on_snapshot: F)
 where
     F: Fn(WorkspaceSnapshot) + Send + 'static,
 {
-    match bar_anchor::compositor() {
-        Some("sway") => start_sway(on_snapshot),
-        Some("niri") => start_niri(on_snapshot),
+    match bar_anchor::compositor_kind() {
+        Some(bar_anchor::Compositor::Sway) => start_sway(on_snapshot),
+        Some(bar_anchor::Compositor::Niri) => start_niri(on_snapshot),
         _ => hypr_ipc::start(track_heat, on_snapshot),
     }
 }
 
 /// Focuses workspace `ws_id` on whichever compositor is active.
 pub fn focus_workspace(ws_id: i64) {
-    match bar_anchor::compositor() {
-        Some("sway") => {
-            if let Some(sock) = bar_anchor::sway::socket() {
-                let payload = format!("workspace number {ws_id}");
-                let _ = sway_ipc(&sock, SWAY_RUN_COMMAND, payload.as_bytes());
-            }
-        }
-        Some("niri") => {
-            if let Some(sock) = bar_anchor::niri::socket()
-                && let Ok(mut s) = UnixStream::connect(sock)
-            {
-                let req = serde_json::json!({
-                    "Action": { "FocusWorkspace": { "reference": { "Index": ws_id } } }
-                });
-                let _ = writeln!(s, "{req}");
-            }
-        }
-        _ => hypr_ipc::focus_workspace(ws_id),
-    }
+    let _ = bar_anchor::switch_workspace(&bar_anchor::WorkspaceRef::Id(ws_id));
 }
 
-fn sway_ipc(path: &std::path::Path, kind: u32, payload: &[u8]) -> Option<String> {
-    let mut s = UnixStream::connect(path).ok()?;
-    let mut msg = Vec::with_capacity(14 + payload.len());
-    msg.extend_from_slice(SWAY_MAGIC);
-    msg.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
-    msg.extend_from_slice(&kind.to_ne_bytes());
-    msg.extend_from_slice(payload);
-    s.write_all(&msg).ok()?;
-    let mut head = [0u8; 14];
-    s.read_exact(&mut head).ok()?;
-    if &head[..6] != SWAY_MAGIC {
-        return None;
-    }
-    let len = u32::from_ne_bytes([head[6], head[7], head[8], head[9]]) as usize;
-    if len > 16 * 1024 * 1024 {
-        return None;
-    }
-    let mut body = vec![0u8; len];
-    s.read_exact(&mut body).ok()?;
-    String::from_utf8(body).ok()
-}
-
-fn fetch_sway(sock: &std::path::Path) -> Option<WorkspaceSnapshot> {
-    let outs = sway_ipc(sock, SWAY_GET_OUTPUTS, b"")?;
-    let ws = sway_ipc(sock, SWAY_GET_WORKSPACES, b"")?;
-    let tree = sway_ipc(sock, SWAY_GET_TREE, b"").unwrap_or_default();
-    parse_sway_snapshot(&outs, &ws, &tree).ok()
+/// Maps `bar-anchor`'s typed monitors, workspaces, windows, and active window
+/// into Gantry's `WorkspaceSnapshot`.
+pub(crate) fn fetch_typed_snapshot() -> Option<WorkspaceSnapshot> {
+    let monitors: Vec<MonitorInfo> = bar_anchor::monitors()
+        .ok()?
+        .into_iter()
+        .map(|m| MonitorInfo {
+            name: m.name,
+            x: m.x,
+            y: m.y,
+            width: m.width,
+            height: m.height,
+            scale: m.scale,
+            reserved: m.reserved,
+            active_workspace_id: m.active_workspace.map_or(1, |w| w.id),
+            focused: m.focused,
+        })
+        .collect();
+    let workspaces: Vec<WorkspaceInfo> = bar_anchor::workspaces()
+        .ok()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|w| w.id > 0)
+        .map(|w| WorkspaceInfo {
+            id: w.id,
+            name: w.name,
+            monitor: w.monitor,
+            windows: w.windows,
+            active: w.active,
+            urgent: w.urgent,
+            has_fullscreen: w.has_fullscreen,
+            last_window_title: w.last_window_title,
+            tiled_layout: w.tiled_layout,
+        })
+        .collect();
+    let raw_windows = bar_anchor::windows().ok().unwrap_or_default();
+    let mut urgent_addresses = Vec::new();
+    let clients: Vec<ClientInfo> = raw_windows
+        .into_iter()
+        .filter(|w| w.mapped && w.workspace_id > 0)
+        .map(|w| {
+            if w.urgent {
+                urgent_addresses.push(w.id.clone());
+            }
+            ClientInfo {
+                address: w.id,
+                workspace_id: w.workspace_id,
+                monitor_id: w.monitor_id.unwrap_or(0),
+                class: w.app_id,
+                title: w.title,
+                x: w.x,
+                y: w.y,
+                width: w.width,
+                height: w.height,
+                floating: w.floating,
+                visible: w.visible,
+            }
+        })
+        .collect();
+    let active_win = bar_anchor::active_window().ok().flatten();
+    Some(WorkspaceSnapshot {
+        monitors,
+        workspaces,
+        clients,
+        urgent_addresses,
+        active_window_address: active_win.as_ref().map(|w| w.id.clone()),
+        active_window_class: active_win.as_ref().map(|w| w.app_id.clone()),
+        active_window_title: active_win.as_ref().map(|w| w.title.clone()),
+        heat: BTreeMap::new(),
+    })
 }
 
 fn start_sway<F>(on_snapshot: F)
@@ -91,7 +112,7 @@ where
                 thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            if let Some(snap) = fetch_sway(&sock) {
+            if let Some(snap) = fetch_typed_snapshot() {
                 on_snapshot(snap);
             }
             let Ok(mut stream) = UnixStream::connect(&sock) else {
@@ -102,7 +123,7 @@ where
             let mut msg = Vec::with_capacity(14 + payload.len());
             msg.extend_from_slice(SWAY_MAGIC);
             msg.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
-            msg.extend_from_slice(&SWAY_SUBSCRIBE.to_ne_bytes());
+            msg.extend_from_slice(&bar_anchor::sway::SUBSCRIBE.to_ne_bytes());
             msg.extend_from_slice(payload);
             if stream.write_all(&msg).is_err() {
                 thread::sleep(Duration::from_secs(1));
@@ -121,20 +142,13 @@ where
                 if stream.read_exact(&mut skip).is_err() {
                     break;
                 }
-                if let Some(snap) = fetch_sway(&sock) {
+                if let Some(snap) = fetch_typed_snapshot() {
                     on_snapshot(snap);
                 }
             }
             thread::sleep(Duration::from_secs(1));
         }
     });
-}
-
-fn fetch_niri() -> Option<WorkspaceSnapshot> {
-    let outs = bar_anchor::niri::query("Outputs").ok()?;
-    let ws = bar_anchor::niri::query("Workspaces").ok()?;
-    let wins = bar_anchor::niri::query("Windows").unwrap_or_default();
-    parse_niri_snapshot(&outs, &ws, &wins).ok()
 }
 
 fn start_niri<F>(on_snapshot: F)
@@ -147,7 +161,7 @@ where
                 thread::sleep(Duration::from_secs(1));
                 continue;
             };
-            if let Some(snap) = fetch_niri() {
+            if let Some(snap) = fetch_typed_snapshot() {
                 on_snapshot(snap);
             }
             let Ok(mut stream) = UnixStream::connect(&sock) else {
@@ -163,7 +177,7 @@ where
                 if line.is_err() {
                     break;
                 }
-                if let Some(snap) = fetch_niri() {
+                if let Some(snap) = fetch_typed_snapshot() {
                     on_snapshot(snap);
                 }
             }

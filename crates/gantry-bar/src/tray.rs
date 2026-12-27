@@ -4,7 +4,6 @@
 //! `steam-menu.xml`).
 
 use gantry_core::config::TrayConfig;
-use gantry_core::workspace::{parse_hypr_clients, parse_hypr_monitors};
 use gtk::{gdk, glib, prelude::*};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
@@ -1066,39 +1065,35 @@ pub fn is_steam_running() -> bool {
     find_steam_pid().is_some()
 }
 
-/// Toggles Steam's floating Friends List directly via Hyprland IPC (retires `steam-friends.sh`).
+/// Toggles Steam's floating Friends List via typed `bar-anchor` compositor APIs (retires `steam-friends.sh`).
 pub fn toggle_steam_friends() {
     thread::spawn(|| {
-        let clients = bar_anchor::hypr::query("j/clients")
-            .ok()
-            .and_then(|r| parse_hypr_clients(&r).ok())
-            .unwrap_or_default();
-        if let Some(friends) = clients.iter().find(|c| {
-            c.class == "steam" && (c.title == "Friends List" || c.title.contains("Friends"))
+        let windows = bar_anchor::windows().unwrap_or_default();
+        if let Some(friends) = windows.iter().find(|w| {
+            w.mapped
+                && w.app_id.eq_ignore_ascii_case("steam")
+                && (w.title == "Friends List" || w.title.contains("Friends"))
         }) {
-            let monitors = bar_anchor::hypr::query("j/monitors")
-                .ok()
-                .and_then(|r| parse_hypr_monitors(&r).ok())
-                .unwrap_or_default();
-            let visible = monitors
-                .iter()
-                .any(|m| m.active_workspace_id == friends.workspace_id);
+            let monitors = bar_anchor::monitors().unwrap_or_default();
+            let visible = monitors.iter().any(|m| {
+                m.active_workspace
+                    .as_ref()
+                    .is_some_and(|ws| ws.id == friends.workspace_id)
+            });
+            let target = bar_anchor::WindowTarget::Id(friends.id.clone());
             if visible {
-                let cmd = format!(
-                    "dispatch hl.dsp.window.close({{ window = \"address:{}\" }})",
-                    friends.address
-                );
-                let _ = bar_anchor::hypr::query(&cmd);
+                let _ = bar_anchor::close(&target);
             } else if let Some(active_ws) = monitors
                 .iter()
                 .find(|m| m.focused)
-                .map(|m| m.active_workspace_id)
+                .and_then(|m| m.active_workspace.as_ref())
+                .map(|ws| ws.id)
             {
-                let cmd = format!(
-                    "dispatch hl.dsp.window.move({{ window = \"address:{}\", workspace = {active_ws}, follow = true }})",
-                    friends.address
+                let _ = bar_anchor::move_window(
+                    &target,
+                    &bar_anchor::WorkspaceRef::Id(active_ws),
+                    true,
                 );
-                let _ = bar_anchor::hypr::query(&cmd);
             }
             return;
         }

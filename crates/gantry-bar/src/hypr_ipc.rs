@@ -5,9 +5,7 @@
 //! per-workspace activity heat, and emits updated `WorkspaceSnapshot` values.
 
 use gantry_core::workspace::{
-    HyprEvent, MonitorInfo, WorkspaceInfo, WorkspaceSnapshot, hypr_socket2_path,
-    parse_hypr_active_window, parse_hypr_clients, parse_hypr_event, parse_hypr_monitors,
-    parse_hypr_workspaces,
+    HyprEvent, MonitorInfo, WorkspaceInfo, WorkspaceSnapshot, parse_hypr_event,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader};
@@ -47,7 +45,7 @@ where
         }
 
         loop {
-            let Some(sock2) = hypr_socket2_path() else {
+            let Some(sock2) = bar_anchor::hypr::event_socket() else {
                 thread::sleep(RECONNECT_BACKOFF);
                 continue;
             };
@@ -129,12 +127,6 @@ where
     });
 }
 
-/// Switches focus to `ws_id` directly over Hyprland's `.socket.sock`.
-pub fn focus_workspace(ws_id: i64) {
-    let cmd = format!("dispatch hl.dsp.focus({{ workspace = {ws_id} }})");
-    let _ = bar_anchor::hypr::query(&cmd);
-}
-
 fn normalize_addr(addr: &str) -> String {
     addr.trim()
         .strip_prefix("0x")
@@ -186,34 +178,33 @@ fn update_heat(
 }
 
 fn fetch_active_window_only(last_snap: &mut WorkspaceSnapshot) -> bool {
-    let Ok(raw) = bar_anchor::hypr::query("j/activewindow") else {
+    let Ok(active_win) = bar_anchor::active_window() else {
         return false;
     };
-    let active_win = parse_hypr_active_window(&raw);
-    let next_addr = active_win.as_ref().map(|(a, _, _)| a.clone());
-    let next_class = active_win.as_ref().map(|(_, c, _)| c.clone());
-    let next_title = active_win.as_ref().map(|(_, _, t)| t.clone());
+    let next_addr = active_win.as_ref().map(|w| w.id.clone());
+    let next_class = active_win.as_ref().map(|w| w.app_id.clone());
+    let next_title = active_win.as_ref().map(|w| w.title.clone());
     let mut changed = last_snap.active_window_address != next_addr
         || last_snap.active_window_class != next_class
         || last_snap.active_window_title != next_title;
     last_snap.active_window_address = next_addr;
     last_snap.active_window_class = next_class;
     last_snap.active_window_title = next_title;
-    if let Some((addr, cls, title)) = active_win {
+    if let Some(w) = active_win {
         let mut active_ws = None;
-        if let Some(c) = last_snap.clients.iter_mut().find(|c| c.address == addr) {
-            if c.class != cls || c.title != title {
-                c.class = cls;
-                c.title = title.clone();
+        if let Some(c) = last_snap.clients.iter_mut().find(|c| c.address == w.id) {
+            if c.class != w.app_id || c.title != w.title {
+                c.class = w.app_id;
+                c.title = w.title.clone();
                 changed = true;
             }
             active_ws = Some(c.workspace_id);
         }
         if let Some(ws_id) = active_ws
-            && let Some(ws) = last_snap.workspaces.iter_mut().find(|w| w.id == ws_id)
-            && ws.last_window_title != title
+            && let Some(ws) = last_snap.workspaces.iter_mut().find(|ws| ws.id == ws_id)
+            && ws.last_window_title != w.title
         {
-            ws.last_window_title = title;
+            ws.last_window_title = w.title;
             changed = true;
         }
     }
@@ -226,33 +217,26 @@ fn fetch_snapshot(
     last_active_ws: &mut BTreeMap<String, i64>,
     include_heat: bool,
 ) -> Option<WorkspaceSnapshot> {
-    let mon_raw = bar_anchor::hypr::query("j/monitors").ok()?;
-    let monitors = parse_hypr_monitors(&mon_raw).ok()?;
-    let mut workspaces = bar_anchor::hypr::query("j/workspaces")
-        .ok()
-        .and_then(|r| parse_hypr_workspaces(&r, &monitors).ok())
-        .unwrap_or_default();
-    let clients = bar_anchor::hypr::query("j/clients")
-        .ok()
-        .and_then(|r| parse_hypr_clients(&r).ok())
-        .unwrap_or_default();
-    let active_win = bar_anchor::hypr::query("j/activewindow")
-        .ok()
-        .and_then(|r| parse_hypr_active_window(&r));
+    let mut snap = crate::compositor::fetch_typed_snapshot()?;
 
-    let active_ws_ids: HashSet<i64> = monitors.iter().map(|m| m.active_workspace_id).collect();
-    update_heat(heat, &monitors, &workspaces, last_active_ws);
+    let active_ws_ids: HashSet<i64> = snap
+        .monitors
+        .iter()
+        .map(|m| m.active_workspace_id)
+        .collect();
+    update_heat(heat, &snap.monitors, &snap.workspaces, last_active_ws);
 
     // Prune urgency for addresses that closed or live on an active workspace.
     urgent_addrs.retain(|u| {
-        clients
+        snap.clients
             .iter()
             .find(|c| normalize_addr(&c.address) == *u)
             .is_some_and(|c| !active_ws_ids.contains(&c.workspace_id))
     });
 
-    for ws in &mut workspaces {
-        let has_urgent = clients
+    for ws in &mut snap.workspaces {
+        let has_urgent = snap
+            .clients
             .iter()
             .any(|c| c.workspace_id == ws.id && urgent_addrs.contains(&normalize_addr(&c.address)));
         ws.urgent = has_urgent;
@@ -260,21 +244,13 @@ fn fetch_snapshot(
 
     let mut urgent_vec: Vec<String> = urgent_addrs.iter().cloned().collect();
     urgent_vec.sort();
-
-    Some(WorkspaceSnapshot {
-        monitors,
-        workspaces,
-        clients,
-        urgent_addresses: urgent_vec,
-        active_window_address: active_win.as_ref().map(|(a, _, _)| a.clone()),
-        active_window_title: active_win.as_ref().map(|(_, _, t)| t.clone()),
-        active_window_class: active_win.as_ref().map(|(_, c, _)| c.clone()),
-        heat: if include_heat {
-            heat.clone()
-        } else {
-            BTreeMap::new()
-        },
-    })
+    snap.urgent_addresses = urgent_vec;
+    snap.heat = if include_heat {
+        heat.clone()
+    } else {
+        BTreeMap::new()
+    };
+    Some(snap)
 }
 
 #[cfg(test)]

@@ -39,8 +39,8 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 
 [[package]]
 name = "bar-anchor"
-version = "0.8.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.8.0#506e7e287c14120a561c941ae66a3c97b90834cf"
+version = "0.9.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.9.0#68d86b099e94c458eb0c40a1259d2f12ce004b5f"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "gantry"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "gantry-bar"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -272,7 +272,7 @@ dependencies = [
 
 [[package]]
 name = "gantry-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
