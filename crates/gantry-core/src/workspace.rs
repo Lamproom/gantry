@@ -3,7 +3,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -134,31 +133,6 @@ pub fn parse_hypr_event(line: &str) -> Option<HyprEvent> {
         "windowtitle" | "windowtitlev2" => Some(HyprEvent::Title),
         _ => None,
     }
-}
-
-/// Resolves Hyprland's `.socket2.sock` path using `$XDG_RUNTIME_DIR/hypr/`.
-pub fn hypr_socket2_path() -> Option<PathBuf> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
-    let hypr_root = runtime.join("hypr");
-    if let Some(sig) = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|v| !v.is_empty()) {
-        let p = hypr_root.join(sig).join(".socket2.sock");
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(&hypr_root).ok()?.flatten() {
-        let candidate = entry.path().join(".socket2.sock");
-        if candidate.exists() {
-            let mtime = std::fs::metadata(&candidate)
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-                best = Some((mtime, candidate));
-            }
-        }
-    }
-    best.map(|(_, p)| p)
 }
 
 /// Checks whether a workspace name matches ignore patterns without pulling in regex.
