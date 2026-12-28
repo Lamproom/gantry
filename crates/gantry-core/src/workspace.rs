@@ -2,7 +2,15 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -18,18 +26,33 @@ pub enum AppShape {
 
 /// Maps a window class to a geometric shape category for the shape-grammar workspace mode.
 pub fn window_class_shape(class: &str) -> AppShape {
-    let low = class.to_ascii_lowercase();
-    if low.contains("chrome") || low.contains("firefox") || low.contains("chromium") {
+    let b = class.as_bytes();
+    if contains_ascii_ci(b, b"chrome")
+        || contains_ascii_ci(b, b"firefox")
+        || contains_ascii_ci(b, b"chromium")
+    {
         AppShape::Browser
-    } else if low.contains("t3code") || low.contains("claude") {
+    } else if contains_ascii_ci(b, b"t3code") || contains_ascii_ci(b, b"claude") {
         AppShape::Agent
-    } else if low.contains("slack") || low.contains("discord") || low.contains("zoom") {
+    } else if contains_ascii_ci(b, b"slack")
+        || contains_ascii_ci(b, b"discord")
+        || contains_ascii_ci(b, b"zoom")
+    {
         AppShape::Comms
-    } else if low.contains("godot") || low.contains("blender") || low.contains("steam") {
+    } else if contains_ascii_ci(b, b"godot")
+        || contains_ascii_ci(b, b"blender")
+        || contains_ascii_ci(b, b"steam")
+    {
         AppShape::Game
-    } else if low.contains("neovide") || low.contains("nvim") || low.contains("code") {
+    } else if contains_ascii_ci(b, b"neovide")
+        || contains_ascii_ci(b, b"nvim")
+        || contains_ascii_ci(b, b"code")
+    {
         AppShape::Code
-    } else if low.contains("kitty") || low.contains("foot") || low.contains("term") {
+    } else if contains_ascii_ci(b, b"kitty")
+        || contains_ascii_ci(b, b"foot")
+        || contains_ascii_ci(b, b"term")
+    {
         AppShape::Term
     } else {
         AppShape::Other
@@ -90,6 +113,15 @@ pub struct TapeColumn {
     pub in_viewport: bool,
 }
 
+/// Allocation-free scrolling-tape column geometry (no `address` / `class` clones).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TapeColumnGeom {
+    pub shape: AppShape,
+    pub width_ratio: f64,
+    pub offset_ratio: f64,
+    pub in_viewport: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkspaceSnapshot {
     pub monitors: Vec<MonitorInfo>,
@@ -108,9 +140,12 @@ pub enum HyprEvent {
     Workspace,
     FocusedMon,
     WindowChange,
+    ActiveWindow { class: String, title: String },
+    ActiveWindowV2(String),
     Urgent(String),
     Fullscreen,
     MonitorChange,
+    WindowTitle { addr: String, title: String },
     Title,
 }
 
@@ -123,14 +158,33 @@ pub fn parse_hypr_event(line: &str) -> Option<HyprEvent> {
         | "destroyworkspace" | "destroyworkspacev2" | "moveworkspace" | "moveworkspacev2"
         | "renameworkspace" | "activespecial" => Some(HyprEvent::Workspace),
         "focusedmon" | "focusedmonv2" => Some(HyprEvent::FocusedMon),
-        "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "changefloatingmode"
-        | "activewindow" | "activewindowv2" => Some(HyprEvent::WindowChange),
+        "openwindow" | "closewindow" | "movewindow" | "movewindowv2" | "changefloatingmode" => {
+            Some(HyprEvent::WindowChange)
+        }
+        "activewindow" => {
+            let (class, title) = payload.split_once(',').unwrap_or((payload, ""));
+            Some(HyprEvent::ActiveWindow {
+                class: class.to_owned(),
+                title: title.to_owned(),
+            })
+        }
+        "activewindowv2" => Some(HyprEvent::ActiveWindowV2(payload.trim().to_owned())),
         "urgent" => Some(HyprEvent::Urgent(payload.trim().to_owned())),
         "fullscreen" => Some(HyprEvent::Fullscreen),
         "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => {
             Some(HyprEvent::MonitorChange)
         }
-        "windowtitle" | "windowtitlev2" => Some(HyprEvent::Title),
+        "windowtitlev2" => {
+            if let Some((addr, title)) = payload.split_once(',') {
+                Some(HyprEvent::WindowTitle {
+                    addr: addr.trim().to_owned(),
+                    title: title.to_owned(),
+                })
+            } else {
+                Some(HyprEvent::Title)
+            }
+        }
+        "windowtitle" => Some(HyprEvent::Title),
         _ => None,
     }
 }
@@ -168,37 +222,42 @@ pub fn workspace_ignored(name: &str, patterns: &[String]) -> bool {
     false
 }
 
-/// Mirrors the Waybar window-title rewrites with crisp icon prefixes.
-pub fn rewrite_window_title(class: &str, title: &str) -> String {
+/// Borrowed-return variant of `rewrite_window_title` avoiding allocations for unchanged/static titles.
+pub fn rewrite_window_title_cow<'a>(class: &str, title: &'a str) -> Cow<'a, str> {
     let t = title.trim();
     if t.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
     if let Some(rest) = t.strip_suffix(" - Google Chrome") {
-        return format!("  {rest}");
+        return Cow::Owned(format!("  {rest}"));
     }
     if let Some(rest) = t.strip_suffix(" - Discord") {
-        return format!("  {rest}");
+        return Cow::Owned(format!("  {rest}"));
     }
     if let Some(rest) = t.strip_suffix(" - Digital Turbine - Slack") {
-        return format!("  {rest}");
+        return Cow::Owned(format!("  {rest}"));
     }
     if let Some(rest) = t.strip_suffix(" - Slack") {
-        return format!("  {rest}");
+        return Cow::Owned(format!("  {rest}"));
     }
     if let Some(rest) = t.strip_prefix("nate@FROSTYARCH:") {
-        return format!("  {rest}");
+        return Cow::Owned(format!("  {rest}"));
     }
     if t.starts_with("~/") {
-        return format!("  {t}");
+        return Cow::Owned(format!("  {t}"));
     }
     if t.starts_with("T3 Code") || class.eq_ignore_ascii_case("com.t3tools.T3Code") {
-        return "  T3 Code".into();
+        return Cow::Borrowed("  T3 Code");
     }
     if t == "vit" || t == "Waybill" || class == "io.github.nathanielinman.Waybill" {
-        return "  tasks".into();
+        return Cow::Borrowed("  tasks");
     }
-    t.to_owned()
+    Cow::Borrowed(t)
+}
+
+/// Mirrors the Waybar window-title rewrites with crisp icon prefixes.
+pub fn rewrite_window_title(class: &str, title: &str) -> String {
+    rewrite_window_title_cow(class, title).into_owned()
 }
 
 /// Extracts workspace IDs from Points' tooltip line (`Muted workspaces: 10, 3`).
@@ -244,7 +303,7 @@ pub fn parse_sway_snapshot(
     workspaces_json: &str,
     tree_json: &str,
 ) -> Result<WorkspaceSnapshot> {
-    #[derive(Deserialize)]
+    #[derive(Default, Deserialize)]
     struct SwayRect {
         #[serde(default)]
         x: f64,
@@ -262,6 +321,9 @@ pub fn parse_sway_snapshot(
         active: bool,
         #[serde(default)]
         focused: bool,
+        #[serde(default = "one")]
+        scale: f64,
+        #[serde(default)]
         rect: SwayRect,
         #[serde(default)]
         current_workspace: Option<String>,
@@ -277,6 +339,15 @@ pub fn parse_sway_snapshot(
         focused: bool,
         #[serde(default)]
         urgent: bool,
+        #[serde(default)]
+        rect: Option<SwayRect>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct SwayWinProps {
+        class: Option<String>,
+        instance: Option<String>,
+        title: Option<String>,
     }
     #[derive(Deserialize)]
     struct SwayNode {
@@ -286,6 +357,8 @@ pub fn parse_sway_snapshot(
         name: Option<String>,
         #[serde(default)]
         app_id: Option<String>,
+        #[serde(default)]
+        window_properties: Option<SwayWinProps>,
         #[serde(default)]
         focused: bool,
         #[serde(default)]
@@ -304,27 +377,64 @@ pub fn parse_sway_snapshot(
         floating_nodes: Vec<SwayNode>,
     }
 
+    fn sway_reserved_insets(o: &SwayRect, r: &SwayRect) -> [f64; 4] {
+        let insets = [
+            r.x - o.x,
+            r.y - o.y,
+            (o.x + o.width) - (r.x + r.width),
+            (o.y + o.height) - (r.y + r.height),
+        ];
+        let gap = insets.iter().copied().fold(f64::INFINITY, f64::min);
+        let mut reserved = insets.map(|i| (i - gap).max(0.0));
+        if reserved[0] == reserved[2] {
+            reserved[0] = 0.0;
+            reserved[2] = 0.0;
+        }
+        reserved
+    }
+
+    fn sway_node_app(node: &mut SwayNode) -> Option<String> {
+        if let Some(app) = node.app_id.take().filter(|s| !s.is_empty()) {
+            return Some(app);
+        }
+        let props = node.window_properties.as_mut()?;
+        props
+            .class
+            .take()
+            .filter(|s| !s.is_empty())
+            .or_else(|| props.instance.take().filter(|s| !s.is_empty()))
+    }
+
     let raw_outs: Vec<SwayOut> = serde_json::from_str(outputs_json)?;
-    let raw_ws: Vec<SwayWs> = serde_json::from_str(workspaces_json).unwrap_or_default();
-    let tree: Option<SwayNode> = serde_json::from_str(tree_json).ok();
+    let raw_ws: Vec<SwayWs> = serde_json::from_str(workspaces_json)?;
+    let tree: SwayNode = serde_json::from_str(tree_json)?;
 
     let monitors: Vec<MonitorInfo> = raw_outs
         .into_iter()
         .filter(|o| o.active)
         .map(|o| {
-            let active_id = o
+            let cur_ws = o
                 .current_workspace
                 .as_deref()
-                .and_then(|n| raw_ws.iter().find(|w| w.name == n).map(|w| w.num))
-                .unwrap_or(1);
+                .and_then(|n| raw_ws.iter().find(|w| w.output == o.name && w.name == n))
+                .or_else(|| {
+                    o.current_workspace
+                        .as_deref()
+                        .and_then(|n| raw_ws.iter().find(|w| w.name == n))
+                });
+            let active_id = cur_ws.map(|w| w.num).unwrap_or(1);
+            let reserved = cur_ws
+                .and_then(|w| w.rect.as_ref())
+                .map(|wr| sway_reserved_insets(&o.rect, wr))
+                .unwrap_or([0.0; 4]);
             MonitorInfo {
                 name: o.name,
                 x: o.rect.x,
                 y: o.rect.y,
                 width: o.rect.width,
                 height: o.rect.height,
-                scale: 1.0,
-                reserved: [0.0; 4],
+                scale: if o.scale > 0.0 { o.scale } else { 1.0 },
+                reserved,
                 active_workspace_id: active_id,
                 focused: o.focused,
             }
@@ -340,9 +450,10 @@ pub fn parse_sway_snapshot(
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
-        node: &SwayNode,
+        mut node: SwayNode,
         cur_ws: Option<i64>,
         floating: bool,
+        scratch: bool,
         clients: &mut Vec<ClientInfo>,
         active_win: &mut Option<(String, String, String)>,
         urgent_addrs: &mut Vec<String>,
@@ -350,13 +461,27 @@ pub fn parse_sway_snapshot(
         ws_fullscreen: &mut BTreeMap<i64, bool>,
         ws_last_title: &mut BTreeMap<i64, String>,
     ) {
-        let next_ws = if node.kind == "workspace" {
+        let is_ws = node.kind == "workspace";
+        let next_scratch = scratch || (is_ws && node.name.as_deref() == Some("__i3_scratch"));
+        let next_ws = if next_scratch {
+            None
+        } else if is_ws {
             node.num.filter(|n| *n > 0)
         } else {
             cur_ws
         };
-        if let (Some(ws_id), Some(app)) = (next_ws, node.app_id.as_deref()) {
-            let title = node.name.clone().unwrap_or_default();
+        let is_leaf = node.nodes.is_empty() && node.floating_nodes.is_empty();
+        let is_window_kind = matches!(node.kind.as_str(), "con" | "floating_con");
+        if !next_scratch
+            && is_window_kind
+            && is_leaf
+            && let (Some(ws_id), Some(app)) = (next_ws, sway_node_app(&mut node))
+        {
+            let title = node
+                .name
+                .take()
+                .or_else(|| node.window_properties.as_mut().and_then(|p| p.title.take()))
+                .unwrap_or_default();
             let addr = node.id.to_string();
             let r = node.rect.as_ref();
             *ws_counts.entry(ws_id).or_insert(0) += 1;
@@ -367,7 +492,7 @@ pub fn parse_sway_snapshot(
                 urgent_addrs.push(addr.clone());
             }
             if node.focused {
-                *active_win = Some((addr.clone(), app.to_owned(), title.clone()));
+                *active_win = Some((addr.clone(), app.clone(), title.clone()));
                 ws_last_title.insert(ws_id, title.clone());
             } else {
                 ws_last_title.entry(ws_id).or_insert_with(|| title.clone());
@@ -376,21 +501,22 @@ pub fn parse_sway_snapshot(
                 address: addr,
                 workspace_id: ws_id,
                 monitor_id: 0,
-                class: app.to_owned(),
+                class: app,
                 title,
                 x: r.map_or(0.0, |v| v.x),
                 y: r.map_or(0.0, |v| v.y),
                 width: r.map_or(800.0, |v| v.width),
                 height: r.map_or(600.0, |v| v.height),
-                floating,
+                floating: floating || node.kind == "floating_con",
                 visible: true,
             });
         }
-        for child in &node.nodes {
+        for child in node.nodes {
             walk(
                 child,
                 next_ws,
                 floating,
+                next_scratch,
                 clients,
                 active_win,
                 urgent_addrs,
@@ -399,11 +525,12 @@ pub fn parse_sway_snapshot(
                 ws_last_title,
             );
         }
-        for child in &node.floating_nodes {
+        for child in node.floating_nodes {
             walk(
                 child,
                 next_ws,
                 true,
+                next_scratch,
                 clients,
                 active_win,
                 urgent_addrs,
@@ -414,19 +541,18 @@ pub fn parse_sway_snapshot(
         }
     }
 
-    if let Some(root) = &tree {
-        walk(
-            root,
-            None,
-            false,
-            &mut clients,
-            &mut active_win,
-            &mut urgent_addrs,
-            &mut ws_counts,
-            &mut ws_fullscreen,
-            &mut ws_last_title,
-        );
-    }
+    walk(
+        tree,
+        None,
+        false,
+        false,
+        &mut clients,
+        &mut active_win,
+        &mut urgent_addrs,
+        &mut ws_counts,
+        &mut ws_fullscreen,
+        &mut ws_last_title,
+    );
 
     let mut workspaces: Vec<WorkspaceInfo> = raw_ws
         .into_iter()
@@ -451,14 +577,18 @@ pub fn parse_sway_snapshot(
         .collect();
     workspaces.sort_by_key(|w| w.id);
 
+    let (active_window_address, active_window_class, active_window_title) = match active_win {
+        Some((a, c, t)) => (Some(a), Some(c), Some(t)),
+        None => (None, None, None),
+    };
     Ok(WorkspaceSnapshot {
         monitors,
         workspaces,
         clients,
         urgent_addresses: urgent_addrs,
-        active_window_address: active_win.as_ref().map(|(a, _, _)| a.clone()),
-        active_window_class: active_win.as_ref().map(|(_, c, _)| c.clone()),
-        active_window_title: active_win.as_ref().map(|(_, _, t)| t.clone()),
+        active_window_address,
+        active_window_class,
+        active_window_title,
         heat: BTreeMap::new(),
     })
 }
@@ -500,6 +630,15 @@ pub fn parse_niri_snapshot(
         #[serde(default)]
         is_urgent: bool,
     }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct NiriWindowLayout {
+        tile_pos_in_workspace_view: Option<[f64; 2]>,
+        window_offset_in_tile: Option<[f64; 2]>,
+        window_size: Option<[f64; 2]>,
+        tile_size: Option<[f64; 2]>,
+        pos_in_scrolling_layout: Option<[usize; 2]>,
+    }
     #[derive(Deserialize)]
     struct NiriWin {
         id: u64,
@@ -515,28 +654,44 @@ pub fn parse_niri_snapshot(
         is_floating: bool,
         #[serde(default)]
         is_urgent: bool,
+        #[serde(default)]
+        layout: Option<NiriWindowLayout>,
     }
 
-    let out_val: serde_json::Value = serde_json::from_str(outputs_json)?;
-    let outs_map: BTreeMap<String, NiriOutput> = out_val
-        .pointer("/Ok/Outputs")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    #[derive(Deserialize)]
+    struct NiriOutputsWrap {
+        #[serde(rename = "Outputs")]
+        outputs: BTreeMap<String, NiriOutput>,
+    }
+    #[derive(Deserialize)]
+    struct NiriWorkspacesWrap {
+        #[serde(rename = "Workspaces")]
+        workspaces: Vec<NiriWs>,
+    }
+    #[derive(Deserialize)]
+    struct NiriWindowsWrap {
+        #[serde(rename = "Windows")]
+        windows: Vec<NiriWin>,
+    }
+    #[derive(Deserialize)]
+    enum NiriReply<T> {
+        Ok(T),
+        Err(serde::de::IgnoredAny),
+    }
 
-    let ws_val: serde_json::Value = serde_json::from_str(workspaces_json).unwrap_or_default();
-    let raw_ws: Vec<NiriWs> = ws_val
-        .pointer("/Ok/Workspaces")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    fn unwrap_niri<T>(json: &str, what: &str) -> Result<T>
+    where
+        T: for<'de> Deserialize<'de>,
+    {
+        match serde_json::from_str::<NiriReply<T>>(json)? {
+            NiriReply::Ok(v) => Ok(v),
+            NiriReply::Err(_) => anyhow::bail!("niri {what} returned Err"),
+        }
+    }
 
-    let win_val: serde_json::Value = serde_json::from_str(windows_json).unwrap_or_default();
-    let raw_wins: Vec<NiriWin> = win_val
-        .pointer("/Ok/Windows")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let outs_map = unwrap_niri::<NiriOutputsWrap>(outputs_json, "Outputs")?.outputs;
+    let raw_ws = unwrap_niri::<NiriWorkspacesWrap>(workspaces_json, "Workspaces")?.workspaces;
+    let raw_wins = unwrap_niri::<NiriWindowsWrap>(windows_json, "Windows")?.windows;
 
     let mut used: BTreeSet<i64> = BTreeSet::new();
     let mut ws_id_to_idx: BTreeMap<u64, i64> = BTreeMap::new();
@@ -569,33 +724,52 @@ pub fn parse_niri_snapshot(
         ws_id_to_idx.insert(w.id, assigned);
     }
 
-    let monitors: Vec<MonitorInfo> = outs_map
-        .into_values()
-        .filter_map(|o| {
-            let l = o.logical?;
-            let active_id = raw_ws
-                .iter()
-                .find(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_active)
-                .and_then(|w| ws_id_to_idx.get(&w.id).copied())
-                .unwrap_or(1);
-            let focused = raw_ws
-                .iter()
-                .any(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_focused);
-            Some(MonitorInfo {
-                name: o.name,
-                x: l.x,
-                y: l.y,
-                width: l.width,
-                height: l.height,
-                scale: l.scale,
-                reserved: [0.0; 4],
-                active_workspace_id: active_id,
-                focused,
-            })
-        })
+    let out_origins: BTreeMap<&str, (f64, f64)> = outs_map
+        .values()
+        .filter_map(|o| o.logical.as_ref().map(|l| (o.name.as_str(), (l.x, l.y))))
+        .collect();
+    let ws_outputs: BTreeMap<u64, &str> = raw_ws
+        .iter()
+        .filter_map(|w| w.output.as_deref().map(|o| (w.id, o)))
         .collect();
 
-    let mut clients = Vec::new();
+    // Precompute max column widths and explicit right edges per workspace so tiled
+    // windows with `tile_pos_in_workspace_view: null` keep their real scrolling order
+    // without overlapping explicitly positioned tiled windows.
+    let mut ws_col_widths: BTreeMap<(i64, usize), f64> = BTreeMap::new();
+    let mut ws_explicit_right: BTreeMap<i64, f64> = BTreeMap::new();
+    for win in &raw_wins {
+        if win.is_floating {
+            continue;
+        }
+        let ws_idx = win
+            .workspace_id
+            .and_then(|id| ws_id_to_idx.get(&id).copied())
+            .unwrap_or(1);
+        if let Some(l) = win.layout.as_ref() {
+            if let Some([col, _]) = l.pos_in_scrolling_layout
+                && col >= 1
+            {
+                let w = l.window_size.or(l.tile_size).map_or(0.0, |s| s[0]);
+                let entry = ws_col_widths.entry((ws_idx, col)).or_insert(0.0);
+                if w > *entry {
+                    *entry = w;
+                }
+            } else if l.pos_in_scrolling_layout.is_none()
+                && let Some(pos) = l.tile_pos_in_workspace_view
+            {
+                let w = l.tile_size.or(l.window_size).map_or(0.0, |s| s[0]);
+                let off = l.window_offset_in_tile.unwrap_or([0.0, 0.0]);
+                let right = (pos[0] + off[0] + w).max(0.0);
+                let entry = ws_explicit_right.entry(ws_idx).or_insert(0.0);
+                if right > *entry {
+                    *entry = right;
+                }
+            }
+        }
+    }
+
+    let mut clients = Vec::with_capacity(raw_wins.len());
     let mut urgent_addrs = Vec::new();
     let mut active_win: Option<(String, String, String)> = None;
     let mut ws_counts: BTreeMap<i64, usize> = BTreeMap::new();
@@ -605,6 +779,42 @@ pub fn parse_niri_snapshot(
             .workspace_id
             .and_then(|id| ws_id_to_idx.get(&id).copied())
             .unwrap_or(1);
+        let out_origin = win
+            .workspace_id
+            .and_then(|id| ws_outputs.get(&id).copied())
+            .and_then(|name| out_origins.get(name).copied())
+            .unwrap_or((0.0, 0.0));
+        let (x, y, width, height) = match win.layout.as_ref() {
+            Some(l) => {
+                let size = l.window_size.or(l.tile_size).unwrap_or([0.0, 0.0]);
+                if let Some(pos) = l.tile_pos_in_workspace_view {
+                    let off = l.window_offset_in_tile.unwrap_or([0.0, 0.0]);
+                    (
+                        out_origin.0 + pos[0] + off[0],
+                        out_origin.1 + pos[1] + off[1],
+                        size[0],
+                        size[1],
+                    )
+                } else if let Some([col, _]) = l.pos_in_scrolling_layout
+                    && col >= 1
+                {
+                    let explicit_base = ws_explicit_right.get(&ws_idx).copied().unwrap_or(0.0);
+                    let prev_sum: f64 = ws_col_widths
+                        .range((ws_idx, 1)..(ws_idx, col))
+                        .map(|(_, &w)| w)
+                        .sum();
+                    (
+                        out_origin.0 + explicit_base + prev_sum,
+                        out_origin.1,
+                        size[0],
+                        size[1],
+                    )
+                } else {
+                    (0.0, 0.0, size[0], size[1])
+                }
+            }
+            None => (0.0, 0.0, 0.0, 0.0),
+        };
         let addr = win.id.to_string();
         let class = win.app_id.unwrap_or_default();
         let title = win.title.unwrap_or_default();
@@ -624,14 +834,40 @@ pub fn parse_niri_snapshot(
             monitor_id: 0,
             class,
             title,
-            x: 0.0,
-            y: 0.0,
-            width: 1280.0,
-            height: 720.0,
+            x,
+            y,
+            width,
+            height,
             floating: win.is_floating,
             visible: true,
         });
     }
+
+    let monitors: Vec<MonitorInfo> = outs_map
+        .into_values()
+        .filter_map(|o| {
+            let l = o.logical?;
+            let active_id = raw_ws
+                .iter()
+                .find(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_active)
+                .and_then(|w| ws_id_to_idx.get(&w.id).copied())
+                .unwrap_or(1);
+            let focused = raw_ws
+                .iter()
+                .any(|w| w.output.as_deref() == Some(o.name.as_str()) && w.is_focused);
+            Some(MonitorInfo {
+                name: o.name,
+                x: l.x,
+                y: l.y,
+                width: l.width,
+                height: l.height,
+                scale: if l.scale > 0.0 { l.scale } else { 1.0 },
+                reserved: [0.0; 4],
+                active_workspace_id: active_id,
+                focused,
+            })
+        })
+        .collect();
 
     let mut workspaces: Vec<WorkspaceInfo> = raw_ws
         .into_iter()
@@ -655,14 +891,18 @@ pub fn parse_niri_snapshot(
         .collect();
     workspaces.sort_by_key(|w| w.id);
 
+    let (active_window_address, active_window_class, active_window_title) = match active_win {
+        Some((a, c, t)) => (Some(a), Some(c), Some(t)),
+        None => (None, None, None),
+    };
     Ok(WorkspaceSnapshot {
         monitors,
         workspaces,
         clients,
         urgent_addresses: urgent_addrs,
-        active_window_address: active_win.as_ref().map(|(a, _, _)| a.clone()),
-        active_window_class: active_win.as_ref().map(|(_, c, _)| c.clone()),
-        active_window_title: active_win.as_ref().map(|(_, _, t)| t.clone()),
+        active_window_address,
+        active_window_class,
+        active_window_title,
         heat: BTreeMap::new(),
     })
 }
@@ -740,22 +980,21 @@ pub fn parse_hypr_monitors(json: &str) -> Result<Vec<MonitorInfo>> {
     let raw: Vec<HyprMonitorRaw> = serde_json::from_str(json)?;
     Ok(raw
         .into_iter()
-        .map(|m| {
-            let mut reserved = [0.0; 4];
-            for (i, v) in m.reserved.iter().take(4).enumerate() {
-                reserved[i] = *v;
-            }
-            MonitorInfo {
-                name: m.name,
-                x: m.x,
-                y: m.y,
-                width: (m.width / m.scale.max(0.01)).round(),
-                height: (m.height / m.scale.max(0.01)).round(),
-                scale: m.scale,
-                reserved,
-                active_workspace_id: m.active_workspace.map_or(1, |w| w.id),
-                focused: m.focused,
-            }
+        .map(|m| MonitorInfo {
+            name: m.name,
+            x: m.x,
+            y: m.y,
+            width: (m.width / m.scale.max(0.01)).round(),
+            height: (m.height / m.scale.max(0.01)).round(),
+            scale: m.scale,
+            reserved: [
+                m.reserved.first().copied().unwrap_or(0.0),
+                m.reserved.get(1).copied().unwrap_or(0.0),
+                m.reserved.get(2).copied().unwrap_or(0.0),
+                m.reserved.get(3).copied().unwrap_or(0.0),
+            ],
+            active_workspace_id: m.active_workspace.map_or(1, |w| w.id),
+            focused: m.focused,
         })
         .collect())
 }
@@ -805,6 +1044,33 @@ pub fn parse_hypr_clients(json: &str) -> Result<Vec<ClientInfo>> {
             visible: c.visible,
         })
         .collect())
+}
+
+/// Computes normalized scrolling-tape geometry into `out` with zero string clones.
+pub fn compute_tape_geometry<'a>(
+    clients: impl IntoIterator<Item = &'a ClientInfo>,
+    workspace_id: i64,
+    monitor_x: f64,
+    monitor_w: f64,
+    out: &mut Vec<TapeColumnGeom>,
+) {
+    out.clear();
+    let denom = monitor_w.max(1.0);
+    for c in clients {
+        if c.workspace_id != workspace_id || c.floating {
+            continue;
+        }
+        let offset_ratio = (c.x - monitor_x) / denom;
+        let width_ratio = (c.width / denom).clamp(0.08, 1.5);
+        let in_viewport = offset_ratio < 1.0 && (offset_ratio + width_ratio) > 0.0;
+        out.push(TapeColumnGeom {
+            shape: window_class_shape(&c.class),
+            width_ratio,
+            offset_ratio,
+            in_viewport,
+        });
+    }
+    out.sort_by(|a, b| a.offset_ratio.total_cmp(&b.offset_ratio));
 }
 
 /// Computes normalized scrolling-tape columns for `workspace_id` on a monitor
@@ -892,6 +1158,15 @@ mod tests {
             parse_hypr_event("workspacev2>>4,4"),
             Some(HyprEvent::Workspace)
         );
+        assert_eq!(parse_hypr_event("workspace>>4"), Some(HyprEvent::Workspace));
+        assert_eq!(
+            parse_hypr_event("focusedmon>>DP-1,2"),
+            Some(HyprEvent::FocusedMon)
+        );
+        assert_eq!(
+            parse_hypr_event("windowtitle>>0x1234"),
+            Some(HyprEvent::Title)
+        );
         assert_eq!(parse_hypr_event("unknown>>foo"), None);
 
         let pats = vec!["^1[1-9]$".into(), "^[2-9][0-9]+$".into()];
@@ -923,21 +1198,43 @@ mod tests {
 
     #[test]
     fn parses_sway_and_niri_snapshots() {
-        let sway_out = r#"[{"name":"DP-1","active":true,"focused":true,"rect":{"x":0,"y":0,"width":1920,"height":1080},"current_workspace":"2"}]"#;
-        let sway_ws = r#"[{"num":2,"name":"2","output":"DP-1","focused":true,"urgent":false}]"#;
-        let sway_tree = r#"{"type":"root","nodes":[{"type":"workspace","num":2,"nodes":[{"id":7,"name":"Editor","app_id":"neovide","focused":true,"urgent":false,"fullscreen_mode":0,"rect":{"x":0,"y":0,"width":960,"height":1050}}]}]}"#;
+        let sway_out = r#"[{"name":"DP-1","active":true,"focused":true,"scale":1.5,"rect":{"x":0,"y":0,"width":1920,"height":1080},"current_workspace":"2"}]"#;
+        let sway_ws = r#"[{"num":2,"name":"2","output":"DP-1","focused":true,"urgent":false,"rect":{"x":0,"y":0,"width":1920,"height":1042}}]"#;
+        let sway_tree = r#"{"type":"root","nodes":[{"type":"workspace","num":2,"nodes":[{"id":7,"type":"con","name":"Editor","app_id":"neovide","focused":true,"urgent":false,"fullscreen_mode":0,"rect":{"x":0,"y":0,"width":960,"height":1042}},{"id":8,"type":"con","name":"Steam","app_id":null,"window_properties":{"class":"steam","instance":"steamwebhelper"},"focused":false,"urgent":false,"fullscreen_mode":0,"rect":{"x":960,"y":0,"width":960,"height":1042}}]}]}"#;
         let s = parse_sway_snapshot(sway_out, sway_ws, sway_tree).unwrap();
         assert_eq!(s.monitors[0].name, "DP-1");
-        assert_eq!(s.workspaces[0].windows, 1);
+        assert!((s.monitors[0].scale - 1.5).abs() < 0.001);
+        assert_eq!(s.monitors[0].reserved, [0.0, 0.0, 0.0, 38.0]);
+        assert_eq!(s.workspaces[0].windows, 2);
+        assert_eq!(s.clients[1].class, "steam");
         assert_eq!(s.active_window_class.as_deref(), Some("neovide"));
 
         let niri_out = r#"{"Ok":{"Outputs":{"eDP-1":{"name":"eDP-1","logical":{"x":0,"y":0,"width":1440,"height":900,"scale":2.0}}}}}"#;
         let niri_ws = r#"{"Ok":{"Workspaces":[{"id":10,"idx":1,"name":"code","output":"eDP-1","is_active":true,"is_focused":true,"is_urgent":false}]}}"#;
-        let niri_wins = r#"{"Ok":{"Windows":[{"id":42,"title":"main.rs","app_id":"kitty","workspace_id":10,"is_focused":true,"is_floating":false,"is_urgent":false}]}}"#;
+        let niri_wins = r#"{"Ok":{"Windows":[{"id":42,"title":"main.rs","app_id":"kitty","workspace_id":10,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"window_size":[1360.0,860.0],"tile_size":[1400.0,880.0],"tile_pos_in_workspace_view":[20.0,10.0],"window_offset_in_tile":[4.0,2.0]}},{"id":43,"title":"a","app_id":"kitty","workspace_id":10,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"window_size":[1260.0,860.0],"tile_pos_in_workspace_view":null,"pos_in_scrolling_layout":[1,1]}},{"id":44,"title":"b","app_id":"firefox","workspace_id":10,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"window_size":[800.0,860.0],"tile_pos_in_workspace_view":null,"pos_in_scrolling_layout":[2,1]}}]}}"#;
         let n = parse_niri_snapshot(niri_out, niri_ws, niri_wins).unwrap();
         assert_eq!(n.monitors[0].name, "eDP-1");
         assert_eq!(n.workspaces[0].name, "code");
         assert_eq!(n.clients[0].class, "kitty");
+        assert_eq!(n.clients[0].width, 1360.0);
+        assert_eq!(n.clients[0].height, 860.0);
+        assert_eq!(n.clients[0].x, 24.0);
+        assert_eq!(n.clients[0].y, 12.0);
+        assert_eq!(n.clients[1].x, 1424.0);
+        assert_eq!(n.clients[2].x, 2684.0);
+        // Mixed indexed null-position + indexed explicit-position keeps [1,1] at x=0.
+        let niri_mixed_wins = r#"{"Ok":{"Windows":[{"id":45,"title":"a","app_id":"kitty","workspace_id":10,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"window_size":[1260.0,860.0],"tile_pos_in_workspace_view":null,"pos_in_scrolling_layout":[1,1]}},{"id":46,"title":"b","app_id":"firefox","workspace_id":10,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"window_size":[800.0,860.0],"tile_pos_in_workspace_view":[0.0,0.0],"pos_in_scrolling_layout":[2,1]}}]}}"#;
+        let nm = parse_niri_snapshot(niri_out, niri_ws, niri_mixed_wins).unwrap();
+        assert_eq!(nm.clients[0].x, 0.0);
+        assert_eq!(nm.clients[1].x, 0.0);
+        // Pure null-position scrolling workspace starts at x=0 and accumulates column widths.
+        let niri_null_wins = r#"{"Ok":{"Windows":[{"id":50,"title":"a","app_id":"kitty","workspace_id":10,"is_focused":true,"is_floating":false,"is_urgent":false,"layout":{"window_size":[1260.0,860.0],"tile_pos_in_workspace_view":null,"pos_in_scrolling_layout":[1,1]}},{"id":51,"title":"b","app_id":"firefox","workspace_id":10,"is_focused":false,"is_floating":false,"is_urgent":false,"layout":{"window_size":[800.0,860.0],"tile_pos_in_workspace_view":null,"pos_in_scrolling_layout":[2,1]}},{"id":52,"title":"float","app_id":"mpv","workspace_id":10,"is_focused":false,"is_floating":true,"is_urgent":false,"layout":{"window_size":[500.0,300.0],"tile_pos_in_workspace_view":[10.0,10.0]}}]}}"#;
+        let nn = parse_niri_snapshot(niri_out, niri_ws, niri_null_wins).unwrap();
+        assert_eq!(nn.clients[0].x, 0.0);
+        assert_eq!(nn.clients[1].x, 1260.0);
+        // Niri error reply must return Err rather than silently wiping workspaces.
+        assert!(parse_niri_snapshot(niri_out, r#"{"Err":"boom"}"#, niri_wins).is_err());
+        assert!(parse_niri_snapshot(niri_out, niri_ws, r#"{"Err":"boom"}"#).is_err());
 
         let g9_out = r#"{"Ok":{"Outputs":{
             "DP-3":{"name":"DP-3","logical":{"x":0,"y":0,"width":2560,"height":1440,"scale":1.0}},

@@ -1,14 +1,58 @@
 //! Waybar JSON lamp protocol parser plus optional Gantry micro-instrument fields.
 
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 /// Waybar accepts `class` as either a single space-separated string or a string array.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum ClassField {
     One(String),
     Many(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for ClassField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ClassVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ClassVisitor {
+            type Value = ClassField;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string, an array of strings, or null")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ClassField::One(v.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(ClassField::One(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element::<String>()? {
+                    out.push(item);
+                }
+                Ok(ClassField::Many(out))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ClassField::default())
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ClassField::default())
+            }
+        }
+
+        deserializer.deserialize_any(ClassVisitor)
+    }
 }
 
 impl Default for ClassField {
@@ -82,43 +126,54 @@ pub struct DayStrip {
 #[serde(default)]
 pub struct LampFrame {
     pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alt: String,
     pub tooltip: String,
     pub class: ClassField,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percentage: Option<f64>,
 
     // Optional Gantry micro-instrument extensions
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring: Option<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rings: Vec<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub psi: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub places: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asking: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub levels: Vec<f64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub marks: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks_count: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<LampAction>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tanks: Vec<Tank>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bat: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kelvin: Option<u32>,
-    pub strip: Option<DayStrip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strip: Option<Box<DayStrip>>,
 }
 
 impl LampFrame {
@@ -146,15 +201,12 @@ impl LampFrame {
     /// `quiet_classes` AND its visible `text` has no alphanumeric characters
     /// (so e.g. Layover's 5-minute countdown promotes itself out of the drawer).
     pub fn is_quiet(&self, quiet_classes: &[String]) -> bool {
-        if quiet_classes.is_empty() {
+        if quiet_classes.is_empty() || self.text.chars().any(char::is_alphanumeric) {
             return false;
         }
-        let class_is_quiet = self
-            .class
+        self.class
             .iter()
-            .any(|c| quiet_classes.iter().any(|q| q == c));
-        let has_alnum = self.text.chars().any(char::is_alphanumeric);
-        class_is_quiet && !has_alnum
+            .any(|c| quiet_classes.iter().any(|q| q == c))
     }
 
     /// Formats `elapsed` seconds as `MM:SS` (under 1 hour) or `H:MM:SS`.
@@ -172,70 +224,120 @@ impl LampFrame {
         self.text.is_empty() && self.tooltip.is_empty() && self.class.is_empty()
     }
 
-    /// Splits Waybar's `\0icon\x1f<path>\n<text>` prefix emitted by `tannoy bar`
-    /// (also accepting literal escaped `\0icon\1f...\n` forms).
-    pub fn split_icon_and_text(&self) -> (Option<PathBuf>, String) {
+    /// Borrowed variant of `split_icon_and_text` with zero allocations.
+    pub fn split_icon_and_text_ref(&self) -> (Option<&Path>, &str) {
         let raw = self.text.as_str();
         if let Some(rest) = raw
             .strip_prefix("\0icon\x1f")
             .and_then(|s| s.split_once('\n'))
         {
-            return (
-                (!rest.0.is_empty()).then(|| PathBuf::from(rest.0)),
-                rest.1.to_owned(),
-            );
+            return ((!rest.0.is_empty()).then(|| Path::new(rest.0)), rest.1);
         }
         if let Some(rest) = raw
             .strip_prefix("\\0icon\\1f")
             .and_then(|s| s.split_once("\\n"))
         {
-            return (
-                (!rest.0.is_empty()).then(|| PathBuf::from(rest.0)),
-                rest.1.to_owned(),
-            );
+            return ((!rest.0.is_empty()).then(|| Path::new(rest.0)), rest.1);
         }
         if let Some(rest) = raw
             .strip_prefix("\\0icon\\1f")
             .and_then(|s| s.split_once('\n'))
         {
-            return (
-                (!rest.0.is_empty()).then(|| PathBuf::from(rest.0)),
-                rest.1.to_owned(),
-            );
+            return ((!rest.0.is_empty()).then(|| Path::new(rest.0)), rest.1);
         }
-        (None, raw.to_owned())
+        (None, raw)
+    }
+
+    /// Splits Waybar's `\0icon\x1f<path>\n<text>` prefix emitted by `tannoy bar`
+    /// (also accepting literal escaped `\0icon\1f...\n` forms).
+    pub fn split_icon_and_text(&self) -> (Option<PathBuf>, String) {
+        let (icon, body) = self.split_icon_and_text_ref();
+        (icon.map(Path::to_path_buf), body.to_owned())
+    }
+
+    /// Zero-allocation fast path + single-pass Pango tag stripper and XML entity decoder.
+    pub fn strip_pango_cow(input: &str) -> Cow<'_, str> {
+        if !input.as_bytes().iter().any(|&b| b == b'<' || b == b'&') {
+            return Cow::Borrowed(input);
+        }
+        let mut out = String::with_capacity(input.len());
+        let bytes = input.as_bytes();
+        let mut i = 0;
+        let mut in_tag = false;
+        let mut copy_start = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'<' if !in_tag => {
+                    if i > copy_start {
+                        out.push_str(&input[copy_start..i]);
+                    }
+                    in_tag = true;
+                    i += 1;
+                }
+                b'>' if in_tag => {
+                    in_tag = false;
+                    i += 1;
+                    copy_start = i;
+                }
+                b'&' if !in_tag => {
+                    let rest = &input[i..];
+                    let entity = if rest.starts_with("&amp;") {
+                        Some((5, '&'))
+                    } else if rest.starts_with("&lt;") {
+                        Some((4, '<'))
+                    } else if rest.starts_with("&gt;") {
+                        Some((4, '>'))
+                    } else if rest.starts_with("&quot;") {
+                        Some((6, '"'))
+                    } else if rest.starts_with("&apos;") {
+                        Some((6, '\''))
+                    } else {
+                        None
+                    };
+                    if let Some((len, ch)) = entity {
+                        if i > copy_start {
+                            out.push_str(&input[copy_start..i]);
+                        }
+                        out.push(ch);
+                        i += len;
+                        copy_start = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if !in_tag && copy_start < bytes.len() {
+            out.push_str(&input[copy_start..]);
+        }
+        Cow::Owned(out)
     }
 
     /// Strips Pango markup tags and decodes common XML entities for plain-text fallback.
     pub fn strip_pango(input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        let mut in_tag = false;
-        for ch in input.chars() {
-            match ch {
-                '<' => in_tag = true,
-                '>' => in_tag = false,
-                _ if !in_tag => out.push(ch),
-                _ => {}
-            }
-        }
-        out.replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
+        Self::strip_pango_cow(input).into_owned()
     }
 
     /// Returns a clamped display label honoring `max_length` at a Unicode scalar boundary.
     pub fn display_text(&self, max_length: Option<usize>) -> String {
-        let (_, body) = self.split_icon_and_text();
-        let plain = Self::strip_pango(&body);
+        let (_, body) = self.split_icon_and_text_ref();
+        let plain = Self::strip_pango_cow(body);
         match max_length {
-            Some(max) if max > 1 && plain.chars().count() > max => {
-                let mut out: String = plain.chars().take(max - 1).collect();
-                out.push('…');
-                out
+            Some(max) if max > 1 => {
+                if let Some((cut, _)) = plain.char_indices().nth(max - 1)
+                    && plain[cut..].chars().nth(1).is_some()
+                {
+                    let mut out = String::with_capacity(cut + '…'.len_utf8());
+                    out.push_str(&plain[..cut]);
+                    out.push('…');
+                    return out;
+                }
+                plain.into_owned()
             }
-            _ => plain,
+            _ => plain.into_owned(),
         }
     }
 
@@ -295,10 +397,19 @@ impl LampFrame {
     }
 
     /// Returns Tender fuel tanks from explicit `tanks` or parsed from Tender's tooltip.
-    pub fn inferred_tender_tanks(&self) -> Vec<Tank> {
+    pub fn inferred_tender_tanks_cow(&self) -> Cow<'_, [Tank]> {
         if !self.tanks.is_empty() {
-            return self.tanks.clone();
+            return Cow::Borrowed(&self.tanks);
         }
+        Cow::Owned(self.parse_tender_tanks_tooltip())
+    }
+
+    /// Returns Tender fuel tanks from explicit `tanks` or parsed from Tender's tooltip.
+    pub fn inferred_tender_tanks(&self) -> Vec<Tank> {
+        self.inferred_tender_tanks_cow().into_owned()
+    }
+
+    fn parse_tender_tanks_tooltip(&self) -> Vec<Tank> {
         let mut out = Vec::new();
         let mut ag = None;
         let mut el = None;
@@ -367,46 +478,68 @@ impl LampFrame {
         if self.kelvin.is_some() {
             return true;
         }
-        let low = self.tooltip.to_ascii_lowercase();
-        low.contains("key lights on") || low.contains("lights: on")
+        let bytes = self.tooltip.as_bytes();
+        contains_ascii_ci(bytes, b"key lights on") || contains_ascii_ci(bytes, b"lights: on")
+    }
+
+    /// Extracts a numeric badge suffix from `text` without allocating when unescaped.
+    pub fn inferred_count_badge_cow(&self) -> Option<Cow<'_, str>> {
+        let (_, body) = self.split_icon_and_text_ref();
+        match Self::strip_pango_cow(body) {
+            Cow::Borrowed(plain) => {
+                let tok = plain.split_whitespace().last()?;
+                (tok.bytes().all(|b| b.is_ascii_digit()) && !tok.is_empty())
+                    .then_some(Cow::Borrowed(tok))
+            }
+            Cow::Owned(plain) => {
+                let tok = plain.split_whitespace().last()?;
+                (tok.bytes().all(|b| b.is_ascii_digit()) && !tok.is_empty())
+                    .then(|| Cow::Owned(tok.to_owned()))
+            }
+        }
     }
 
     /// Extracts a numeric badge suffix from `text` (e.g. `"● 8"` -> `Some("8")`).
     pub fn inferred_count_badge(&self) -> Option<String> {
-        let (_, body) = self.split_icon_and_text();
-        let plain = Self::strip_pango(&body);
-        let tok = plain.split_whitespace().last()?;
-        if tok.chars().all(|c| c.is_ascii_digit()) && !tok.is_empty() {
-            Some(tok.to_owned())
-        } else {
-            None
-        }
+        self.inferred_count_badge_cow().map(Cow::into_owned)
     }
 
     /// Lamp-aware semantic tone overriding generic defaults for Tannoy and Timetable.
     pub fn tone_for(&self, id: &str) -> LampTone {
         match id {
             "tannoy" => {
-                if self.has_class("playing") {
-                    LampTone::Yellow
-                } else if self.has_class("paused") || self.has_class("stopped") {
+                let mut paused_or_stopped = false;
+                for c in self.class.iter() {
+                    if c == "playing" {
+                        return LampTone::Yellow;
+                    }
+                    if c == "paused" || c == "stopped" {
+                        paused_or_stopped = true;
+                    }
+                }
+                if paused_or_stopped {
                     LampTone::Dim
                 } else {
                     self.tone()
                 }
             }
             "timetable" => {
-                if self.has_class("now") {
-                    LampTone::Red
-                } else if self.has_class("soon") {
-                    LampTone::Yellow
-                } else if self.has_class("next") {
-                    LampTone::Frost
-                } else if self.has_class("away") {
-                    LampTone::Green
-                } else {
-                    self.tone()
+                let mut best_rank = 4u8;
+                let mut best_tone = None;
+                for c in self.class.iter() {
+                    let (rank, tone) = match c {
+                        "now" => return LampTone::Red,
+                        "soon" => (1, LampTone::Yellow),
+                        "next" => (2, LampTone::Frost),
+                        "away" => (3, LampTone::Green),
+                        _ => continue,
+                    };
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_tone = Some(tone);
+                    }
                 }
+                best_tone.unwrap_or_else(|| self.tone())
             }
             _ => self.tone(),
         }
@@ -454,6 +587,13 @@ pub enum LampTone {
     Purple,
 }
 
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn parse_leading_f64(s: &str) -> Option<f64> {
     let tok = s
         .trim()
@@ -461,15 +601,33 @@ fn parse_leading_f64(s: &str) -> Option<f64> {
         .trim_start_matches('$')
         .split_whitespace()
         .next()?;
-    let clean: String = tok
-        .chars()
-        .filter(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if clean.is_empty() {
-        None
-    } else {
-        clean.parse::<f64>().ok()
+    let mut stack = [0u8; 32];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for b in tok.bytes() {
+        if b.is_ascii_digit() || b == b'.' {
+            if n < stack.len() {
+                stack[n] = b;
+                n += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
     }
+    if overflow {
+        let clean: String = tok
+            .chars()
+            .filter(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        return clean.parse::<f64>().ok();
+    }
+    if n == 0 {
+        return None;
+    }
+    // SAFETY: stack[..n] contains only ASCII digits and '.'.
+    let slice = unsafe { std::str::from_utf8_unchecked(&stack[..n]) };
+    slice.parse::<f64>().ok()
 }
 
 fn parse_exact_pct(tok: &str) -> Option<f64> {

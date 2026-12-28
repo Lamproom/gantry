@@ -21,48 +21,74 @@ pub fn find_spec(id: &str) -> Option<&'static LamproomSpec> {
     catalog::find(id).filter(|s| s.role == catalog::AppRole::Lamp)
 }
 
-/// Scans `dirs` for executables matching the Lamproom catalog.
+/// Scans `dirs` for executables matching the Lamproom catalog in a single
+/// `read_dir` pass per directory, preserving `$PATH` precedence and catalog order.
 pub fn discover_in_paths(dirs: &[PathBuf]) -> Vec<DiscoveredApp> {
-    let mut found = Vec::new();
-    for spec in catalog::lamps() {
-        if let Some(path) = find_executable(dirs, spec.binary) {
-            found.push(DiscoveredApp {
+    let specs: Vec<_> = catalog::lamps().collect();
+    let mut wanted: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(specs.len());
+    let mut slots: Vec<Option<PathBuf>> = vec![None; specs.len()];
+    for (idx, spec) in specs.iter().enumerate() {
+        wanted.insert(spec.binary, idx);
+    }
+    for dir in dirs {
+        if wanted.is_empty() {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(&idx) = wanted.get(name_str) else {
+                continue;
+            };
+            let path = entry.path();
+            if is_executable(&path) {
+                slots[idx] = Some(path);
+                wanted.remove(name_str);
+                if wanted.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    specs
+        .iter()
+        .zip(slots)
+        .filter_map(|(spec, path)| {
+            path.map(|path| DiscoveredApp {
                 spec: spec.id,
                 binary: spec.binary,
                 path,
                 group: spec.group,
-            });
-        }
-    }
-    found
+            })
+        })
+        .collect()
 }
 
 /// Scans the current process `$PATH` (plus `~/.local/bin` and `/usr/bin`).
 pub fn discover_system_path() -> Vec<DiscoveredApp> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) && dir.is_dir() {
+            dirs.push(dir);
+        }
+    };
+    if let Some(p) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&p) {
+            push_dir(dir);
+        }
+    }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        let local = PathBuf::from(home).join(".local/bin");
-        if !dirs.contains(&local) {
-            dirs.push(local);
-        }
+        push_dir(PathBuf::from(home).join(".local/bin"));
     }
-    let usr_bin = PathBuf::from("/usr/bin");
-    if !dirs.contains(&usr_bin) {
-        dirs.push(usr_bin);
-    }
+    push_dir(PathBuf::from("/usr/bin"));
     discover_in_paths(&dirs)
-}
-
-fn find_executable(dirs: &[PathBuf], bin: &str) -> Option<PathBuf> {
-    for dir in dirs {
-        let candidate = dir.join(bin);
-        if is_executable(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 #[cfg(unix)]
@@ -177,16 +203,30 @@ pub fn merge_lamp_overrides(
     }
 }
 
-/// Resolves effective lamp configs: explicit `[lamp.<id>]` overrides merge onto
-/// discovered defaults when `cfg.suite == "auto"`.
-pub fn effective_lamps(cfg: &Config) -> BTreeMap<String, LampConfig> {
+/// Resolves effective lamp configs using an already-discovered app list
+/// (avoiding repeated `$PATH` filesystem scans on edit toggles).
+pub fn effective_lamps_from(
+    cfg: &Config,
+    discovered: &[DiscoveredApp],
+) -> BTreeMap<String, LampConfig> {
     let mut map = if cfg.suite.eq_ignore_ascii_case("auto") {
-        lamps_from_discovered(&discover_system_path())
+        lamps_from_discovered(discovered)
     } else {
         BTreeMap::new()
     };
     merge_lamp_overrides(&mut map, &cfg.lamp);
     map
+}
+
+/// Resolves effective lamp configs: explicit `[lamp.<id>]` overrides merge onto
+/// discovered defaults when `cfg.suite == "auto"`.
+pub fn effective_lamps(cfg: &Config) -> BTreeMap<String, LampConfig> {
+    let discovered = if cfg.suite.eq_ignore_ascii_case("auto") {
+        discover_system_path()
+    } else {
+        Vec::new()
+    };
+    effective_lamps_from(cfg, &discovered)
 }
 
 /// Generates a clean `gantry.toml` for `gantry init`.

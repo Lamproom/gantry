@@ -46,26 +46,181 @@ pub fn format_lamp_update_line(id: &str, frame: &LampFrame) -> serde_json::Resul
         id: &'a str,
         frame: &'a LampFrame,
     }
-    let mut line = serde_json::to_string(&LampUpdate { id, frame })?;
-    line.push('\n');
-    Ok(line)
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, &LampUpdate { id, frame })?;
+    buf.push(b'\n');
+    // SAFETY: serde_json::to_writer emits valid UTF-8 and '\n' is ASCII.
+    Ok(unsafe { String::from_utf8_unchecked(buf) })
 }
 
 /// Parses one JSON line sent over `lamps.sock`.
 /// Accepts either `{"id":"roundhouse","frame":{...}}` or flat
-/// `{"id":"roundhouse","text":"...","class":"..."}`.
+/// `{"id":"roundhouse","text":"...","class":"..."}` in a single pass with no
+/// intermediate `serde_json::Value` DOM allocation.
 pub fn parse_push_line(line: &str) -> Option<(String, LampFrame)> {
-    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    let id = v.get("id")?.as_str()?.trim();
-    if id.is_empty() {
+    use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+    use std::fmt;
+
+    enum Field {
+        Id,
+        Frame,
+        Text,
+        Alt,
+        Tooltip,
+        Class,
+        Percentage,
+        Progress,
+        Ring,
+        Rings,
+        Psi,
+        Aspect,
+        Steps,
+        Places,
+        Grants,
+        Asking,
+        Levels,
+        Marks,
+        Elapsed,
+        MarksCount,
+        Actions,
+        Tanks,
+        Locked,
+        Vol,
+        Bat,
+        Kelvin,
+        Strip,
+        Ignore,
+    }
+
+    impl<'de> Deserialize<'de> for Field {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct FieldVisitor;
+            impl Visitor<'_> for FieldVisitor {
+                type Value = Field;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a push message field name")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Field, E> {
+                    Ok(match v {
+                        "id" => Field::Id,
+                        "frame" => Field::Frame,
+                        "text" => Field::Text,
+                        "alt" => Field::Alt,
+                        "tooltip" => Field::Tooltip,
+                        "class" => Field::Class,
+                        "percentage" => Field::Percentage,
+                        "progress" => Field::Progress,
+                        "ring" => Field::Ring,
+                        "rings" => Field::Rings,
+                        "psi" => Field::Psi,
+                        "aspect" => Field::Aspect,
+                        "steps" => Field::Steps,
+                        "places" => Field::Places,
+                        "grants" => Field::Grants,
+                        "asking" => Field::Asking,
+                        "levels" => Field::Levels,
+                        "marks" => Field::Marks,
+                        "elapsed" => Field::Elapsed,
+                        "marks_count" => Field::MarksCount,
+                        "actions" => Field::Actions,
+                        "tanks" => Field::Tanks,
+                        "locked" => Field::Locked,
+                        "vol" => Field::Vol,
+                        "bat" => Field::Bat,
+                        "kelvin" => Field::Kelvin,
+                        "strip" => Field::Strip,
+                        _ => Field::Ignore,
+                    })
+                }
+            }
+            d.deserialize_identifier(FieldVisitor)
+        }
+    }
+
+    struct PushMsg(Option<(String, LampFrame)>);
+
+    impl<'de> Deserialize<'de> for PushMsg {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct PushVisitor;
+            impl<'de> Visitor<'de> for PushVisitor {
+                type Value = PushMsg;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object push message")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PushMsg, A::Error> {
+                    let mut id: Option<String> = None;
+                    let mut saw_frame = false;
+                    let mut wrapped: Option<LampFrame> = None;
+                    let mut flat = LampFrame::default();
+                    while let Some(key) = map.next_key::<Field>()? {
+                        match key {
+                            Field::Id => id = map.next_value()?,
+                            Field::Frame => {
+                                saw_frame = true;
+                                wrapped = map.next_value()?;
+                            }
+                            Field::Text => flat.text = map.next_value()?,
+                            Field::Alt => flat.alt = map.next_value()?,
+                            Field::Tooltip => flat.tooltip = map.next_value()?,
+                            Field::Class => flat.class = map.next_value()?,
+                            Field::Percentage => flat.percentage = map.next_value()?,
+                            Field::Progress => flat.progress = map.next_value()?,
+                            Field::Ring => flat.ring = map.next_value()?,
+                            Field::Rings => flat.rings = map.next_value()?,
+                            Field::Psi => flat.psi = map.next_value()?,
+                            Field::Aspect => flat.aspect = map.next_value()?,
+                            Field::Steps => flat.steps = map.next_value()?,
+                            Field::Places => flat.places = map.next_value()?,
+                            Field::Grants => flat.grants = map.next_value()?,
+                            Field::Asking => flat.asking = map.next_value()?,
+                            Field::Levels => flat.levels = map.next_value()?,
+                            Field::Marks => flat.marks = map.next_value()?,
+                            Field::Elapsed => flat.elapsed = map.next_value()?,
+                            Field::MarksCount => flat.marks_count = map.next_value()?,
+                            Field::Actions => flat.actions = map.next_value()?,
+                            Field::Tanks => flat.tanks = map.next_value()?,
+                            Field::Locked => flat.locked = map.next_value()?,
+                            Field::Vol => flat.vol = map.next_value()?,
+                            Field::Bat => flat.bat = map.next_value()?,
+                            Field::Kelvin => flat.kelvin = map.next_value()?,
+                            Field::Strip => flat.strip = map.next_value()?,
+                            Field::Ignore => {
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            }
+                        }
+                    }
+                    let Some(raw_id) = id else {
+                        return Ok(PushMsg(None));
+                    };
+                    let trimmed_id = raw_id.trim();
+                    if trimmed_id.is_empty() {
+                        return Ok(PushMsg(None));
+                    }
+                    let clean_id = if trimmed_id.len() == raw_id.len() {
+                        raw_id
+                    } else {
+                        trimmed_id.to_owned()
+                    };
+                    let frame = if saw_frame {
+                        match wrapped {
+                            Some(f) => f,
+                            None => return Ok(PushMsg(None)),
+                        }
+                    } else {
+                        flat
+                    };
+                    Ok(PushMsg(Some((clean_id, frame))))
+                }
+            }
+            d.deserialize_map(PushVisitor)
+        }
+    }
+
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let frame = if let Some(inner) = v.get("frame") {
-        serde_json::from_value::<LampFrame>(inner.clone()).ok()?
-    } else {
-        serde_json::from_value::<LampFrame>(v.clone()).ok()?
-    };
-    Some((id.to_owned(), frame))
+    serde_json::from_str::<PushMsg>(trimmed).ok()?.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -153,10 +308,25 @@ mod tests {
         assert_eq!(id1, "roundhouse");
         assert_eq!(f1.rings.len(), 3);
 
-        let (id2, f2) = parse_push_line(r#"{"id":"tablet","text":"up","class":"held"}"#).unwrap();
+        // Reversed field order (frame before id)
+        let (id_rev, f_rev) =
+            parse_push_line(r#"{"frame":{"text":"rev","vol":0.75},"id":" points "}"#).unwrap();
+        assert_eq!(id_rev, "points");
+        assert_eq!(f_rev.text, "rev");
+        assert_eq!(f_rev.vol, Some(0.75));
+
+        // Flat message whose tooltip literally contains "\"frame\""
+        let (id2, f2) = parse_push_line(
+            r#"{"id":"tablet","text":"up","tooltip":"say \"frame\"","class":"held"}"#,
+        )
+        .unwrap();
         assert_eq!(id2, "tablet");
         assert_eq!(f2.text, "up");
+        assert_eq!(f2.tooltip, r#"say "frame""#);
         assert!(f2.has_class("held"));
+
         assert!(parse_push_line(r#"{"text":"missing id"}"#).is_none());
+        assert!(parse_push_line(r#"{"id":"x","frame":null}"#).is_none());
+        assert!(parse_push_line(r#"{"id":"   ","text":"empty"}"#).is_none());
     }
 }

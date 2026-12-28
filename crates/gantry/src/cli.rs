@@ -106,14 +106,23 @@ fn find_bar_binary() -> PathBuf {
 
 fn launch_bar(args: &[String]) -> Result<()> {
     let bin = find_bar_binary();
-    let status = Command::new(&bin)
-        .args(args)
-        .status()
-        .with_context(|| format!("failed to start {}", bin.display()))?;
-    if !status.success() {
-        bail!("gantry-bar exited with {status}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = Command::new(&bin).args(args).exec();
+        Err(err).with_context(|| format!("failed to exec {}", bin.display()))
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let status = Command::new(&bin)
+            .args(args)
+            .status()
+            .with_context(|| format!("failed to start {}", bin.display()))?;
+        if !status.success() {
+            bail!("gantry-bar exited with {status}");
+        }
+        Ok(())
+    }
 }
 
 fn cmd_init(args: &[String]) -> Result<()> {

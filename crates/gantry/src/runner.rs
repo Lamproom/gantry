@@ -9,48 +9,241 @@ use anyhow::{Context, Result};
 use gantry_core::config::LampConfig;
 use gantry_core::ipc::LampSummary;
 use gantry_core::protocol::LampFrame;
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+const MAX_LAMP_LINE_BYTES: usize = 64 * 1024;
+static STRIP_GSK_RENDERER: AtomicBool = AtomicBool::new(false);
+
+/// Marks that `gantry-bar` itself defaulted `GSK_RENDERER`, so spawned children
+/// (lamps, click actions, tray launches) do not inherit software rendering.
+pub fn set_strip_gsk_renderer(strip: bool) {
+    STRIP_GSK_RENDERER.store(strip, Ordering::Relaxed);
+}
+
+/// Returns true if `gantry-bar` set `GSK_RENDERER` itself and children should strip it.
+pub fn strip_gsk_renderer_enabled() -> bool {
+    STRIP_GSK_RENDERER.load(Ordering::Relaxed)
+}
+
+#[derive(Debug)]
+struct ChildHandle {
+    pid: u32,
+    #[cfg(target_os = "linux")]
+    pidfd: i32,
+}
+
+impl Drop for ChildHandle {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.pidfd >= 0 {
+            // SAFETY: pidfd is owned exclusively by this ChildHandle and closed once.
+            unsafe {
+                libc::close(self.pidfd);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> i32 {
+    // SAFETY: SYS_pidfd_open takes a positive pid and flags=0, returning an fd or -1.
+    unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::c_int, 0 as libc::c_uint) as i32 }
+}
+
+fn send_signal_handle(h: &ChildHandle, sig: i32) {
+    #[cfg(target_os = "linux")]
+    {
+        if h.pidfd >= 0 {
+            // SAFETY: h is guarded while child is unreaped; pidfd is valid and cannot target a reused PID.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_pidfd_send_signal,
+                    h.pidfd as libc::c_int,
+                    sig,
+                    std::ptr::null::<libc::siginfo_t>(),
+                    0 as libc::c_uint,
+                );
+                libc::kill(-(h.pid as i32), sig);
+            }
+            return;
+        }
+    }
+    send_signal(h.pid, sig);
+}
+
+/// Reads at most `cap` bytes up to and including `\n` using `fill_buf`/`consume`
+/// so oversized or non-UTF-8 lines never discard bytes from the following frame.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<usize> {
+    buf.clear();
+    let mut discarding = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            if discarding {
+                buf.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "lamp output line exceeded cap",
+                ));
+            }
+            return Ok(buf.len());
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if discarding || buf.len() + take > cap {
+                reader.consume(take);
+                buf.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "lamp output line exceeded cap",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(buf.len());
+        }
+        let len = avail.len();
+        if !discarding {
+            if buf.len() + len > cap {
+                buf.clear();
+                discarding = true;
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_pidfd_unreaped(pidfd: i32) -> bool {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: pidfd is kept open and child is unreaped while we wait with WNOWAIT.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PIDFD,
+                pidfd as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return false;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LampEvent {
-    pub id: String,
-    pub frame: LampFrame,
+    pub id: Arc<str>,
+    pub frame: Arc<LampFrame>,
     pub latency_us: u64,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 struct LampStats {
     pid: Option<u32>,
-    rss_kib: u64,
     restarts: u32,
     last_latency_us: u64,
-    last_frame: Option<LampFrame>,
+    last_frame: Option<Arc<LampFrame>>,
 }
 
 struct ManagedLamp {
     exec: String,
     quiet_classes: Vec<String>,
-    stop: Arc<AtomicBool>,
-    pid: Arc<Mutex<Option<u32>>>,
+    stop_flag: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    child_handle: Arc<Mutex<Option<ChildHandle>>>,
     stats: Arc<Mutex<LampStats>>,
+    done: Arc<(Mutex<bool>, Condvar)>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ManagedLamp {
-    fn shutdown(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(pid) = *self.pid.lock().unwrap_or_else(|e| e.into_inner()) {
-            send_signal(pid, libc::SIGTERM);
+    fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        {
+            let mut stopped = self.stop.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            self.stop.1.notify_all();
+        }
+        let guard = self.child_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = guard.as_ref() {
+            send_signal_handle(h, libc::SIGTERM);
+        }
+    }
+
+    fn wait_and_join(mut self, deadline: Instant) {
+        let now = Instant::now();
+        let rem = deadline.saturating_duration_since(now);
+        let timed_out = {
+            let guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard {
+                false
+            } else {
+                let (guard, _) = self
+                    .done
+                    .1
+                    .wait_timeout_while(guard, rem, |done| !*done)
+                    .unwrap_or_else(|e| e.into_inner());
+                !*guard
+            }
+        };
+        if timed_out {
+            let guard = self.child_handle.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = guard.as_ref() {
+                send_signal_handle(h, libc::SIGKILL);
+            }
+            drop(guard);
+            // Wait briefly for the reader thread after SIGKILL; detach if a setsid
+            // descendant kept stdout open so reload/quit never hangs.
+            let done_guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            let (done_guard, _) = self
+                .done
+                .1
+                .wait_timeout_while(done_guard, Duration::from_millis(800), |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            if !*done_guard {
+                let _ = self.thread.take();
+                return;
+            }
         }
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+fn shutdown_batch(mut departing: Vec<ManagedLamp>) {
+    if departing.is_empty() {
+        return;
+    }
+    for m in &departing {
+        m.signal_stop();
+    }
+    let deadline = Instant::now() + Duration::from_millis(200);
+    for m in departing.drain(..) {
+        m.wait_and_join(deadline);
     }
 }
 
@@ -73,38 +266,41 @@ impl Supervisor {
 
     /// Reconciles running lamps against `desired`. Lamps whose `exec` string is
     /// unchanged keep running untouched (0 ms downtime).
-    pub fn reconcile(&mut self, desired: &BTreeMap<String, LampConfig>) {
-        // Stop removed or changed lamps.
+    pub fn reconcile<C: Borrow<LampConfig>>(&mut self, desired: &BTreeMap<String, C>) {
         let to_remove: Vec<String> = self
             .lamps
             .iter()
             .filter(|(id, managed)| {
-                desired
-                    .get(*id)
-                    .is_none_or(|cfg| cfg.exec.trim().is_empty() || cfg.exec.trim() != managed.exec)
+                desired.get(*id).is_none_or(|cfg| {
+                    let c = cfg.borrow();
+                    c.exec.trim().is_empty() || c.exec.trim() != managed.exec
+                })
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let mut departing = Vec::with_capacity(to_remove.len());
         for id in to_remove {
-            if let Some(mut m) = self.lamps.remove(&id) {
-                m.shutdown();
+            if let Some(m) = self.lamps.remove(&id) {
+                departing.push(m);
             }
         }
+        shutdown_batch(departing);
 
         // Update quiet classes on kept lamps and start new ones.
         for (id, cfg) in desired {
-            let exec = cfg.exec.trim();
+            let c = cfg.borrow();
+            let exec = c.exec.trim();
             if exec.is_empty() {
                 continue;
             }
             if let Some(existing) = self.lamps.get_mut(id) {
-                existing.quiet_classes = cfg.quiet_classes.clone();
+                existing.quiet_classes = c.quiet_classes.clone();
                 continue;
             }
             let managed = spawn_lamp(
-                id.clone(),
+                Arc::from(id.as_str()),
                 exec.to_owned(),
-                cfg.quiet_classes.clone(),
+                c.quiet_classes.clone(),
                 self.restart_interval,
                 Arc::clone(&self.on_event),
             );
@@ -115,7 +311,11 @@ impl Supervisor {
     /// Returns the live OS PID for `id`, if running.
     pub fn pid_of(&self, id: &str) -> Option<u32> {
         let m = self.lamps.get(id)?;
-        *m.pid.lock().unwrap_or_else(|e| e.into_inner())
+        m.child_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|h| h.pid)
     }
 
     /// Returns summaries for all supervised lamps including live RSS from `/proc`.
@@ -142,69 +342,80 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        let ids: Vec<String> = self.lamps.keys().cloned().collect();
-        for id in ids {
-            if let Some(mut m) = self.lamps.remove(&id) {
-                m.shutdown();
-            }
-        }
+        let departing: Vec<ManagedLamp> = self.lamps.drain().map(|(_, m)| m).collect();
+        shutdown_batch(departing);
     }
 }
 
 fn build_summary(id: &str, m: &ManagedLamp) -> LampSummary {
-    let mut st = m.stats.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(pid) = st.pid {
-        st.rss_kib = read_rss_kib(pid);
-    }
-    let (quiet, text) = match &st.last_frame {
+    let (pid, restarts, last_latency_us, frame) = {
+        let st = m.stats.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.pid,
+            st.restarts,
+            st.last_latency_us,
+            st.last_frame.clone(),
+        )
+    };
+    let rss_kib = pid.map_or(0, read_rss_kib);
+    let (quiet, text) = match frame {
         Some(f) => (f.is_quiet(&m.quiet_classes), f.text.clone()),
         None => (false, String::new()),
     };
     LampSummary {
         id: id.to_owned(),
-        pid: st.pid,
-        rss_kib: st.rss_kib,
-        restarts: st.restarts,
-        last_latency_us: st.last_latency_us,
+        pid,
+        rss_kib,
+        restarts,
+        last_latency_us,
         quiet,
         text,
     }
 }
 
 fn spawn_lamp(
-    id: String,
+    id: Arc<str>,
     exec: String,
     quiet_classes: Vec<String>,
     restart_interval: Duration,
     on_event: EventCallback,
 ) -> ManagedLamp {
-    let stop = Arc::new(AtomicBool::new(false));
-    let pid_slot = Arc::new(Mutex::new(None));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new((Mutex::new(false), Condvar::new()));
+    let child_handle = Arc::new(Mutex::new(None));
     let stats = Arc::new(Mutex::new(LampStats::default()));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
 
     let t_id = id;
     let t_exec = exec.clone();
+    let t_stop_flag = Arc::clone(&stop_flag);
     let t_stop = Arc::clone(&stop);
-    let t_pid = Arc::clone(&pid_slot);
+    let t_handle = Arc::clone(&child_handle);
     let t_stats = Arc::clone(&stats);
+    let t_done = Arc::clone(&done);
 
     let thread = thread::spawn(move || {
         let mut first = true;
-        while !t_stop.load(Ordering::SeqCst) {
+        let mut line_buf = Vec::with_capacity(512);
+        let mut last_raw = String::new();
+        while !t_stop_flag.load(Ordering::Acquire) {
             if !first {
-                let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
-                st.restarts = st.restarts.saturating_add(1);
-                drop(st);
-                if sleep_interruptible(restart_interval, &t_stop) {
+                {
+                    let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
+                    st.restarts = st.restarts.saturating_add(1);
+                }
+                if wait_interruptible(restart_interval, &t_stop) {
                     break;
                 }
             }
             first = false;
+            // Reset dedup on restart so a lamp re-emitting its initial state after
+            // an external override restores the bar.
+            last_raw.clear();
+            t_stats.lock().unwrap_or_else(|e| e.into_inner()).last_frame = None;
 
-            let shell_cmd = shell_exec_cmd(&t_exec);
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", &shell_cmd])
-                .stdin(Stdio::null())
+            let mut cmd = build_exec_command(&t_exec, true);
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             #[cfg(unix)]
@@ -219,75 +430,282 @@ fn spawn_lamp(
             };
 
             let child_pid = child.id();
-            *t_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(child_pid);
+            let handle = ChildHandle {
+                pid: child_pid,
+                #[cfg(target_os = "linux")]
+                pidfd: open_pidfd(child_pid),
+            };
+            {
+                let mut hguard = t_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if t_stop_flag.load(Ordering::SeqCst) {
+                    send_signal_handle(&handle, libc::SIGTERM);
+                }
+                *hguard = Some(handle);
+            }
             {
                 let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
                 st.pid = Some(child_pid);
             }
 
             if let Some(stdout) = child.stdout.take() {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines() {
-                    if t_stop.load(Ordering::SeqCst) {
+                let mut reader = BufReader::new(stdout);
+                loop {
+                    if t_stop_flag.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(line) = line else { break };
+                    let n = match read_line_capped(&mut reader, &mut line_buf, MAX_LAMP_LINE_BYTES)
+                    {
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                        Err(_) => break,
+                    };
+                    if n == 0 || t_stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                        continue;
+                    };
+                    let trimmed = line_str.trim();
+                    if trimmed.is_empty() || trimmed == last_raw {
+                        if line_buf.capacity() > MAX_LAMP_LINE_BYTES {
+                            line_buf.shrink_to(512);
+                        }
+                        continue;
+                    }
                     let start = Instant::now();
-                    if let Some(frame) = LampFrame::parse_line(&line) {
+                    if let Some(frame) = LampFrame::parse_line(trimmed) {
                         let latency_us = start.elapsed().as_micros() as u64;
+                        last_raw.clear();
+                        last_raw.push_str(trimmed);
+                        let frame_arc = Arc::new(frame);
                         let changed = {
                             let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_latency_us = latency_us;
-                            if st.last_frame.as_ref() == Some(&frame) {
+                            if st.last_frame.as_deref() == Some(&*frame_arc) {
                                 false
                             } else {
-                                st.last_frame = Some(frame.clone());
+                                st.last_frame = Some(Arc::clone(&frame_arc));
                                 true
                             }
                         };
                         if changed {
                             on_event(LampEvent {
-                                id: t_id.clone(),
-                                frame,
+                                id: Arc::clone(&t_id),
+                                frame: frame_arc,
                                 latency_us,
                             });
                         }
                     }
+                    if line_buf.capacity() > MAX_LAMP_LINE_BYTES {
+                        line_buf.shrink_to(512);
+                    }
                 }
             }
 
-            if t_stop.load(Ordering::SeqCst) {
-                send_signal(child_pid, libc::SIGKILL);
-                let _ = child.kill();
+            // Keep ChildHandle populated until the child has exited (via waitid WNOWAIT
+            // on pidfd) so signal_stop/wait_and_join can kill a lamp that closed stdout
+            // without exiting, while preventing PID/pgid reuse before child.wait().
+            #[cfg(target_os = "linux")]
+            let pidfd = {
+                let hguard = t_handle.lock().unwrap_or_else(|e| e.into_inner());
+                if t_stop_flag.load(Ordering::SeqCst)
+                    && let Some(h) = hguard.as_ref()
+                {
+                    send_signal_handle(h, libc::SIGKILL);
+                }
+                hguard.as_ref().map_or(-1, |h| h.pidfd)
+            };
+            #[cfg(target_os = "linux")]
+            if pidfd >= 0 && wait_pidfd_unreaped(pidfd) {
+                let old_handle = t_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let _ = child.wait();
+                drop(old_handle);
+            } else {
+                {
+                    let hguard = t_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if t_stop_flag.load(Ordering::SeqCst)
+                        && let Some(h) = hguard.as_ref()
+                    {
+                        send_signal_handle(h, libc::SIGKILL);
+                    }
+                }
+                let _ = child.wait();
+                let old_handle = t_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(old_handle);
             }
-            let _ = child.wait();
-            *t_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            #[cfg(not(target_os = "linux"))]
+            {
+                {
+                    let hguard = t_handle.lock().unwrap_or_else(|e| e.into_inner());
+                    if t_stop_flag.load(Ordering::SeqCst)
+                        && let Some(h) = hguard.as_ref()
+                    {
+                        send_signal_handle(h, libc::SIGKILL);
+                    }
+                }
+                let _ = child.wait();
+                let old_handle = t_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(old_handle);
+            }
             {
                 let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
                 st.pid = None;
             }
         }
+        let mut finished = t_done.0.lock().unwrap_or_else(|e| e.into_inner());
+        *finished = true;
+        t_done.1.notify_all();
     });
 
     ManagedLamp {
         exec,
         quiet_classes,
+        stop_flag,
         stop,
-        pid: pid_slot,
+        child_handle,
         stats,
+        done,
         thread: Some(thread),
     }
+}
+
+fn is_shell_builtin_or_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "cd" | "export"
+            | "unset"
+            | "eval"
+            | "exec"
+            | "source"
+            | "."
+            | "exit"
+            | "return"
+            | "shift"
+            | "trap"
+            | "read"
+            | "wait"
+            | "alias"
+            | "unalias"
+            | "ulimit"
+            | "umask"
+            | "set"
+            | "type"
+            | "command"
+            | "builtin"
+            | "if"
+            | "for"
+            | "while"
+            | "case"
+            | "until"
+            | "time"
+            | "coproc"
+            | "select"
+            | "function"
+            | "hash"
+            | "readonly"
+            | "local"
+            | "declare"
+            | "typeset"
+            | "shopt"
+            | "getopts"
+            | "times"
+            | "enable"
+            | "pushd"
+            | "popd"
+            | "dirs"
+            | "break"
+            | "continue"
+            | ":"
+            | "[["
+            | "bg"
+            | "fg"
+            | "jobs"
+    )
+}
+
+/// Parses a simple argv command without shell syntax so direct exec skips `/bin/sh` (`bash`).
+fn parse_simple_argv(cmd: &str) -> Option<(&str, Vec<&str>)> {
+    let mut trimmed = cmd.trim_matches([' ', '\t', '\r', '\n']);
+    if let Some(rest) = trimmed.strip_prefix("exec ") {
+        let after = rest.trim_start_matches([' ', '\t']);
+        // `exec -a/-l/-c ...` uses shell builtin options, not a direct binary.
+        if after.starts_with('-') {
+            return None;
+        }
+        trimmed = after;
+    }
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b'|' | b'&'
+                | b';'
+                | b'<'
+                | b'>'
+                | b'('
+                | b')'
+                | b'{'
+                | b'}'
+                | b'!'
+                | b'$'
+                | b'`'
+                | b'\\'
+                | b'*'
+                | b'?'
+                | b'['
+                | b']'
+                | b'~'
+                | b'\''
+                | b'"'
+                | b'#'
+                | b'\n'
+                | b'\r'
+        )
+    }) {
+        return None;
+    }
+    let mut parts = trimmed.split([' ', '\t']).filter(|s| !s.is_empty());
+    let prog = parts.next()?;
+    if prog.contains('=') || is_shell_builtin_or_keyword(prog) {
+        return None;
+    }
+    Some((prog, parts.collect()))
+}
+
+fn build_exec_command(raw: &str, prepend_exec: bool) -> Command {
+    let mut cmd = if let Some((prog, args)) = parse_simple_argv(raw) {
+        let mut c = Command::new(prog);
+        c.args(args);
+        c
+    } else {
+        let shell_cmd = if prepend_exec {
+            shell_exec_cmd(raw)
+        } else {
+            raw.trim().to_owned()
+        };
+        let mut c = Command::new("sh");
+        c.args(["-c", &shell_cmd]);
+        c
+    };
+    if strip_gsk_renderer_enabled() {
+        cmd.env_remove("GSK_RENDERER");
+    }
+    cmd
 }
 
 /// Uses `exec` directly for simple commands so the tracked PID is the real lamp
 /// binary (no lingering `sh` wrapper). Keeps shell pipelines/operators intact.
 fn shell_exec_cmd(cmd: &str) -> String {
     let trimmed = cmd.trim();
-    if trimmed.starts_with("exec ")
-        || trimmed.contains('|')
-        || trimmed.contains(';')
-        || trimmed.contains("&&")
-        || trimmed.contains("||")
+    if trimmed.starts_with('#') {
+        return trimmed.to_owned();
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or("");
+    if is_shell_builtin_or_keyword(first_tok)
+        || first_tok.contains('=')
+        || trimmed.contains(['(', ')', '{', '}', '!', '|', ';', '&', '\n', '\r'])
     {
         trimmed.to_owned()
     } else {
@@ -295,18 +713,13 @@ fn shell_exec_cmd(cmd: &str) -> String {
     }
 }
 
-fn sleep_interruptible(dur: Duration, stop: &AtomicBool) -> bool {
-    let step = Duration::from_millis(50);
-    let mut waited = Duration::ZERO;
-    while waited < dur {
-        if stop.load(Ordering::SeqCst) {
-            return true;
-        }
-        let chunk = (dur - waited).min(step);
-        thread::sleep(chunk);
-        waited += chunk;
-    }
-    stop.load(Ordering::SeqCst)
+fn wait_interruptible(dur: Duration, stop: &(Mutex<bool>, Condvar)) -> bool {
+    let guard = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (guard, _) = stop
+        .1
+        .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
 }
 
 #[cfg(unix)]
@@ -322,6 +735,14 @@ fn send_signal(pid: u32, sig: i32) {
 #[cfg(not(unix))]
 fn send_signal(_pid: u32, _sig: i32) {}
 
+fn page_size_kib() -> u64 {
+    static PAGE_KIB: OnceLock<u64> = OnceLock::new();
+    *PAGE_KIB.get_or_init(|| {
+        let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+        ps / 1024
+    })
+}
+
 /// Reads resident set size in KiB from `/proc/<pid>/statm`.
 pub fn read_rss_kib(pid: u32) -> u64 {
     let Ok(raw) = std::fs::read_to_string(format!("/proc/{pid}/statm")) else {
@@ -332,8 +753,7 @@ pub fn read_rss_kib(pid: u32) -> u64 {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-    pages * (page_size / 1024)
+    pages * page_size_kib()
 }
 
 /// Spawns a click/scroll action detached, handing Gantry's exact widget rect to
@@ -348,9 +768,8 @@ pub fn run_action(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let mut proc_cmd = Command::new("sh");
+    let mut proc_cmd = build_exec_command(trimmed, false);
     proc_cmd
-        .args(["-c", trimmed])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -392,7 +811,7 @@ mod tests {
         sup.reconcile(&cfg);
 
         let ev = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(ev.id, "demo");
+        assert_eq!(ev.id.as_ref(), "demo");
         assert_eq!(ev.frame.text, "hello");
         assert!(ev.frame.has_class("calm"));
 
@@ -408,7 +827,7 @@ mod tests {
         sup.reconcile(&cfg);
         assert_eq!(sup.pid_of("demo"), Some(pid_before));
         let ev2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(ev2.id, "second");
+        assert_eq!(ev2.id.as_ref(), "second");
         assert_eq!(ev2.frame.text, "two");
         assert_eq!(sup.active_count(), 2);
 
@@ -425,6 +844,27 @@ mod tests {
         assert_eq!(shell_exec_cmd("rh bar"), "exec rh bar");
         assert_eq!(shell_exec_cmd("a | b"), "a | b");
         assert_eq!(shell_exec_cmd("exec foo"), "exec foo");
+        assert_eq!(shell_exec_cmd("foo & bar"), "foo & bar");
+        assert_eq!(shell_exec_cmd("echo a\necho b"), "echo a\necho b");
+        assert_eq!(shell_exec_cmd("(foo)"), "(foo)");
+        assert_eq!(shell_exec_cmd("source ~/.env"), "source ~/.env");
+        assert_eq!(shell_exec_cmd("! true"), "! true");
+        assert_eq!(shell_exec_cmd("exec\tfoo"), "exec\tfoo");
+        assert_eq!(shell_exec_cmd("type ls"), "type ls");
+        assert_eq!(shell_exec_cmd(": noop"), ": noop");
+        assert_eq!(shell_exec_cmd("[[ -f /tmp/x ]]"), "[[ -f /tmp/x ]]");
+        assert_eq!(shell_exec_cmd("# comment"), "# comment");
+        assert!(parse_simple_argv("exec -a myname foo bar").is_none());
+        assert!(parse_simple_argv("echo {a,b}").is_none());
+        assert!(parse_simple_argv("! true").is_none());
+        assert!(parse_simple_argv("if true; then echo ok; fi").is_none());
+        assert!(parse_simple_argv("readonly FOO=1").is_none());
+        assert!(parse_simple_argv(": noop").is_none());
+        assert!(parse_simple_argv("jobs").is_none());
+        assert_eq!(
+            parse_simple_argv("echo\u{00a0}hi"),
+            Some(("echo\u{00a0}hi", vec![]))
+        );
     }
 
     #[test]
@@ -456,5 +896,29 @@ mod tests {
         let ev2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(ev1.frame.text, "same");
         assert_eq!(ev2.frame.text, "next");
+    }
+
+    #[test]
+    fn read_line_capped_preserves_following_frame_and_skips_bad_utf8() {
+        let mut data = vec![b'x'; 20];
+        data.push(b'\n');
+        data.extend_from_slice(b"{\"text\":\"after_big\"}\n");
+        data.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        data.extend_from_slice(b"{\"text\":\"after_utf8\"}\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(data));
+        let mut buf = Vec::new();
+        assert!(read_line_capped(&mut reader, &mut buf, 16).is_err());
+        read_line_capped(&mut reader, &mut buf, 64).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&buf).unwrap(),
+            "{\"text\":\"after_big\"}\n"
+        );
+        read_line_capped(&mut reader, &mut buf, 64).unwrap();
+        assert!(std::str::from_utf8(&buf).is_err());
+        read_line_capped(&mut reader, &mut buf, 64).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&buf).unwrap(),
+            "{\"text\":\"after_utf8\"}\n"
+        );
     }
 }

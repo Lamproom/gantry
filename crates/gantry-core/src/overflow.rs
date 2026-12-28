@@ -12,6 +12,45 @@ pub struct OverflowSlot {
     pub priority: u32,
 }
 
+/// Allocation-free overflow slot for fixed-size stack solving.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlexSlot {
+    pub min_w: f64,
+    pub pref_w: f64,
+    pub priority: u32,
+}
+
+/// Allocates widths within `budget` without heap allocation, shrinking
+/// lowest-priority slots first down to `min_w`.
+pub fn solve_widths_array<const N: usize>(budget: f64, slots: &[FlexSlot; N]) -> [f64; N] {
+    let mut widths = [0.0; N];
+    let mut total = 0.0;
+    for i in 0..N {
+        let w = slots[i].pref_w.max(slots[i].min_w);
+        widths[i] = w;
+        total += w;
+    }
+    if total <= budget {
+        return widths;
+    }
+    let mut deficit = total - budget;
+    let mut order = [0usize; N];
+    for (i, slot) in order.iter_mut().enumerate() {
+        *slot = i;
+    }
+    order.sort_by_key(|&i| slots[i].priority);
+    for idx in order {
+        if deficit <= 0.0 {
+            break;
+        }
+        let room = (widths[idx] - slots[idx].min_w).max(0.0);
+        let take = room.min(deficit);
+        widths[idx] -= take;
+        deficit -= take;
+    }
+    widths
+}
+
 /// Allocates widths within `budget`, shrinking lowest-priority slots first down
 /// to `min_w`.
 pub fn solve_widths(budget: f64, slots: &[OverflowSlot]) -> Vec<f64> {

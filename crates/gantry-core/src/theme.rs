@@ -15,6 +15,7 @@ pub fn parse_rgba(s: &str) -> Rgba {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix('#')
         && hex.len() == 6
+        && hex.is_ascii()
     {
         let r = u8::from_str_radix(&hex[0..2], 16).unwrap_or(200) as f64 / 255.0;
         let g = u8::from_str_radix(&hex[2..4], 16).unwrap_or(200) as f64 / 255.0;
@@ -63,6 +64,46 @@ pub struct PaletteRgba {
 }
 
 impl PaletteRgba {
+    /// Builds RGBA tuples directly from `bar_anchor::palette::Palette` without formatting hex strings.
+    pub fn for_id(id: PaletteId) -> Self {
+        let p = palette::Palette::for_theme(id);
+        let rgb = |c: (u8, u8, u8)| {
+            (
+                c.0 as f64 / 255.0,
+                c.1 as f64 / 255.0,
+                c.2 as f64 / 255.0,
+                1.0,
+            )
+        };
+        let rgba_t = |c: (u8, u8, u8), a: f64| {
+            (
+                c.0 as f64 / 255.0,
+                c.1 as f64 / 255.0,
+                c.2 as f64 / 255.0,
+                a,
+            )
+        };
+        Self {
+            id,
+            pill_bg: rgba_t(p.pill_bg, p.pill_alpha),
+            pill_border: rgba_t(p.pill_border, p.pill_border_alpha),
+            hover_bg: rgba_t(p.hover_bg, p.hover_alpha),
+            panel_bg: rgba_t(p.panel, p.panel_alpha),
+            well_bg: rgb(p.well),
+            fg: rgb(p.fg),
+            bright: rgb(p.bright),
+            dim: rgb(p.dim),
+            ink: rgb(p.ink),
+            frost: rgb(p.frost),
+            blue: rgb(p.blue),
+            green: rgb(p.go),
+            yellow: rgb(p.caution),
+            orange: rgb(p.burn),
+            red: rgb(p.stop),
+            purple: rgb(p.violet),
+        }
+    }
+
     pub fn from_palette(p: &Palette) -> Self {
         Self {
             id: p.id,
@@ -436,26 +477,44 @@ pub fn detect_daypress_palette() -> Option<PaletteId> {
 /// (`theme_override`, or legacy `palette`), falling back to
 /// `cfg_base/daypress/config.toml` (`theme`, or legacy `palette`).
 pub fn detect_daypress_palette_in(state_base: &Path, cfg_base: &Path) -> Option<PaletteId> {
+    #[derive(serde::Deserialize)]
+    struct StateFile {
+        theme_override: Option<serde_json::Value>,
+        palette: Option<serde_json::Value>,
+    }
+    #[derive(serde::Deserialize)]
+    struct CfgFile {
+        theme: Option<toml::Value>,
+        palette: Option<toml::Value>,
+    }
     let state_path = state_base.join("daypress/state.json");
     if let Ok(raw) = std::fs::read_to_string(&state_path)
-        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Ok(v) = serde_json::from_str::<StateFile>(&raw)
     {
-        for key in ["theme_override", "palette"] {
-            if let Some(p) = v.get(key).and_then(|x| x.as_str())
-                && let Some(id) = PaletteId::parse(p)
-            {
+        for p in [
+            v.theme_override.as_ref().and_then(|x| x.as_str()),
+            v.palette.as_ref().and_then(|x| x.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(id) = PaletteId::parse(p) {
                 return Some(id);
             }
         }
     }
     let cfg_path = cfg_base.join("daypress/config.toml");
     if let Ok(raw) = std::fs::read_to_string(&cfg_path)
-        && let Ok(v) = toml::from_str::<toml::Value>(&raw)
+        && let Ok(v) = toml::from_str::<CfgFile>(&raw)
     {
-        for key in ["theme", "palette"] {
-            if let Some(p) = v.get(key).and_then(|x| x.as_str())
-                && let Some(id) = PaletteId::parse(p)
-            {
+        for p in [
+            v.theme.as_ref().and_then(|x| x.as_str()),
+            v.palette.as_ref().and_then(|x| x.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(id) = PaletteId::parse(p) {
                 return Some(id);
             }
         }

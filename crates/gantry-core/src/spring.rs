@@ -67,12 +67,26 @@ impl SpringState {
     }
 
     pub fn is_settled(&self) -> bool {
-        (self.value - self.target).abs() < 0.002 && self.velocity.abs() < 0.002
+        self.is_settled_with(0.002, 0.002)
+    }
+
+    pub fn is_settled_with(&self, pos_eps: f64, vel_eps: f64) -> bool {
+        (self.value - self.target).abs() < pos_eps && self.velocity.abs() < vel_eps
     }
 
     /// Advances the spring by `dt` seconds using 4 sub-steps for stability.
     /// Returns `true` when settled so GTK's frame clock can pause at 0 Hz.
     pub fn step(&mut self, spec: SpringSpec, dt: f64) -> bool {
+        self.step_with(spec, dt, 0.002, 0.002)
+    }
+
+    /// Advances the spring using caller-supplied position and velocity settle thresholds.
+    pub fn step_with(&mut self, spec: SpringSpec, dt: f64, pos_eps: f64, vel_eps: f64) -> bool {
+        if self.is_settled_with(pos_eps, vel_eps) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return true;
+        }
         let clamped = dt.clamp(0.0, 0.05);
         let h = clamped / 4.0;
         for _ in 0..4 {
@@ -80,7 +94,7 @@ impl SpringState {
             self.velocity += accel * h;
             self.value += self.velocity * h;
         }
-        if self.is_settled() {
+        if self.is_settled_with(pos_eps, vel_eps) {
             self.value = self.target;
             self.velocity = 0.0;
             true

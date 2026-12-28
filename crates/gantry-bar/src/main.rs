@@ -2,6 +2,7 @@ mod anim;
 mod bar;
 mod compositor;
 mod edit;
+mod gsk_view;
 mod hypr_ipc;
 mod lamp_view;
 mod peek;
@@ -31,6 +32,18 @@ fn main() -> glib::ExitCode {
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("gantry-bar {}", env!("CARGO_PKG_VERSION"));
         return glib::ExitCode::SUCCESS;
+    }
+
+    // Default to GTK's Cairo renderer when unset (every micro-instrument is already
+    // Cairo-rendered; avoids Vulkan/GL startup latency, threads, and upload overhead).
+    if std::env::var_os("GSK_RENDERER").is_none()
+        && std::env::var_os("GDK_BACKEND").as_deref() != Some(std::ffi::OsStr::new("broadway"))
+    {
+        // SAFETY: Called at process startup before GTK init or spawning any threads.
+        unsafe {
+            std::env::set_var("GSK_RENDERER", "cairo");
+        }
+        gantry::runner::set_strip_gsk_renderer(true);
     }
 
     let mut opts = BarOptions::default();

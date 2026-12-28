@@ -1,40 +1,51 @@
 //! Multi-monitor GTK4 layer-shell bar host with native quiet promotion,
-//! exact `bar-anchor` click-rect handoff, control socket and `--shoot` mode.
+//! in-place layout transitions, coalesced event loop, exact `bar-anchor`
+//! click-rect handoff, control socket and fast `--shoot` mode.
 
-use crate::anim::AnimClock;
+use crate::anim::{AmbientCoordinator, AnimClock};
 use crate::compositor;
 use crate::edit::{self, EditAction};
-use crate::lamp_view::{LampWidget, SharedArtCache, lamp_highlight_tone};
-use crate::tray::{self, TrayHandle, TraySnapshot, populate_tray_pill};
+use crate::lamp_view::{LampWidget, SharedArtCache, lamp_highlight_tone, lamp_highlight_tone_for};
+use crate::tray::{self, TrayHandle, TrayIconCache, TrayPillController, TraySnapshot};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
 use gantry::runner::{LampEvent, Supervisor, run_action};
 use gantry_core::anchor::{WidgetRect, build_anchor};
 use gantry_core::config::{BarForm, BarPosition, Config, LampConfig, LampStyle, WorkspaceStyle};
-use gantry_core::discover::effective_lamps;
+use gantry_core::discover::{DiscoveredApp, discover_system_path, effective_lamps_from};
 use gantry_core::ipc::{
     Command as IpcCommand, Reply, StatusSnapshot, format_lamp_update_line, lamps_socket_path,
     parse_push_line, socket_path,
 };
-use gantry_core::overflow::{OverflowSlot, solve_widths};
+use gantry_core::overflow::{FlexSlot, solve_widths_array};
 use gantry_core::protocol::{ClassField, DayStrip, LampAction, LampFrame, LampTone, Tank};
-use gantry_core::theme::{Palette, PaletteRgba};
+use gantry_core::theme::{Palette, PaletteRgba, Rgba};
 use gantry_core::workspace::{
-    ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title,
+    ClientInfo, WorkspaceSnapshot, parse_muted_workspaces, rewrite_window_title_cow,
 };
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib, graphene};
 use gtk4_layer_shell::{Edge as LsEdge, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MAX_IPC_LINE_BYTES: usize = 64 * 1024;
+const MAX_CTL_CLIENTS: usize = 32;
+const MAX_SUB_CLIENTS: usize = 16;
+const MAX_LAMPS_CLIENTS: usize = 64;
+const MAX_SUB_QUEUE: usize = 256;
+const MAX_SUB_WRITE_BUF: usize = 64 * 1024;
+const MAX_UNKNOWN_PUSH_IDS: usize = 64;
+const DRAIN_BATCH_LIMIT: usize = 256;
+const MONITOR_DEBOUNCE_MS: u64 = 80;
 
 #[derive(Debug, Clone, Default)]
 pub struct BarOptions {
@@ -47,57 +58,152 @@ pub struct BarOptions {
 }
 
 enum Msg {
-    Lamp(Box<LampEvent>),
-    Hypr(WorkspaceSnapshot),
+    Lamp(LampEvent),
+    LampPush { id: Arc<str>, frame: Arc<LampFrame> },
+    Hypr(Arc<WorkspaceSnapshot>),
     Tray(TraySnapshot),
-    Ipc(IpcCommand, std::sync::mpsc::Sender<Reply>),
-    SubscribeLamps(SyncSender<Arc<str>>),
+    Ipc(IpcCommand, u64),
+    SubscribeLamps(u64),
     ReloadConfig,
+    ReloadTheme,
     MonitorsChanged,
     Quit,
 }
 
+struct SubHub {
+    subscribers: HashMap<u64, VecDeque<Arc<str>>>,
+    replies: VecDeque<(u64, Vec<u8>)>,
+    wake_wr: RawFd,
+}
+
+impl SubHub {
+    fn wake(&self) {
+        let b = [1u8; 1];
+        // SAFETY: wake_wr is a valid non-blocking pipe write fd owned by UnifiedIpcServer.
+        unsafe {
+            let _ = libc::write(self.wake_wr, b.as_ptr().cast(), 1);
+        }
+    }
+
+    fn has_subscribers(&self) -> bool {
+        !self.subscribers.is_empty()
+    }
+
+    fn push_reply(&mut self, client_id: u64, reply: Reply) {
+        if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+            bytes.push(b'\n');
+            self.replies.push_back((client_id, bytes));
+            self.wake();
+        }
+    }
+
+    fn enqueue_sub(&mut self, sub_id: u64, line: Arc<str>) -> bool {
+        let Some(q) = self.subscribers.get_mut(&sub_id) else {
+            return false;
+        };
+        if q.len() >= MAX_SUB_QUEUE {
+            self.subscribers.remove(&sub_id);
+            return false;
+        }
+        q.push_back(line);
+        true
+    }
+
+    fn broadcast(&mut self, line: Arc<str>) {
+        if self.subscribers.is_empty() {
+            return;
+        }
+        self.subscribers.retain(|_, q| {
+            if q.len() >= MAX_SUB_QUEUE {
+                false
+            } else {
+                q.push_back(Arc::clone(&line));
+                true
+            }
+        });
+        self.wake();
+    }
+}
+
+struct GroupSlot {
+    pill: gtk::Box,
+    active_box: gtk::Box,
+    quiet_wrap: gtk::Box,
+    drawer_box: gtk::Box,
+    members: Vec<String>,
+    in_drawer: HashSet<String>,
+}
+
+struct SocketCleanup(PathBuf);
+impl Drop for SocketCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 struct SurfaceSlot {
+    monitor: gdk::Monitor,
+    mon_geom_sig: Option<glib::SignalHandlerId>,
+    mon_scale_sig: Option<glib::SignalHandlerId>,
     monitor_name: String,
     monitor_size: (f64, f64),
+    monitor_scale: i32,
     reserved: [f64; 4],
     window: gtk::ApplicationWindow,
     root_box: gtk::Box,
     anim: AnimClock,
-    prev_x: HashMap<String, f64>,
-    pill_widgets: HashMap<String, gtk::Widget>,
     lamp_widgets: HashMap<String, LampWidget>,
+    groups: HashMap<String, GroupSlot>,
+    lamp_group: HashMap<String, String>,
+    standalone_pills: HashMap<String, gtk::Box>,
     quiet_controls: Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
+    chevron_color: Rc<Cell<Rgba>>,
     ws_view: Option<WorkspaceView>,
     window_label: Option<gtk::Label>,
-    tray_box: Option<gtk::Box>,
-    structure_key: String,
+    window_max_chars: i32,
+    tray_ctrl: Option<TrayPillController>,
+    right_side: Option<gtk::Box>,
+    edit_pill: Option<gtk::Box>,
 }
 
 struct BarState {
     cfg: Config,
+    discovered: Vec<DiscoveredApp>,
     palette: Palette,
     palette_rgba: PaletteRgba,
-    lamps_cfg: BTreeMap<String, LampConfig>,
-    frames: HashMap<String, LampFrame>,
+    last_css: String,
+    lamps_cfg: BTreeMap<String, Arc<LampConfig>>,
+    frames: HashMap<String, Arc<LampFrame>>,
     prev_highlights: HashMap<String, (Option<LampTone>, Option<String>)>,
     demo_gen: u64,
-    demo_saved: HashMap<String, Option<LampFrame>>,
-    hypr: WorkspaceSnapshot,
+    demo_saved: HashMap<String, Option<Arc<LampFrame>>>,
+    hypr: Arc<WorkspaceSnapshot>,
     track_heat: Arc<AtomicBool>,
     tray: TraySnapshot,
     tray_handle: Option<TrayHandle>,
+    tray_icon_cache: TrayIconCache,
     shared_art: SharedArtCache,
-    subscribers: Vec<SyncSender<Arc<str>>>,
+    ambient_coord: AmbientCoordinator,
+    ipc_hub: Option<Arc<Mutex<SubHub>>>,
     quiet_open: bool,
     editing: bool,
     visible: bool,
-    pushed_ids: std::collections::HashSet<String>,
+    dirty_lamps_hidden: HashSet<String>,
+    dirty_hypr_hidden: bool,
+    dirty_tray_hidden: bool,
+    dirty_theme_hidden: bool,
+    mon_debounce_pending: bool,
+    pushed_ids: HashSet<String>,
     provider: gtk::CssProvider,
+    tx: async_channel::Sender<Msg>,
     surfaces: Vec<SurfaceSlot>,
     supervisor: Option<Supervisor>,
     app: gtk::Application,
     opts: BarOptions,
+}
+
+fn wrap_lamps_cfg(map: BTreeMap<String, LampConfig>) -> BTreeMap<String, Arc<LampConfig>> {
+    map.into_iter().map(|(k, v)| (k, Arc::new(v))).collect()
 }
 
 pub fn run(app: &gtk::Application, opts: BarOptions) {
@@ -122,11 +228,17 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         cfg.lamps.style = parse_lamp_style(ls);
     }
 
-    let lamps_cfg = effective_lamps(&cfg);
+    let discovered = if cfg.suite.eq_ignore_ascii_case("auto") {
+        discover_system_path()
+    } else {
+        Vec::new()
+    };
+    let lamps_cfg = wrap_lamps_cfg(effective_lamps_from(&cfg, &discovered));
     let palette = Palette::resolve(&cfg.theme);
-    let palette_rgba = PaletteRgba::from_palette(&palette);
+    let palette_rgba = PaletteRgba::for_id(palette.id);
+    let initial_css = palette.to_css(&cfg);
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(&palette.to_css(&cfg));
+    provider.load_from_string(&initial_css);
     let track_heat = Arc::new(AtomicBool::new(
         cfg.workspaces.style == WorkspaceStyle::Heat,
     ));
@@ -142,30 +254,30 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let is_shoot = opts.shoot.is_some();
 
-    let mut frames = HashMap::new();
-    let mut hypr = WorkspaceSnapshot::default();
+    let shared_art: SharedArtCache = Rc::new(RefCell::new(HashMap::new()));
+    let mut frames: HashMap<String, Arc<LampFrame>> = HashMap::new();
+    let mut hypr = Arc::new(WorkspaceSnapshot::default());
     let supervisor = if is_shoot && opts.demo {
         frames = demo_frames();
-        hypr = demo_snapshot();
+        hypr = Arc::new(demo_snapshot());
         None
     } else {
         let ev_tx = tx.clone();
-        let mut sup = Supervisor::new(
+        let sup = Supervisor::new(
             cfg.lamps.restart_interval_secs,
             Arc::new(move |ev| {
-                let _ = ev_tx.send_blocking(Msg::Lamp(Box::new(ev)));
+                let _ = ev_tx.send_blocking(Msg::Lamp(ev));
             }),
         );
-        if !is_shoot {
-            sup.reconcile(&lamps_cfg);
-        }
         Some(sup)
     };
 
     let state = Rc::new(RefCell::new(BarState {
         cfg,
+        discovered,
         palette,
         palette_rgba,
+        last_css: initial_css,
         lamps_cfg,
         frames,
         prev_highlights: HashMap::new(),
@@ -178,13 +290,21 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
             steam_running: false,
         },
         tray_handle: None,
-        shared_art: Rc::new(RefCell::new(None)),
-        subscribers: Vec::new(),
+        tray_icon_cache: TrayIconCache::default(),
+        shared_art,
+        ambient_coord: AmbientCoordinator::new(),
+        ipc_hub: None,
         quiet_open: false,
         editing: false,
         visible: true,
-        pushed_ids: std::collections::HashSet::new(),
+        dirty_lamps_hidden: HashSet::new(),
+        dirty_hypr_hidden: false,
+        dirty_tray_hidden: false,
+        dirty_theme_hidden: false,
+        mon_debounce_pending: false,
+        pushed_ids: HashSet::new(),
         provider,
+        tx: tx.clone(),
         surfaces: Vec::new(),
         supervisor,
         app: app.clone(),
@@ -196,10 +316,40 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         return;
     }
 
-    // Build initial surfaces across all connected monitors.
-    rebuild_surfaces(&state);
+    // Bind unified control + push bus sockets before spawning lamps or presenting surfaces
+    // so socket readiness stays fast regardless of renderer startup time.
+    let (ipc_guard, ipc_hub) = match start_unified_ipc_server(tx.clone()) {
+        Some((g, h)) => (Some(g), Some(h)),
+        None => (None, None),
+    };
+    state.borrow_mut().ipc_hub = ipc_hub;
 
-    // Watch for monitor hotplug.
+    // Start native SNI tray watcher and Steam process monitor BEFORE building surfaces
+    // so every surface receives a live TrayPillController immediately on startup.
+    let steam_friends_enabled = state.borrow().cfg.tray.steam_friends;
+    let tray_tx = tx.clone();
+    let tray_handle = tray::start(steam_friends_enabled, move |snap| {
+        let _ = tray_tx.send_blocking(Msg::Tray(snap));
+    });
+    state.borrow_mut().tray_handle = Some(tray_handle);
+
+    // Build and populate initial surfaces across all connected monitors BEFORE presenting.
+    reconcile_monitors(&state);
+
+    // Spawn lamp children after the initial bar surfaces are built and presented.
+    {
+        let mut st = state.borrow_mut();
+        let BarState {
+            supervisor,
+            lamps_cfg,
+            ..
+        } = &mut *st;
+        if let Some(sup) = supervisor.as_mut() {
+            sup.reconcile(lamps_cfg);
+        }
+    }
+
+    // Watch for monitor hotplug (debounced 80 ms).
     if let Some(display) = gdk::Display::default() {
         let monitors = display.monitors();
         let mon_tx = tx.clone();
@@ -214,32 +364,20 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         let _ = hypr_tx.send_blocking(Msg::Hypr(snap));
     });
 
-    // Start native SNI tray watcher and Steam process monitor.
-    let tray_tx = tx.clone();
-    let tray_handle = tray::start(move |snap| {
-        let _ = tray_tx.send_blocking(Msg::Tray(snap));
-    });
-    state.borrow_mut().tray_handle = Some(tray_handle);
-
-    // Start Unix control socket for status / reload / theme / edit / toggle.
-    let sock_guard = start_ipc_server(tx.clone());
-
-    // Start Day 2 push bus socket (`lamps.sock`) for daemon-direct frames.
-    let lamps_sock_guard = start_lamps_socket_server(tx.clone());
-
-    // Watch gantry.toml and Lamproom's shared theme.json for live reloads.
-    let mut watched: Vec<PathBuf> = cfg_path.into_iter().collect();
-    if let Some(theme_json) = bar_anchor::palette::theme_json_path() {
-        watched.push(theme_json);
+    // Split watches: gantry.toml -> ReloadConfig, shared theme.json -> ReloadTheme.
+    let mut watchers = Vec::new();
+    if let Some(p) = cfg_path {
+        let wtx = tx.clone();
+        watchers.extend(bar_anchor::boot::watch_files(vec![p], move || {
+            let _ = wtx.send_blocking(Msg::ReloadConfig);
+        }));
     }
-    let watch_tx = tx.clone();
-    let watchers = if watched.is_empty() {
-        Vec::new()
-    } else {
-        bar_anchor::boot::watch_files(watched, move || {
-            let _ = watch_tx.send_blocking(Msg::ReloadConfig);
-        })
-    };
+    if let Some(theme_json) = bar_anchor::palette::theme_json_path() {
+        let wtx = tx.clone();
+        watchers.extend(bar_anchor::boot::watch_files(vec![theme_json], move || {
+            let _ = wtx.send_blocking(Msg::ReloadTheme);
+        }));
+    }
 
     // Clean exit on SIGTERM / SIGINT so child lamp processes shut down cleanly.
     let term_tx = tx.clone();
@@ -250,11 +388,131 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     let st_loop = Rc::clone(&state);
     glib::spawn_future_local(async move {
         let _keep_watchers = watchers;
-        let _keep_sock = sock_guard;
-        let _keep_lamps_sock = lamps_sock_guard;
-        while let Ok(msg) = rx.recv().await {
-            handle_msg(&st_loop, msg);
+        let _keep_ipc = ipc_guard;
+
+        let mut lamp_order: Vec<Arc<str>> = Vec::new();
+        let mut lamp_latest: HashMap<Arc<str>, (Arc<LampFrame>, bool)> = HashMap::new();
+        let mut ipc_cmds: Vec<(IpcCommand, u64)> = Vec::new();
+        let mut subs: Vec<u64> = Vec::new();
+
+        while let Ok(first) = rx.recv().await {
+            lamp_order.clear();
+            lamp_latest.clear();
+            ipc_cmds.clear();
+            subs.clear();
+            let mut latest_hypr: Option<Arc<WorkspaceSnapshot>> = None;
+            let mut latest_tray: Option<TraySnapshot> = None;
+            let mut reload_cfg = false;
+            let mut reload_theme = false;
+            let mut mon_changed = false;
+            let mut quit;
+
+            let mut absorb = |msg: Msg| -> bool {
+                match msg {
+                    Msg::Lamp(ev) => {
+                        let prev_push = lamp_latest.get(&ev.id).is_some_and(|(_, p)| *p);
+                        if !lamp_latest.contains_key(&ev.id) {
+                            lamp_order.push(Arc::clone(&ev.id));
+                        }
+                        lamp_latest.insert(ev.id, (ev.frame, prev_push));
+                    }
+                    Msg::LampPush { id, frame } => {
+                        if !lamp_latest.contains_key(&id) {
+                            lamp_order.push(Arc::clone(&id));
+                        }
+                        lamp_latest.insert(id, (frame, true));
+                    }
+                    Msg::Hypr(snap) => latest_hypr = Some(snap),
+                    Msg::Tray(snap) => latest_tray = Some(snap),
+                    Msg::Ipc(cmd, client_id) => ipc_cmds.push((cmd, client_id)),
+                    Msg::SubscribeLamps(sub_id) => subs.push(sub_id),
+                    Msg::ReloadConfig => reload_cfg = true,
+                    Msg::ReloadTheme => reload_theme = true,
+                    Msg::MonitorsChanged => mon_changed = true,
+                    Msg::Quit => return true,
+                }
+                false
+            };
+
+            quit = absorb(first);
+            if !quit {
+                for _ in 0..DRAIN_BATCH_LIMIT {
+                    match rx.try_recv() {
+                        Ok(more) => {
+                            if absorb(more) {
+                                quit = true;
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            if quit {
+                handle_quit(&st_loop);
+                break;
+            }
+            if reload_cfg {
+                apply_reload(&st_loop, false);
+            } else if reload_theme {
+                apply_theme_reload(&st_loop);
+            }
+            if mon_changed {
+                schedule_monitor_reconcile(&st_loop);
+            }
+            for id in lamp_order.drain(..) {
+                if let Some((frame, is_push)) = lamp_latest.remove(&id) {
+                    if is_push {
+                        record_pushed_id(&st_loop, id.as_ref());
+                    }
+                    let saved = {
+                        let st = st_loop.borrow();
+                        !st.demo_saved.is_empty() && st.demo_saved.contains_key(id.as_ref())
+                    };
+                    if saved {
+                        st_loop
+                            .borrow_mut()
+                            .demo_saved
+                            .insert(id.to_string(), Some(frame));
+                    } else if can_track_lamp(&st_loop, id.as_ref()) {
+                        apply_frame_highlight(&st_loop, id.as_ref(), frame);
+                    }
+                }
+            }
+            if let Some(snap) = latest_hypr {
+                handle_hypr(&st_loop, snap);
+            }
+            if let Some(snap) = latest_tray {
+                handle_tray(&st_loop, snap);
+            }
+            for sub_id in subs.drain(..) {
+                handle_subscribe_lamps(&st_loop, sub_id);
+            }
+            for (cmd, client_id) in ipc_cmds.drain(..) {
+                let reply = handle_ipc_command(&st_loop, cmd);
+                if let Some(hub) = st_loop.borrow().ipc_hub.as_ref() {
+                    hub.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push_reply(client_id, reply);
+                }
+            }
         }
+    });
+}
+
+fn schedule_monitor_reconcile(state: &Rc<RefCell<BarState>>) {
+    {
+        let mut st = state.borrow_mut();
+        if st.mon_debounce_pending {
+            return;
+        }
+        st.mon_debounce_pending = true;
+    }
+    let st_ref = Rc::clone(state);
+    glib::timeout_add_local_once(Duration::from_millis(MONITOR_DEBOUNCE_MS), move || {
+        st_ref.borrow_mut().mon_debounce_pending = false;
+        reconcile_monitors(&st_ref);
     });
 }
 
@@ -302,150 +560,664 @@ fn classify_highlight_transition(
     }
 }
 
-fn refresh_palette(st: &mut BarState) {
-    st.palette = Palette::resolve(&st.cfg.theme);
-    st.palette_rgba = PaletteRgba::from_palette(&st.palette);
-    st.provider.load_from_string(&st.palette.to_css(&st.cfg));
+fn refresh_palette(st: &mut BarState) -> bool {
+    let next_pal = Palette::resolve(&st.cfg.theme);
+    let next_rgba = PaletteRgba::for_id(next_pal.id);
+    let next_css = next_pal.to_css(&st.cfg);
+    let pal_changed = st.palette_rgba != next_rgba;
+    if next_css != st.last_css {
+        st.provider.load_from_string(&next_css);
+        st.last_css = next_css;
+    }
+    st.palette = next_pal;
+    st.palette_rgba = next_rgba;
+    pal_changed
 }
 
-fn broadcast_lamp_update(st: &mut BarState, id: &str, frame: &LampFrame) {
-    if st.subscribers.is_empty() {
+fn apply_theme_in_place(st: &mut BarState) {
+    let pal = st.palette_rgba;
+    let lamp_style = st.cfg.lamps.style;
+    let pos = st.cfg.position;
+    let height = st.cfg.height;
+    for s in &st.surfaces {
+        s.chevron_color.set(pal.dim);
+        for (_, chev, _) in &s.quiet_controls {
+            chev.queue_draw();
+        }
+        if let Some(ws) = &s.ws_view {
+            ws.set_palette(pal);
+        }
+        for (id, lw) in &s.lamp_widgets {
+            let show_value = st
+                .lamps_cfg
+                .get(id)
+                .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+            lw.update(st.frames.get(id), &pal, lamp_style, pos, height, show_value);
+        }
+    }
+}
+
+fn apply_theme_reload(state: &Rc<RefCell<BarState>>) {
+    let mut st = state.borrow_mut();
+    if refresh_palette(&mut st) {
+        if st.visible {
+            apply_theme_in_place(&mut st);
+        } else {
+            st.dirty_theme_hidden = true;
+        }
+    }
+}
+
+fn can_track_lamp(state: &Rc<RefCell<BarState>>, id: &str) -> bool {
+    let st = state.borrow();
+    st.lamps_cfg.contains_key(id)
+        || st.frames.contains_key(id)
+        || st.pushed_ids.len() < MAX_UNKNOWN_PUSH_IDS
+}
+
+fn record_pushed_id(state: &Rc<RefCell<BarState>>, id: &str) {
+    let mut st = state.borrow_mut();
+    if st.pushed_ids.contains(id) {
+        return;
+    }
+    if st.lamps_cfg.contains_key(id) || st.pushed_ids.len() < MAX_UNKNOWN_PUSH_IDS {
+        st.pushed_ids.insert(id.to_owned());
+    }
+}
+
+fn broadcast_lamp_update(st: &BarState, id: &str, frame: &LampFrame) {
+    let Some(hub_rc) = st.ipc_hub.as_ref() else {
+        return;
+    };
+    let has_subs = hub_rc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_subscribers();
+    if !has_subs {
         return;
     }
     let Ok(line) = format_lamp_update_line(id, frame) else {
         return;
     };
-    let payload: Arc<str> = Arc::from(line);
-    st.subscribers
-        .retain(|tx| tx.try_send(Arc::clone(&payload)).is_ok());
+    hub_rc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .broadcast(Arc::from(line));
 }
 
-fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: String, frame: LampFrame) {
-    let (transition, rebuild_indices) = {
-        let mut st = state.borrow_mut();
-        if st.frames.get(&id) == Some(&frame) {
-            return;
-        }
-        let next_hl = lamp_highlight_tone(&id, Some(&frame));
-        let next_count = frame.inferred_count_badge();
-        let prev = st
-            .prev_highlights
-            .insert(id.clone(), (next_hl, next_count.clone()));
-        let transition =
-            classify_highlight_transition(prev.as_ref(), next_hl, next_count.as_deref());
-        broadcast_lamp_update(&mut st, &id, &frame);
-        st.frames.insert(id.clone(), frame);
-
-        let update_overlays = id == "points" || id == "logbook";
-        let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
-        let show_value = st
-            .lamps_cfg
-            .get(&id)
-            .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
-        let frame_ref = st.frames.get(&id);
-        let mut rebuild = Vec::new();
-        for (idx, s) in st.surfaces.iter().enumerate() {
-            let key = surface_structure_key(
-                &st.cfg,
-                &st.lamps_cfg,
-                &st.frames,
-                &s.monitor_name,
-                st.quiet_open,
-            );
-            if key != s.structure_key {
-                rebuild.push(idx);
-                continue;
-            }
-            if let HighlightTransition::Animate(next, animate) = transition {
-                s.anim.sync_highlight(&id, next, animate);
-            }
-            if let Some(lw) = s.lamp_widgets.get(&id) {
-                lw.update(
-                    frame_ref.cloned(),
-                    &st.palette_rgba,
-                    st.cfg.lamps.style,
-                    st.cfg.position,
-                    st.cfg.height,
-                    show_value,
-                );
-            }
-            if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
-                ws.update_overlays(ov);
-            }
-        }
-        (transition, rebuild)
+fn sync_group_membership(
+    slot: &mut SurfaceSlot,
+    group_name: &str,
+    lamp_id: &str,
+    want_quiet: bool,
+) {
+    let Some(gs) = slot.groups.get_mut(group_name) else {
+        return;
     };
-    for idx in rebuild_indices {
-        rebuild_surface_at(state, idx);
+    let is_in_drawer = gs.in_drawer.contains(lamp_id);
+    if is_in_drawer == want_quiet {
+        return;
+    }
+    let Some(lw) = slot.lamp_widgets.get(lamp_id) else {
+        return;
+    };
+    // Hold a strong ref across reparenting and dismiss any open hover-peek popover.
+    lw.popdown_peek();
+    let w = lw.widget();
+    let (old_box, new_box) = if want_quiet {
+        gs.in_drawer.insert(lamp_id.to_owned());
+        (&gs.active_box, &gs.drawer_box)
+    } else {
+        gs.in_drawer.remove(lamp_id);
+        (&gs.drawer_box, &gs.active_box)
+    };
+    old_box.remove(&w);
+
+    // Insert into `new_box` preserving configured member order.
+    let mut prev: Option<gtk::Widget> = None;
+    for m in &gs.members {
+        if m == lamp_id {
+            break;
+        }
+        if gs.in_drawer.contains(m) == want_quiet
+            && let Some(mlw) = slot.lamp_widgets.get(m)
+        {
+            prev = Some(mlw.widget());
+        }
+    }
+    new_box.insert_child_after(&w, prev.as_ref());
+
+    let has_drawer = gs.drawer_box.first_child().is_some();
+    if gs.quiet_wrap.is_visible() != has_drawer {
+        gs.quiet_wrap.set_visible(has_drawer);
+    }
+    let has_any = gs.active_box.first_child().is_some() || has_drawer;
+    if gs.pill.is_visible() != has_any {
+        gs.pill.set_visible(has_any);
+    }
+}
+
+fn overlay_inputs_changed(id: &str, prev: Option<&LampFrame>, next: &LampFrame) -> bool {
+    match id {
+        "points" => prev.is_none_or(|p| p.tooltip != next.tooltip),
+        "logbook" => prev.is_none_or(|p| {
+            let rec = |f: &LampFrame| f.has_class("recording") || f.has_class("dictating");
+            let mic = |f: &LampFrame| f.has_class("mic") || f.has_class("running");
+            rec(p) != rec(next) || mic(p) != mic(next)
+        }),
+        _ => false,
+    }
+}
+
+fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: &str, frame: Arc<LampFrame>) {
+    let mut st = state.borrow_mut();
+    let prev_frame = st.frames.get(id).cloned();
+    if prev_frame
+        .as_deref()
+        .is_some_and(|prev| prev == frame.as_ref())
+    {
+        return;
+    }
+    let tone = frame.tone_for(id);
+    let next_hl = lamp_highlight_tone_for(id, tone);
+    let next_count = next_hl
+        .is_some()
+        .then(|| frame.inferred_count_badge_cow().map(|c| c.into_owned()))
+        .flatten();
+    let prev = st
+        .prev_highlights
+        .insert(id.to_owned(), (next_hl, next_count.clone()));
+    let transition = classify_highlight_transition(prev.as_ref(), next_hl, next_count.as_deref());
+    broadcast_lamp_update(&st, id, &frame);
+
+    let lcfg = st.lamps_cfg.get(id).cloned();
+    let is_hidden = frame.is_hidden();
+    let show_value = lcfg
+        .as_deref()
+        .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+    let pal = st.palette_rgba;
+    let lamp_style = st.cfg.lamps.style;
+    let pos = st.cfg.position;
+    let height = st.cfg.height;
+    let quiet_group = lcfg.as_deref().and_then(|l| {
+        l.quiet_in
+            .as_deref()
+            .filter(|q| !q.is_empty())
+            .map(|q| (q.to_owned(), frame.is_quiet(&l.quiet_classes)))
+    });
+    let update_overlays = overlay_inputs_changed(id, prev_frame.as_deref(), &frame);
+    st.frames.insert(id.to_owned(), Arc::clone(&frame));
+
+    if !st.visible {
+        st.dirty_lamps_hidden.insert(id.to_owned());
+        return;
+    }
+
+    let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
+
+    for s in &mut st.surfaces {
+        let hidden_standalone = is_hidden && s.standalone_pills.contains_key(id);
+        if hidden_standalone {
+            s.anim.set_lamp_ambient(id, Default::default());
+        } else if let Some(lw) = s.lamp_widgets.get(id) {
+            lw.update(Some(&frame), &pal, lamp_style, pos, height, show_value);
+        }
+        if let Some((ref gname, want_quiet)) = quiet_group
+            && s.lamp_group.get(id).map(String::as_str) == Some(gname.as_str())
+        {
+            sync_group_membership(s, gname, id, want_quiet);
+        }
+        if let Some(pill) = s.standalone_pills.get(id) {
+            let want_vis = !is_hidden;
+            if pill.is_visible() != want_vis {
+                pill.set_visible(want_vis);
+            }
+        }
+        if hidden_standalone {
+            s.anim.sync_highlight(id, None, false);
+        } else if let HighlightTransition::Animate(next, animate) = transition {
+            s.anim.sync_highlight(id, next, animate);
+        }
+        if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
+            ws.update_overlays(ov);
+        }
+    }
+}
+
+fn apply_frame_clear(state: &Rc<RefCell<BarState>>, id: &str) {
+    let mut st = state.borrow_mut();
+    if st.frames.remove(id).is_none() {
+        return;
+    }
+    let prev = st.prev_highlights.insert(id.to_owned(), (None, None));
+    let transition = classify_highlight_transition(prev.as_ref(), None, None);
+
+    if !st.visible {
+        st.dirty_lamps_hidden.insert(id.to_owned());
+        return;
+    }
+
+    let update_overlays = id == "points" || id == "logbook";
+    let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
+    let lcfg = st.lamps_cfg.get(id).cloned();
+    let show_value = lcfg
+        .as_deref()
+        .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+    let pal = st.palette_rgba;
+    let lamp_style = st.cfg.lamps.style;
+    let pos = st.cfg.position;
+    let height = st.cfg.height;
+    let quiet_group = lcfg
+        .as_deref()
+        .and_then(|l| l.quiet_in.as_deref().filter(|q| !q.is_empty()));
+
+    for s in &mut st.surfaces {
+        if let Some(gname) = quiet_group
+            && s.lamp_group.get(id).map(String::as_str) == Some(gname)
+        {
+            sync_group_membership(s, gname, id, true);
+        }
+        if let Some(pill) = s.standalone_pills.get(id)
+            && !pill.is_visible()
+        {
+            pill.set_visible(true);
+        }
         if let HighlightTransition::Animate(next, animate) = transition {
-            let st = state.borrow();
-            if let Some(s) = st.surfaces.get(idx) {
-                s.anim.sync_highlight(&id, next, animate);
+            s.anim.sync_highlight(id, next, animate);
+        }
+        if let Some(lw) = s.lamp_widgets.get(id) {
+            lw.update(None, &pal, lamp_style, pos, height, show_value);
+        }
+        if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
+            ws.update_overlays(ov);
+        }
+    }
+}
+
+fn ws_layout_differs(a: &WorkspaceSnapshot, b: &WorkspaceSnapshot) -> bool {
+    if a.monitors != b.monitors || a.urgent_addresses != b.urgent_addresses {
+        return true;
+    }
+    if a.workspaces.len() != b.workspaces.len() || a.clients.len() != b.clients.len() {
+        return true;
+    }
+    for (wa, wb) in a.workspaces.iter().zip(&b.workspaces) {
+        if wa.id != wb.id
+            || wa.name != wb.name
+            || wa.monitor != wb.monitor
+            || wa.windows != wb.windows
+            || wa.active != wb.active
+            || wa.urgent != wb.urgent
+            || wa.has_fullscreen != wb.has_fullscreen
+            || wa.tiled_layout != wb.tiled_layout
+        {
+            return true;
+        }
+    }
+    for (ca, cb) in a.clients.iter().zip(&b.clients) {
+        if ca.address != cb.address
+            || ca.workspace_id != cb.workspace_id
+            || ca.class != cb.class
+            || ca.x != cb.x
+            || ca.y != cb.y
+            || ca.width != cb.width
+            || ca.height != cb.height
+            || ca.floating != cb.floating
+            || ca.visible != cb.visible
+        {
+            return true;
+        }
+    }
+    a.heat != b.heat
+}
+
+fn handle_hypr(state: &Rc<RefCell<BarState>>, snap: Arc<WorkspaceSnapshot>) {
+    let mut st = state.borrow_mut();
+    if st.hypr.as_ref() == snap.as_ref() {
+        return;
+    }
+    let layout_changed = ws_layout_differs(&st.hypr, &snap);
+    st.hypr = snap;
+    if !st.visible {
+        st.dirty_hypr_hidden = true;
+        return;
+    }
+    for s in &st.surfaces {
+        if layout_changed && let Some(ws) = &s.ws_view {
+            ws.update_snapshot(&st.hypr);
+        }
+        if let Some(lbl) = &s.window_label {
+            update_window_label(lbl, &st.hypr, &s.monitor_name, s.window_max_chars);
+        }
+    }
+}
+
+fn handle_tray(state: &Rc<RefCell<BarState>>, snap: TraySnapshot) {
+    let mut st = state.borrow_mut();
+    if st.tray == snap {
+        return;
+    }
+    st.tray = snap;
+    if !st.visible {
+        st.dirty_tray_hidden = true;
+        return;
+    }
+    let BarState {
+        surfaces,
+        tray,
+        cfg,
+        tray_handle,
+        ..
+    } = &mut *st;
+    if let Some(handle) = tray_handle.as_ref() {
+        for s in surfaces {
+            if let Some(ctrl) = &mut s.tray_ctrl {
+                ctrl.update(tray, &cfg.tray, handle, cfg.height);
             }
         }
     }
 }
 
-fn apply_frame_clear(state: &Rc<RefCell<BarState>>, id: String) {
-    let (transition, rebuild_indices) = {
-        let mut st = state.borrow_mut();
-        if st.frames.remove(&id).is_none() {
+fn handle_subscribe_lamps(state: &Rc<RefCell<BarState>>, sub_id: u64) {
+    let st = state.borrow();
+    let Some(hub_rc) = st.ipc_hub.as_ref() else {
+        return;
+    };
+    let mut ids: Vec<&String> = st.frames.keys().collect();
+    ids.sort();
+    let mut lines: Vec<Arc<str>> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(frame) = st.frames.get(id)
+            && let Ok(line) = format_lamp_update_line(id, frame)
+        {
+            lines.push(Arc::from(line));
+        }
+    }
+    let mut hub = hub_rc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut any = false;
+    for line in lines {
+        if !hub.enqueue_sub(sub_id, line) {
+            hub.subscribers.remove(&sub_id);
+            hub.wake();
             return;
         }
-        let prev = st.prev_highlights.insert(id.clone(), (None, None));
-        let transition = classify_highlight_transition(prev.as_ref(), None, None);
+        any = true;
+    }
+    if any {
+        hub.wake();
+    }
+}
 
-        let update_overlays = id == "points" || id == "logbook";
-        let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
-        let show_value = st
-            .lamps_cfg
-            .get(&id)
+fn flush_hidden_dirty(state: &Rc<RefCell<BarState>>) {
+    let (lamps, hypr_dirty, tray_dirty, theme_dirty) = {
+        let mut st = state.borrow_mut();
+        (
+            st.dirty_lamps_hidden.drain().collect::<Vec<_>>(),
+            std::mem::take(&mut st.dirty_hypr_hidden),
+            std::mem::take(&mut st.dirty_tray_hidden),
+            std::mem::take(&mut st.dirty_theme_hidden),
+        )
+    };
+    let mut st = state.borrow_mut();
+    if theme_dirty {
+        apply_theme_in_place(&mut st);
+    }
+    let overlays = (lamps.iter().any(|id| id == "points" || id == "logbook"))
+        .then(|| build_ws_overlays(&st.frames));
+    let pal = st.palette_rgba;
+    let lamp_style = st.cfg.lamps.style;
+    let pos = st.cfg.position;
+    let height = st.cfg.height;
+
+    for id in &lamps {
+        let frame_opt = st.frames.get(id).cloned();
+        let lcfg = st.lamps_cfg.get(id).cloned();
+        let show_value = lcfg
+            .as_deref()
             .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
-        let mut rebuild = Vec::new();
-        for (idx, s) in st.surfaces.iter().enumerate() {
-            let key = surface_structure_key(
-                &st.cfg,
-                &st.lamps_cfg,
-                &st.frames,
-                &s.monitor_name,
-                st.quiet_open,
-            );
-            if key != s.structure_key {
-                rebuild.push(idx);
-                continue;
+        let quiet_group = lcfg.as_deref().and_then(|l| {
+            l.quiet_in.as_deref().filter(|q| !q.is_empty()).map(|q| {
+                let qf = frame_opt
+                    .as_ref()
+                    .is_none_or(|f| f.is_quiet(&l.quiet_classes));
+                (q.to_owned(), qf)
+            })
+        });
+        let is_hidden = frame_opt.as_ref().is_some_and(|f| f.is_hidden());
+        let next_hl = lamp_highlight_tone(id, frame_opt.as_deref());
+        for s in &mut st.surfaces {
+            if let Some((ref gname, want_quiet)) = quiet_group
+                && s.lamp_group.get(id).map(String::as_str) == Some(gname.as_str())
+            {
+                sync_group_membership(s, gname, id, want_quiet);
             }
-            if let HighlightTransition::Animate(next, animate) = transition {
-                s.anim.sync_highlight(&id, next, animate);
+            if let Some(pill) = s.standalone_pills.get(id) {
+                pill.set_visible(!is_hidden);
             }
-            if let Some(lw) = s.lamp_widgets.get(&id) {
+            if is_hidden && s.standalone_pills.contains_key(id) {
+                s.anim.set_lamp_ambient(id, Default::default());
+                s.anim.set_highlight_immediate(id, None);
+            } else if let Some(lw) = s.lamp_widgets.get(id) {
+                // Snap highlight curtain immediately before update so alerts cleared while hidden never linger or drain on unhide.
+                s.anim.set_highlight_immediate(id, next_hl);
                 lw.update(
-                    None,
-                    &st.palette_rgba,
-                    st.cfg.lamps.style,
-                    st.cfg.position,
-                    st.cfg.height,
+                    frame_opt.as_ref(),
+                    &pal,
+                    lamp_style,
+                    pos,
+                    height,
                     show_value,
                 );
             }
-            if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
+        }
+    }
+    if let Some(ov) = overlays.as_ref() {
+        for s in &st.surfaces {
+            if let Some(ws) = &s.ws_view {
                 ws.update_overlays(ov);
             }
         }
-        (transition, rebuild)
-    };
-    for idx in rebuild_indices {
-        rebuild_surface_at(state, idx);
-        if let HighlightTransition::Animate(next, animate) = transition {
-            let st = state.borrow();
-            if let Some(s) = st.surfaces.get(idx) {
-                s.anim.sync_highlight(&id, next, animate);
+    }
+    if hypr_dirty {
+        for s in &st.surfaces {
+            if let Some(ws) = &s.ws_view {
+                ws.update_snapshot(&st.hypr);
+            }
+            if let Some(lbl) = &s.window_label {
+                update_window_label(lbl, &st.hypr, &s.monitor_name, s.window_max_chars);
+            }
+        }
+    }
+    let BarState {
+        surfaces,
+        tray,
+        cfg,
+        tray_handle,
+        ..
+    } = &mut *st;
+    if tray_dirty && let Some(handle) = tray_handle.as_ref() {
+        for s in surfaces {
+            if let Some(ctrl) = &mut s.tray_ctrl {
+                ctrl.update(tray, &cfg.tray, handle, cfg.height);
             }
         }
     }
 }
 
-fn demo_frame_for(id: &str, severity: &str) -> LampFrame {
-    match (id, severity) {
+fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
+    match cmd {
+        IpcCommand::Ping => Reply::Pong,
+        IpcCommand::Reload => {
+            apply_reload(state, true);
+            Reply::Ok
+        }
+        IpcCommand::SetTheme { name } => {
+            let mut st = state.borrow_mut();
+            if st.cfg.theme == "lamproom" {
+                if let Some(id) = bar_anchor::palette::ThemeId::parse(&name)
+                    && bar_anchor::palette::active_theme() != id
+                {
+                    let _ = bar_anchor::palette::write_active(id);
+                }
+            } else {
+                st.cfg.theme = name;
+            }
+            if refresh_palette(&mut st) {
+                if st.visible {
+                    apply_theme_in_place(&mut st);
+                } else {
+                    st.dirty_theme_hidden = true;
+                }
+            }
+            Reply::Ok
+        }
+        IpcCommand::SetWorkspaceStyle { style } => {
+            let mut st = state.borrow_mut();
+            let next_style = parse_ws_style(&style);
+            st.cfg.workspaces.style = next_style;
+            st.track_heat
+                .store(next_style == WorkspaceStyle::Heat, Ordering::Relaxed);
+            for s in &st.surfaces {
+                if let Some(ws) = &s.ws_view {
+                    ws.set_style(next_style, &st.hypr);
+                }
+            }
+            Reply::Ok
+        }
+        IpcCommand::SetLampStyle { style } => {
+            let mut st = state.borrow_mut();
+            let next_style = parse_lamp_style(&style);
+            st.cfg.lamps.style = next_style;
+            let pal = st.palette_rgba;
+            let pos = st.cfg.position;
+            let height = st.cfg.height;
+            for s in &st.surfaces {
+                for (id, lw) in &s.lamp_widgets {
+                    let show_value = st
+                        .lamps_cfg
+                        .get(id)
+                        .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+                    lw.update(st.frames.get(id), &pal, next_style, pos, height, show_value);
+                }
+            }
+            Reply::Ok
+        }
+        IpcCommand::ToggleEdit => {
+            toggle_edit(state);
+            Reply::Ok
+        }
+        IpcCommand::ToggleVisible => {
+            let next_vis = {
+                let mut st = state.borrow_mut();
+                st.visible = !st.visible;
+                if !st.visible {
+                    for s in &st.surfaces {
+                        for lw in s.lamp_widgets.values() {
+                            lw.popdown_peek();
+                        }
+                        s.window.set_visible(false);
+                    }
+                }
+                st.visible
+            };
+            if next_vis {
+                flush_hidden_dirty(state);
+                let st = state.borrow();
+                for s in &st.surfaces {
+                    s.window.set_visible(true);
+                }
+            }
+            Reply::Ok
+        }
+        IpcCommand::LampPush { id, frame } => {
+            record_pushed_id(state, id.as_str());
+            let frame_arc = Arc::new(*frame);
+            let saved = {
+                let st = state.borrow();
+                !st.demo_saved.is_empty() && st.demo_saved.contains_key(id.as_str())
+            };
+            if saved {
+                state.borrow_mut().demo_saved.insert(id, Some(frame_arc));
+            } else if can_track_lamp(state, id.as_str()) {
+                apply_frame_highlight(state, id.as_str(), frame_arc);
+            }
+            Reply::Ok
+        }
+        IpcCommand::DemoPulse { id } => start_demo_pulse(state, id),
+        IpcCommand::SubscribeLamps => Reply::Ok,
+        IpcCommand::Status => {
+            let st = state.borrow();
+            let mut lamps = st
+                .supervisor
+                .as_ref()
+                .map(Supervisor::summaries)
+                .unwrap_or_default();
+            for pid_id in &st.pushed_ids {
+                if !lamps.iter().any(|l| &l.id == pid_id) {
+                    let text = st
+                        .frames
+                        .get(pid_id)
+                        .map(|f| f.text.clone())
+                        .unwrap_or_default();
+                    lamps.push(gantry_core::ipc::LampSummary {
+                        id: pid_id.clone(),
+                        pid: None,
+                        rss_kib: 0,
+                        restarts: 0,
+                        last_latency_us: 0,
+                        quiet: false,
+                        text,
+                    });
+                }
+            }
+            lamps.sort_by(|a, b| a.id.cmp(&b.id));
+            let total_rss: u64 = lamps.iter().map(|l| l.rss_kib).sum();
+            let total_procs = lamps.iter().filter(|l| l.pid.is_some()).count();
+            Reply::Status(StatusSnapshot {
+                version: env!("CARGO_PKG_VERSION").into(),
+                pid: std::process::id(),
+                theme: st.cfg.theme.clone(),
+                monitors: st.surfaces.iter().map(|s| s.monitor_name.clone()).collect(),
+                visible: st.visible,
+                total_lamp_procs: total_procs,
+                total_lamp_rss_kib: total_rss,
+                lamps,
+            })
+        }
+    }
+}
+
+fn handle_quit(state: &Rc<RefCell<BarState>>) {
+    let mut st = state.borrow_mut();
+    if let Some(hub) = st.ipc_hub.take() {
+        hub.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subscribers
+            .clear();
+    }
+    st.ambient_coord.stop();
+    st.supervisor.take();
+    for s in st.surfaces.drain(..) {
+        if let Some(t) = s.tray_ctrl.as_ref() {
+            t.dispose();
+        }
+        for lw in s.lamp_widgets.values() {
+            lw.dispose();
+        }
+        s.anim.detach();
+        s.window.close();
+    }
+    if let Some(p) = socket_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(p) = lamps_socket_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    st.app.quit();
+}
+
+fn demo_frame_for(id: &str, severity: &str) -> Arc<LampFrame> {
+    let f = match (id, severity) {
         ("switchyard", "red") => LampFrame {
             text: "◆".into(),
             class: ClassField::One("failed".into()),
@@ -491,11 +1263,12 @@ fn demo_frame_for(id: &str, severity: &str) -> LampFrame {
             tooltip: "demo-pulse: attention".into(),
             ..Default::default()
         },
-    }
+    };
+    Arc::new(f)
 }
 
 fn finish_demo_pulse(state: &Rc<RefCell<BarState>>, pulse_gen: u64) {
-    let saved: Vec<(String, Option<LampFrame>)> = {
+    let saved: Vec<(String, Option<Arc<LampFrame>>)> = {
         let mut st = state.borrow_mut();
         if st.demo_gen != pulse_gen {
             return;
@@ -510,13 +1283,15 @@ fn finish_demo_pulse(state: &Rc<RefCell<BarState>>, pulse_gen: u64) {
                     let real_hl = lamp_highlight_tone(&id, Some(&real_frame));
                     let demo_hl = st.prev_highlights.get(&id).and_then(|(hl, _)| *hl);
                     if real_hl.is_some() && real_hl == demo_hl {
-                        let real_count = real_frame.inferred_count_badge();
+                        let real_count = real_frame
+                            .inferred_count_badge_cow()
+                            .map(|c| c.into_owned());
                         st.prev_highlights.insert(id.clone(), (real_hl, real_count));
                     }
                 }
-                apply_frame_highlight(state, id, real_frame);
+                apply_frame_highlight(state, &id, real_frame);
             }
-            None => apply_frame_clear(state, id),
+            None => apply_frame_clear(state, &id),
         }
     }
 }
@@ -526,14 +1301,14 @@ fn schedule_demo_step(
     pulse_gen: u64,
     delay_ms: u64,
     id: String,
-    frame: LampFrame,
+    frame: Arc<LampFrame>,
 ) {
     let st_ref = Rc::clone(state);
     glib::timeout_add_local_once(Duration::from_millis(delay_ms), move || {
         if st_ref.borrow().demo_gen != pulse_gen {
             return;
         }
-        apply_frame_highlight(&st_ref, id, frame);
+        apply_frame_highlight(&st_ref, &id, frame);
     });
 }
 
@@ -573,9 +1348,9 @@ fn start_demo_pulse(state: &Rc<RefCell<BarState>>, target: Option<String>) -> Re
     if targets.len() == 1 {
         let id = targets[0].clone();
         if id == "logbook" {
-            apply_frame_highlight(state, id.clone(), demo_frame_for(&id, "red"));
+            apply_frame_highlight(state, &id, demo_frame_for(&id, "red"));
         } else {
-            apply_frame_highlight(state, id.clone(), demo_frame_for(&id, "amber"));
+            apply_frame_highlight(state, &id, demo_frame_for(&id, "amber"));
             schedule_demo_step(
                 state,
                 pulse_gen,
@@ -592,11 +1367,7 @@ fn start_demo_pulse(state: &Rc<RefCell<BarState>>, target: Option<String>) -> Re
     }
 
     if targets.iter().any(|id| id == "switchyard") {
-        apply_frame_highlight(
-            state,
-            "switchyard".into(),
-            demo_frame_for("switchyard", "amber"),
-        );
+        apply_frame_highlight(state, "switchyard", demo_frame_for("switchyard", "amber"));
         schedule_demo_step(
             state,
             pulse_gen,
@@ -630,207 +1401,10 @@ fn start_demo_pulse(state: &Rc<RefCell<BarState>>, target: Option<String>) -> Re
     Reply::Ok
 }
 
-fn seed_settled_highlights(anim: &AnimClock, frames: &HashMap<String, LampFrame>) {
+fn seed_settled_highlights(anim: &AnimClock, frames: &HashMap<String, Arc<LampFrame>>) {
     for (id, frame) in frames {
         if let Some(tone) = lamp_highlight_tone(id, Some(frame)) {
             anim.set_highlight_settled(id, tone);
-        }
-    }
-}
-
-fn handle_msg(state: &Rc<RefCell<BarState>>, msg: Msg) {
-    match msg {
-        Msg::Lamp(ev) => {
-            if state.borrow().demo_saved.contains_key(&ev.id) {
-                state.borrow_mut().demo_saved.insert(ev.id, Some(ev.frame));
-                return;
-            }
-            apply_frame_highlight(state, ev.id, ev.frame);
-        }
-        Msg::Hypr(snap) => {
-            let mut st = state.borrow_mut();
-            if st.hypr == snap {
-                return;
-            }
-            let ws_changed = st.hypr.monitors != snap.monitors
-                || st.hypr.workspaces != snap.workspaces
-                || st.hypr.clients != snap.clients
-                || st.hypr.urgent_addresses != snap.urgent_addresses
-                || (st.cfg.workspaces.style == WorkspaceStyle::Heat && st.hypr.heat != snap.heat);
-            st.hypr = snap;
-            for s in &st.surfaces {
-                if ws_changed && let Some(ws) = &s.ws_view {
-                    ws.update_snapshot(&st.hypr);
-                }
-                if let Some(lbl) = &s.window_label {
-                    let max_chars = window_char_budget(&st.cfg, s.monitor_size.0);
-                    update_window_label(lbl, &st.hypr, &s.monitor_name, max_chars);
-                }
-            }
-        }
-        Msg::Tray(snap) => {
-            let mut st = state.borrow_mut();
-            if st.tray == snap {
-                return;
-            }
-            st.tray = snap;
-            if let Some(handle) = st.tray_handle.as_ref() {
-                for s in &st.surfaces {
-                    if let Some(pill) = &s.tray_box {
-                        populate_tray_pill(pill, &st.tray, &st.cfg.tray, handle, st.cfg.height);
-                    }
-                }
-            }
-        }
-        Msg::SubscribeLamps(sub_tx) => {
-            let mut st = state.borrow_mut();
-            let mut ids: Vec<&String> = st.frames.keys().collect();
-            ids.sort();
-            let mut alive = true;
-            for id in ids {
-                if let Some(frame) = st.frames.get(id)
-                    && let Ok(line) = format_lamp_update_line(id, frame)
-                    && sub_tx.try_send(Arc::from(line)).is_err()
-                {
-                    alive = false;
-                    break;
-                }
-            }
-            if alive {
-                st.subscribers.push(sub_tx);
-            }
-        }
-        Msg::ReloadConfig => {
-            apply_reload(state);
-        }
-        Msg::MonitorsChanged => {
-            rebuild_surfaces(state);
-        }
-        Msg::Ipc(cmd, reply_tx) => {
-            let reply = match cmd {
-                IpcCommand::Ping => Reply::Pong,
-                IpcCommand::Reload => {
-                    apply_reload(state);
-                    Reply::Ok
-                }
-                IpcCommand::SetTheme { name } => {
-                    {
-                        let mut st = state.borrow_mut();
-                        if st.cfg.theme == "lamproom" {
-                            if let Some(id) = bar_anchor::palette::ThemeId::parse(&name)
-                                && bar_anchor::palette::active_theme() != id
-                            {
-                                let _ = bar_anchor::palette::write_active(id);
-                            }
-                        } else {
-                            st.cfg.theme = name;
-                        }
-                        refresh_palette(&mut st);
-                    }
-                    rerender_all(state);
-                    Reply::Ok
-                }
-                IpcCommand::SetWorkspaceStyle { style } => {
-                    {
-                        let mut st = state.borrow_mut();
-                        let next_style = parse_ws_style(&style);
-                        st.cfg.workspaces.style = next_style;
-                        st.track_heat
-                            .store(next_style == WorkspaceStyle::Heat, Ordering::Relaxed);
-                    }
-                    rerender_all(state);
-                    Reply::Ok
-                }
-                IpcCommand::SetLampStyle { style } => {
-                    {
-                        let mut st = state.borrow_mut();
-                        st.cfg.lamps.style = parse_lamp_style(&style);
-                    }
-                    rerender_all(state);
-                    Reply::Ok
-                }
-                IpcCommand::ToggleEdit => {
-                    toggle_edit(state);
-                    Reply::Ok
-                }
-                IpcCommand::ToggleVisible => {
-                    let st = state.borrow_mut();
-                    let next_vis = !st.visible;
-                    drop(st);
-                    let mut st = state.borrow_mut();
-                    st.visible = next_vis;
-                    for s in &st.surfaces {
-                        s.window.set_visible(next_vis);
-                    }
-                    Reply::Ok
-                }
-                IpcCommand::LampPush { id, frame } => {
-                    state.borrow_mut().pushed_ids.insert(id.clone());
-                    apply_frame_highlight(state, id, *frame);
-                    Reply::Ok
-                }
-                IpcCommand::DemoPulse { id } => start_demo_pulse(state, id),
-                IpcCommand::SubscribeLamps => Reply::Ok,
-                IpcCommand::Status => {
-                    let st = state.borrow();
-                    let mut lamps = st
-                        .supervisor
-                        .as_ref()
-                        .map(Supervisor::summaries)
-                        .unwrap_or_default();
-                    for pid_id in &st.pushed_ids {
-                        if !lamps.iter().any(|l| &l.id == pid_id) {
-                            let text = st
-                                .frames
-                                .get(pid_id)
-                                .map(|f| f.text.clone())
-                                .unwrap_or_default();
-                            lamps.push(gantry_core::ipc::LampSummary {
-                                id: pid_id.clone(),
-                                pid: None,
-                                rss_kib: 0,
-                                restarts: 0,
-                                last_latency_us: 0,
-                                quiet: false,
-                                text,
-                            });
-                        }
-                    }
-                    lamps.sort_by(|a, b| a.id.cmp(&b.id));
-                    let total_rss: u64 = lamps.iter().map(|l| l.rss_kib).sum();
-                    let total_procs = lamps.iter().filter(|l| l.pid.is_some()).count();
-                    Reply::Status(StatusSnapshot {
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        pid: std::process::id(),
-                        theme: st.cfg.theme.clone(),
-                        monitors: st.surfaces.iter().map(|s| s.monitor_name.clone()).collect(),
-                        visible: st.visible,
-                        total_lamp_procs: total_procs,
-                        total_lamp_rss_kib: total_rss,
-                        lamps,
-                    })
-                }
-            };
-            let _ = reply_tx.send(reply);
-        }
-        Msg::Quit => {
-            let mut st = state.borrow_mut();
-            st.subscribers.clear();
-            st.supervisor.take();
-            for s in st.surfaces.drain(..) {
-                for lw in s.lamp_widgets.values() {
-                    lw.dispose();
-                }
-                s.anim.detach();
-                s.window.close();
-            }
-            if let Some(p) = socket_path() {
-                let _ = std::fs::remove_file(p);
-            }
-            if let Some(p) = lamps_socket_path() {
-                let _ = std::fs::remove_file(p);
-            }
-            st.app.quit();
         }
     }
 }
@@ -859,7 +1433,6 @@ fn apply_layer_geometry(window: &gtk::ApplicationWindow, cfg: &Config) {
     window.set_margin(LsEdge::Bottom, cfg.margins[2]);
     window.set_margin(LsEdge::Left, cfg.margins[3]);
     window.set_default_size(0, cfg.height);
-    // wlr-layer-shell adds the anchored edge margin automatically to exclusive_zone.
     window.set_exclusive_zone(cfg.height);
 }
 
@@ -906,14 +1479,21 @@ fn populate_root_box(
     }
 }
 
-fn apply_reload(state: &Rc<RefCell<BarState>>) {
+fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) {
     let Ok((mut cfg, _)) = Config::load_or_default() else {
         return;
     };
-    {
+    let need_rerender = {
         let mut st = state.borrow_mut();
         if let Some(t) = &st.opts.theme_override {
             cfg.theme = t.clone();
+        }
+        if let Some(f) = &st.opts.form_override {
+            cfg.form = match f.to_ascii_lowercase().as_str() {
+                "rail" => BarForm::Rail,
+                "island" => BarForm::Island,
+                _ => BarForm::Pills,
+            };
         }
         if let Some(ws) = &st.opts.ws_style_override {
             cfg.workspaces.style = parse_ws_style(ws);
@@ -921,49 +1501,91 @@ fn apply_reload(state: &Rc<RefCell<BarState>>) {
         if let Some(ls) = &st.opts.lamp_style_override {
             cfg.lamps.style = parse_lamp_style(ls);
         }
-        let next_lamps = effective_lamps(&cfg);
-        if let Some(sup) = st.supervisor.as_mut() {
+        let suite_changed = !st.cfg.suite.eq_ignore_ascii_case(&cfg.suite);
+        if suite_changed || force_rescan {
+            st.discovered = if cfg.suite.eq_ignore_ascii_case("auto") {
+                discover_system_path()
+            } else {
+                Vec::new()
+            };
+        }
+        let next_lamps = wrap_lamps_cfg(effective_lamps_from(&cfg, &st.discovered));
+        let lamps_changed = st.lamps_cfg != next_lamps;
+        if lamps_changed && let Some(sup) = st.supervisor.as_mut() {
             sup.reconcile(&next_lamps);
         }
-        let reserved = slot_reserved(&cfg);
-        for s in &mut st.surfaces {
-            apply_layer_geometry(&s.window, &cfg);
-            s.root_box.set_height_request(cfg.height);
-            s.root_box.set_valign(edge_align(cfg.position));
-            s.reserved = reserved;
+        let geom_changed = st.cfg.position != cfg.position
+            || st.cfg.margins != cfg.margins
+            || st.cfg.height != cfg.height;
+        let layout_changed = st.cfg.layout != cfg.layout
+            || st.cfg.form != cfg.form
+            || st.cfg.spacing != cfg.spacing
+            || st.cfg.font != cfg.font
+            || st.cfg.font_size != cfg.font_size
+            || st.cfg.monitors != cfg.monitors
+            || st.cfg.overflow != cfg.overflow
+            || st.cfg.tray != cfg.tray
+            || st.cfg.workspaces.ignore_workspaces != cfg.workspaces.ignore_workspaces
+            || st.cfg.workspaces.show_window_icons != cfg.workspaces.show_window_icons
+            || geom_changed
+            || lamps_changed;
+        let ws_style_changed = st.cfg.workspaces.style != cfg.workspaces.style;
+        let lamp_style_changed = st.cfg.lamps.style != cfg.lamps.style
+            || st.cfg.lamps.show_values != cfg.lamps.show_values;
+
+        if geom_changed {
+            let reserved = slot_reserved(&cfg);
+            for s in &mut st.surfaces {
+                apply_layer_geometry(&s.window, &cfg);
+                s.root_box.set_height_request(cfg.height);
+                s.root_box.set_valign(edge_align(cfg.position));
+                s.reserved = reserved;
+            }
         }
         st.track_heat.store(
             cfg.workspaces.style == WorkspaceStyle::Heat,
             Ordering::Relaxed,
         );
+        if let Some(th) = st.tray_handle.as_ref() {
+            th.set_steam_enabled(cfg.tray.steam_friends);
+        }
         st.cfg = cfg;
         st.lamps_cfg = next_lamps;
-        refresh_palette(&mut st);
+        let pal_changed = refresh_palette(&mut st);
+
+        if !layout_changed {
+            if ws_style_changed {
+                let ws_style = st.cfg.workspaces.style;
+                for s in &st.surfaces {
+                    if let Some(ws) = &s.ws_view {
+                        ws.set_style(ws_style, &st.hypr);
+                    }
+                }
+            }
+            if pal_changed || lamp_style_changed {
+                if st.visible {
+                    apply_theme_in_place(&mut st);
+                } else {
+                    st.dirty_theme_hidden = true;
+                }
+            }
+            false
+        } else {
+            true
+        }
+    };
+    if need_rerender {
+        rerender_all(state);
     }
-    rerender_all(state);
 }
 
-fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
-    {
-        let mut st = state.borrow_mut();
-        for s in st.surfaces.drain(..) {
-            for lw in s.lamp_widgets.values() {
-                lw.dispose();
-            }
-            s.anim.detach();
-            s.window.close();
-        }
-    }
-
+fn reconcile_monitors(state: &Rc<RefCell<BarState>>) {
     let Some(display) = gdk::Display::default() else {
         return;
     };
     let list = display.monitors();
     let count = list.n_items();
-    let app = state.borrow().app.clone();
-    let cfg = state.borrow().cfg.clone();
-
-    let mut slots = Vec::new();
+    let mut live: Vec<(String, (f64, f64), i32, gdk::Monitor)> = Vec::with_capacity(count as usize);
     for idx in 0..count {
         let Some(obj) = list.item(idx) else { continue };
         let Ok(mon) = obj.downcast::<gdk::Monitor>() else {
@@ -975,7 +1597,59 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
             .unwrap_or_else(|| format!("monitor-{idx}"));
         let geom = mon.geometry();
         let mon_size = (geom.width() as f64, geom.height() as f64);
+        let mon_scale = mon.scale_factor();
+        live.push((mon_name, mon_size, mon_scale, mon));
+    }
 
+    let (app, cfg, coord, mon_tx, to_create) = {
+        let mut st = state.borrow_mut();
+        let mut keep = Vec::with_capacity(st.surfaces.len());
+        let mut kept_monitors: Vec<gdk::Monitor> = Vec::new();
+        for mut s in st.surfaces.drain(..) {
+            // Only keep a surface when the exact underlying gdk::Monitor instance is still live, valid, and same scale.
+            let matched = live.iter().any(|(n, sz, sc, mon)| {
+                s.monitor == *mon
+                    && mon.is_valid()
+                    && s.monitor_name == *n
+                    && s.monitor_size.0 as i32 == sz.0 as i32
+                    && s.monitor_size.1 as i32 == sz.1 as i32
+                    && s.monitor_scale == *sc
+            });
+            if matched && !kept_monitors.contains(&s.monitor) {
+                kept_monitors.push(s.monitor.clone());
+                keep.push(s);
+            } else {
+                if let Some(sig) = s.mon_geom_sig.take() {
+                    s.monitor.disconnect(sig);
+                }
+                if let Some(sig) = s.mon_scale_sig.take() {
+                    s.monitor.disconnect(sig);
+                }
+                if let Some(t) = s.tray_ctrl.as_ref() {
+                    t.dispose();
+                }
+                for lw in s.lamp_widgets.values() {
+                    lw.dispose();
+                }
+                s.anim.detach();
+                s.window.close();
+            }
+        }
+        st.surfaces = keep;
+        let to_create: Vec<_> = live
+            .into_iter()
+            .filter(|(_, _, _, mon)| !kept_monitors.iter().any(|m| m == mon))
+            .collect();
+        (
+            st.app.clone(),
+            st.cfg.clone(),
+            st.ambient_coord.clone(),
+            st.tx.clone(),
+            to_create,
+        )
+    };
+
+    for (mon_name, mon_size, mon_scale, mon) in to_create {
         let window = gtk::ApplicationWindow::builder()
             .application(&app)
             .title("gantry")
@@ -994,57 +1668,69 @@ fn rebuild_surfaces(state: &Rc<RefCell<BarState>>) {
         root_box.set_valign(edge_align(cfg.position));
         root_box.set_overflow(gtk::Overflow::Hidden);
         window.set_child(Some(&root_box));
-        window.present();
 
-        let anim = AnimClock::new();
+        let anim = AnimClock::new_with_coordinator(coord.clone());
         anim.attach(&root_box);
-
         let reserved = slot_reserved(&cfg);
-        slots.push(SurfaceSlot {
+
+        let geom_tx = mon_tx.clone();
+        let mon_geom_sig = Some(mon.connect_geometry_notify(move |_| {
+            let _ = geom_tx.send_blocking(Msg::MonitorsChanged);
+        }));
+        let scale_tx = mon_tx.clone();
+        let mon_scale_sig = Some(mon.connect_scale_factor_notify(move |_| {
+            let _ = scale_tx.send_blocking(Msg::MonitorsChanged);
+        }));
+        let slot = SurfaceSlot {
+            monitor: mon,
+            mon_geom_sig,
+            mon_scale_sig,
             monitor_name: mon_name,
             monitor_size: mon_size,
+            monitor_scale: mon_scale,
             reserved,
-            window,
+            window: window.clone(),
             root_box,
             anim,
-            prev_x: HashMap::new(),
-            pill_widgets: HashMap::new(),
             lamp_widgets: HashMap::new(),
+            groups: HashMap::new(),
+            lamp_group: HashMap::new(),
+            standalone_pills: HashMap::new(),
             quiet_controls: Vec::new(),
+            chevron_color: Rc::new(Cell::new(state.borrow().palette_rgba.dim)),
             ws_view: None,
             window_label: None,
-            tray_box: None,
-            structure_key: String::new(),
-        });
+            window_max_chars: 48,
+            tray_ctrl: None,
+            right_side: None,
+            edit_pill: None,
+        };
+        let idx = {
+            let mut st = state.borrow_mut();
+            let i = st.surfaces.len();
+            st.surfaces.push(slot);
+            i
+        };
+        rebuild_surface_at(state, idx);
+        if state.borrow().editing {
+            window.add_css_class("gantry-editing");
+        }
+        if state.borrow().visible {
+            window.present();
+        }
     }
-
-    state.borrow_mut().surfaces = slots;
-    rerender_all(state);
 }
 
-fn surface_structure_key(
-    cfg: &Config,
-    lamps_cfg: &BTreeMap<String, LampConfig>,
-    frames: &HashMap<String, LampFrame>,
-    _mon_name: &str,
-    quiet_open: bool,
-) -> String {
-    let mut parts = vec![
-        format!("q={quiet_open}"),
-        format!("ws={:?}", cfg.workspaces.style),
-        format!("ls={:?}", cfg.lamps.style),
-        format!("sv={}", cfg.lamps.show_values),
-        format!("t={}", cfg.theme),
-    ];
-    for (id, lcfg) in lamps_cfg {
-        let f = frames.get(id);
-        let hidden = f.is_some_and(LampFrame::is_hidden);
-        let quiet = lcfg.quiet_in.is_some() && f.is_none_or(|x| x.is_quiet(&lcfg.quiet_classes));
-        let sv = cfg.lamp_show_value(lcfg);
-        let has_actions = f.is_some_and(|x| !x.actions.is_empty());
-        parts.push(format!("{id}:{hidden}:{quiet}:{sv}:{has_actions}"));
-    }
-    parts.join("|")
+struct BuildOutputs {
+    lamp_widgets: HashMap<String, LampWidget>,
+    groups: HashMap<String, GroupSlot>,
+    lamp_group: HashMap<String, String>,
+    standalone_pills: HashMap<String, gtk::Box>,
+    quiet_controls: Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
+    ws_view: Option<WorkspaceView>,
+    window_label: Option<gtk::Label>,
+    tray_ctrl: Option<TrayPillController>,
+    edit_pill: Option<gtk::Box>,
 }
 
 fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
@@ -1056,24 +1742,23 @@ fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
         hypr,
         tray_snap,
         tray_handle,
+        tray_icon_cache,
         shared_art,
         quiet_open,
+        editing,
         mon_name,
         mon_size,
         window,
         root_box,
         anim,
-        prev_x,
+        chevron_color,
     ) = {
         let st = state.borrow();
         let Some(s) = st.surfaces.get(idx) else {
             return;
         };
-        let mut captured_x = s.prev_x.clone();
-        for (k, w) in &s.pill_widgets {
-            if let Some(b) = w.compute_bounds(&s.window) {
-                captured_x.insert(k.clone(), b.x() as f64);
-            }
+        if let Some(t) = s.tray_ctrl.as_ref() {
+            t.dispose();
         }
         for lw in s.lamp_widgets.values() {
             lw.dispose();
@@ -1086,25 +1771,35 @@ fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
             st.hypr.clone(),
             st.tray.clone(),
             st.tray_handle.clone(),
+            st.tray_icon_cache.clone(),
             Rc::clone(&st.shared_art),
             st.quiet_open,
+            st.editing,
             s.monitor_name.clone(),
             s.monitor_size,
             s.window.clone(),
             s.root_box.clone(),
             s.anim.clone(),
-            captured_x,
+            Rc::clone(&s.chevron_color),
         )
     };
 
     anim.clear_targets();
     anim.clear_ambient();
-    let mut pill_widgets = HashMap::new();
-    let mut lamp_widgets = HashMap::new();
-    let mut quiet_controls = Vec::new();
-    let mut ws_view = None;
-    let mut window_label = None;
-    let mut tray_box = None;
+    chevron_color.set(palette_rgba.dim);
+    let budgets = compute_flex_char_budgets(&cfg, mon_size.0);
+    let mut out = BuildOutputs {
+        lamp_widgets: HashMap::new(),
+        groups: HashMap::new(),
+        lamp_group: HashMap::new(),
+        standalone_pills: HashMap::new(),
+        quiet_controls: Vec::new(),
+        ws_view: None,
+        window_label: None,
+        tray_ctrl: None,
+        edit_pill: None,
+    };
+
     let start = build_side(
         state,
         &cfg,
@@ -1114,19 +1809,19 @@ fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
         &hypr,
         &tray_snap,
         tray_handle.as_ref(),
+        &tray_icon_cache,
         &shared_art,
         quiet_open,
+        editing,
+        false,
         &cfg.layout.left,
         &mon_name,
         mon_size,
+        budgets[0],
         &window,
         &anim,
-        &mut pill_widgets,
-        &mut lamp_widgets,
-        &mut quiet_controls,
-        &mut ws_view,
-        &mut window_label,
-        &mut tray_box,
+        &chevron_color,
+        &mut out,
     );
     let center = if cfg.layout.center.is_empty() {
         None
@@ -1140,19 +1835,19 @@ fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
             &hypr,
             &tray_snap,
             tray_handle.as_ref(),
+            &tray_icon_cache,
             &shared_art,
             quiet_open,
+            editing,
+            false,
             &cfg.layout.center,
             &mon_name,
             mon_size,
+            budgets[0],
             &window,
             &anim,
-            &mut pill_widgets,
-            &mut lamp_widgets,
-            &mut quiet_controls,
-            &mut ws_view,
-            &mut window_label,
-            &mut tray_box,
+            &chevron_color,
+            &mut out,
         ))
     };
     let end = build_side(
@@ -1164,46 +1859,38 @@ fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
         &hypr,
         &tray_snap,
         tray_handle.as_ref(),
+        &tray_icon_cache,
         &shared_art,
         quiet_open,
+        editing,
+        true,
         &cfg.layout.right,
         &mon_name,
         mon_size,
+        budgets[0],
         &window,
         &anim,
-        &mut pill_widgets,
-        &mut lamp_widgets,
-        &mut quiet_controls,
-        &mut ws_view,
-        &mut window_label,
-        &mut tray_box,
+        &chevron_color,
+        &mut out,
     );
+
     populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
-    apply_overflow_budgets(&cfg, mon_size.0, &lamp_widgets, window_label.as_ref());
+    apply_budgets_to_widgets(&out.lamp_widgets, out.window_label.as_ref(), budgets);
     seed_settled_highlights(&anim, &frames);
-    if let Some(ws) = ws_view.as_ref() {
-        ws.re_register_anim();
-    }
-    for lw in lamp_widgets.values() {
-        lw.re_register_anim();
-    }
-    for (id, w) in &pill_widgets {
-        if let (Some(&old_x), Some(b)) = (prev_x.get(id), w.compute_bounds(&window)) {
-            anim.trigger_flip(id, old_x - b.x() as f64);
-        }
-    }
-    let key = surface_structure_key(&cfg, &lamps_cfg, &frames, &mon_name, quiet_open);
 
     let mut st = state.borrow_mut();
     if let Some(slot) = st.surfaces.get_mut(idx) {
-        slot.prev_x = prev_x;
-        slot.pill_widgets = pill_widgets;
-        slot.lamp_widgets = lamp_widgets;
-        slot.quiet_controls = quiet_controls;
-        slot.ws_view = ws_view;
-        slot.window_label = window_label;
-        slot.tray_box = tray_box;
-        slot.structure_key = key;
+        slot.lamp_widgets = out.lamp_widgets;
+        slot.groups = out.groups;
+        slot.lamp_group = out.lamp_group;
+        slot.standalone_pills = out.standalone_pills;
+        slot.quiet_controls = out.quiet_controls;
+        slot.ws_view = out.ws_view;
+        slot.window_label = out.window_label;
+        slot.window_max_chars = budgets[0];
+        slot.tray_ctrl = out.tray_ctrl;
+        slot.right_side = Some(end);
+        slot.edit_pill = out.edit_pill;
     }
 }
 
@@ -1219,24 +1906,24 @@ fn build_side(
     state: &Rc<RefCell<BarState>>,
     cfg: &Config,
     palette_rgba: &PaletteRgba,
-    lamps_cfg: &BTreeMap<String, LampConfig>,
-    frames: &HashMap<String, LampFrame>,
+    lamps_cfg: &BTreeMap<String, Arc<LampConfig>>,
+    frames: &HashMap<String, Arc<LampFrame>>,
     hypr: &WorkspaceSnapshot,
     tray_snap: &TraySnapshot,
     tray_handle: Option<&TrayHandle>,
+    tray_icon_cache: &TrayIconCache,
     shared_art: &SharedArtCache,
     quiet_open: bool,
+    editing: bool,
+    is_right_side: bool,
     entries: &[String],
     mon_name: &str,
     mon_size: (f64, f64),
+    window_max_chars: i32,
     window: &gtk::ApplicationWindow,
     anim: &AnimClock,
-    pill_widgets: &mut HashMap<String, gtk::Widget>,
-    lamp_widgets: &mut HashMap<String, LampWidget>,
-    quiet_controls: &mut Vec<(gtk::Revealer, gtk::DrawingArea, Rc<Cell<bool>>)>,
-    ws_view_slot: &mut Option<WorkspaceView>,
-    window_label_slot: &mut Option<gtk::Label>,
-    tray_box_slot: &mut Option<gtk::Box>,
+    chevron_color: &Rc<Cell<Rgba>>,
+    out: &mut BuildOutputs,
 ) -> gtk::Box {
     let side = gtk::Box::new(gtk::Orientation::Horizontal, cfg.spacing);
     side.set_valign(edge_align(cfg.position));
@@ -1248,8 +1935,13 @@ fn build_side(
         if let Some(members) = cfg.resolve_group(entry) {
             let group_name = entry.strip_prefix("group:").unwrap_or(entry);
             let pill = make_pill(cfg, 2);
+            let active_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            let drawer_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+            drawer_box.set_margin_start(2);
 
-            let mut quiet_widgets = Vec::new();
+            let mut configured_members = Vec::new();
+            let mut in_drawer = HashSet::new();
+            let mut has_any_quiet_capable = false;
             for member in members {
                 if cfg.is_hidden_on(mon_name, member) {
                     continue;
@@ -1257,9 +1949,14 @@ fn build_side(
                 let Some(lcfg) = lamps_cfg.get(member) else {
                     continue;
                 };
+                configured_members.push(member.clone());
                 let frame = frames.get(member);
-                let is_quiet_slot = lcfg.quiet_in.as_deref() == Some(group_name)
-                    && frame.is_none_or(|f| f.is_quiet(&lcfg.quiet_classes));
+                let quiet_capable = lcfg.quiet_in.as_deref() == Some(group_name);
+                if quiet_capable {
+                    has_any_quiet_capable = true;
+                }
+                let is_quiet_slot =
+                    quiet_capable && frame.is_none_or(|f| f.is_quiet(&lcfg.quiet_classes));
                 let lw = build_lamp_widget(
                     state,
                     member,
@@ -1274,39 +1971,41 @@ fn build_side(
                     Rc::clone(shared_art),
                 );
                 let w = lw.widget();
-                lamp_widgets.insert(member.clone(), lw);
+                out.lamp_widgets.insert(member.clone(), lw);
+                if quiet_capable {
+                    out.lamp_group.insert(member.clone(), group_name.to_owned());
+                }
                 if is_quiet_slot {
-                    quiet_widgets.push(w);
+                    in_drawer.insert(member.clone());
+                    drawer_box.append(&w);
                 } else {
-                    pill.append(&w);
+                    active_box.append(&w);
                 }
             }
 
-            if !quiet_widgets.is_empty() {
-                let revealer = gtk::Revealer::new();
-                revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
-                revealer.set_transition_duration(260);
-                let drawer_box = gtk::Box::new(gtk::Orientation::Horizontal, 2);
-                drawer_box.set_margin_start(2);
-                for qw in quiet_widgets {
-                    drawer_box.append(&qw);
-                }
-                revealer.set_child(Some(&drawer_box));
-                revealer.set_reveal_child(quiet_open);
+            pill.append(&active_box);
+            let revealer = gtk::Revealer::new();
+            revealer.set_transition_type(gtk::RevealerTransitionType::SlideLeft);
+            revealer.set_transition_duration(260);
+            revealer.set_child(Some(&drawer_box));
+            revealer.set_reveal_child(quiet_open);
 
+            let quiet_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            if has_any_quiet_capable {
                 let open_cell = Rc::new(Cell::new(quiet_open));
                 let chevron = gtk::DrawingArea::new();
                 chevron.set_content_width(10);
                 chevron.set_content_height((cfg.height - 8).clamp(24, 32));
                 chevron.set_halign(gtk::Align::Center);
                 chevron.set_valign(gtk::Align::Center);
-                let (dr, dg, db, _) = palette_rgba.dim;
+                let chev_col = Rc::clone(chevron_color);
                 let open_draw = Rc::clone(&open_cell);
                 chevron.set_draw_func(move |_, cr, w, h| {
                     let cx = w as f64 * 0.5;
                     let cy = h as f64 * 0.5;
                     let half_w = 2.2;
                     let half_h = 4.2;
+                    let (dr, dg, db, _) = chev_col.get();
                     cr.set_source_rgba(dr, dg, db, 0.90);
                     cr.set_line_width(1.7);
                     cr.set_line_cap(cairo::LineCap::Round);
@@ -1342,17 +2041,29 @@ fn build_side(
                         }
                     }
                 });
-                quiet_controls.push((revealer.clone(), chevron, open_cell));
-                let quiet_wrap = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                out.quiet_controls
+                    .push((revealer.clone(), chevron, open_cell));
                 quiet_wrap.append(&handle);
                 quiet_wrap.append(&revealer);
+                quiet_wrap.set_visible(!in_drawer.is_empty());
                 pill.append(&quiet_wrap);
+            } else {
+                quiet_wrap.set_visible(false);
             }
 
-            if pill.first_child().is_some() {
-                pill_widgets.insert(entry.clone(), pill.clone().upcast());
-                side.append(&pill);
-            }
+            pill.set_visible(!configured_members.is_empty());
+            out.groups.insert(
+                group_name.to_owned(),
+                GroupSlot {
+                    pill: pill.clone(),
+                    active_box,
+                    quiet_wrap,
+                    drawer_box,
+                    members: configured_members,
+                    in_drawer,
+                },
+            );
+            side.append(&pill);
             continue;
         }
 
@@ -1367,15 +2078,14 @@ fn build_side(
                     cfg.font.clone(),
                     cfg.workspaces.show_window_icons,
                     cfg.height,
-                    hypr.clone(),
+                    hypr,
                     overlays,
                     anim.clone(),
                     Rc::new(compositor::focus_workspace),
                 );
                 let pill = make_pill(cfg, 0);
                 pill.append(&view.widget());
-                *ws_view_slot = Some(view);
-                pill_widgets.insert("workspaces".into(), pill.clone().upcast());
+                out.ws_view = Some(view);
                 side.append(&pill);
             }
             "window" => {
@@ -1384,12 +2094,9 @@ fn build_side(
                 lbl.add_css_class("gantry-window");
                 lbl.set_single_line_mode(true);
                 lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                lbl.set_max_width_chars(48);
                 pill.append(&lbl);
-                let max_chars = window_char_budget(cfg, mon_size.0);
-                update_window_label(&lbl, hypr, mon_name, max_chars);
-                *window_label_slot = Some(lbl);
-                pill_widgets.insert("window".into(), pill.clone().upcast());
+                update_window_label(&lbl, hypr, mon_name, window_max_chars);
+                out.window_label = Some(lbl);
                 side.append(&pill);
             }
             "tray" => {
@@ -1400,9 +2107,9 @@ fn build_side(
                     .unwrap_or(true);
                 if show_tray && let Some(handle) = tray_handle {
                     let pill = make_pill(cfg, 2);
-                    populate_tray_pill(&pill, tray_snap, &cfg.tray, handle, cfg.height);
-                    *tray_box_slot = Some(pill.clone());
-                    pill_widgets.insert("tray".into(), pill.clone().upcast());
+                    let mut ctrl = TrayPillController::new(pill.clone(), tray_icon_cache.clone());
+                    ctrl.update(tray_snap, &cfg.tray, handle, cfg.height);
+                    out.tray_ctrl = Some(ctrl);
                     side.append(&pill);
                 }
             }
@@ -1411,9 +2118,7 @@ fn build_side(
                     continue;
                 };
                 let frame = frames.get(id);
-                if frame.is_some_and(LampFrame::is_hidden) {
-                    continue;
-                }
+                let is_hidden = frame.is_some_and(|f| f.is_hidden());
                 let pill = make_pill(cfg, 0);
                 let lw = build_lamp_widget(
                     state,
@@ -1428,44 +2133,47 @@ fn build_side(
                     anim,
                     Rc::clone(shared_art),
                 );
-                let w = lw.widget();
-                lamp_widgets.insert(id.to_owned(), lw);
-                pill_widgets.insert(id.to_owned(), pill.clone().upcast());
-                pill.append(&w);
+                pill.append(&lw.widget());
+                pill.set_visible(!is_hidden);
+                out.lamp_widgets.insert(id.to_owned(), lw);
+                out.standalone_pills.insert(id.to_owned(), pill.clone());
                 side.append(&pill);
             }
         }
     }
 
-    let editing = state.borrow().editing;
-    if editing {
-        let edit_pill = make_pill(cfg, 4);
-        let lbl = gtk::Label::new(Some("EDIT"));
-        lbl.add_css_class("gantry-edit-badge");
-        let save_b = gtk::Button::with_label("Save");
-        save_b.add_css_class("gantry-mod");
-        let done_b = gtk::Button::with_label("Done");
-        done_b.add_css_class("gantry-mod");
-        let st_save = Rc::clone(state);
-        save_b.connect_clicked(move |_| {
-            handle_edit_action(&st_save, EditAction::Save);
-        });
-        let st_done = Rc::clone(state);
-        done_b.connect_clicked(move |_| {
-            handle_edit_action(&st_done, EditAction::Done);
-        });
-        edit_pill.append(&lbl);
-        edit_pill.append(&save_b);
-        edit_pill.append(&done_b);
-        if entries == cfg.layout.right.as_slice() {
-            side.append(&edit_pill);
-        }
+    if is_right_side && editing {
+        let edit_pill = make_edit_pill(state, cfg);
+        out.edit_pill = Some(edit_pill.clone());
+        side.append(&edit_pill);
     }
 
     side
 }
 
-fn build_ws_overlays(frames: &HashMap<String, LampFrame>) -> WorkspaceOverlays {
+fn make_edit_pill(state: &Rc<RefCell<BarState>>, cfg: &Config) -> gtk::Box {
+    let edit_pill = make_pill(cfg, 4);
+    let lbl = gtk::Label::new(Some("EDIT"));
+    lbl.add_css_class("gantry-edit-badge");
+    let save_b = gtk::Button::with_label("Save");
+    save_b.add_css_class("gantry-mod");
+    let done_b = gtk::Button::with_label("Done");
+    done_b.add_css_class("gantry-mod");
+    let st_save = Rc::clone(state);
+    save_b.connect_clicked(move |_| {
+        handle_edit_action(&st_save, EditAction::Save);
+    });
+    let st_done = Rc::clone(state);
+    done_b.connect_clicked(move |_| {
+        handle_edit_action(&st_done, EditAction::Done);
+    });
+    edit_pill.append(&lbl);
+    edit_pill.append(&save_b);
+    edit_pill.append(&done_b);
+    edit_pill
+}
+
+fn build_ws_overlays(frames: &HashMap<String, Arc<LampFrame>>) -> WorkspaceOverlays {
     let muted_workspaces = frames
         .get("points")
         .map(|f| parse_muted_workspaces(&f.tooltip))
@@ -1504,16 +2212,20 @@ fn parse_lamp_style(s: &str) -> LampStyle {
     }
 }
 
-fn active_window_class_title(hypr: &WorkspaceSnapshot, mon_name: &str) -> Option<(String, String)> {
+fn active_window_class_title<'a>(
+    hypr: &'a WorkspaceSnapshot,
+    mon_name: &str,
+) -> Option<(&'a str, &'a str)> {
     let active_ws = hypr
         .monitors
         .iter()
         .find(|m| m.name == mon_name)
         .map(|m| m.active_workspace_id)?;
     if let Some(c) = hypr.clients.iter().find(|c| {
-        Some(&c.address) == hypr.active_window_address.as_ref() && c.workspace_id == active_ws
+        hypr.active_window_address.as_deref() == Some(c.address.as_str())
+            && c.workspace_id == active_ws
     }) {
-        return Some((c.class.clone(), c.title.clone()));
+        return Some((&c.class, &c.title));
     }
     let ws = hypr.workspaces.iter().find(|w| w.id == active_ws)?;
     if ws.last_window_title.is_empty() {
@@ -1523,24 +2235,32 @@ fn active_window_class_title(hypr: &WorkspaceSnapshot, mon_name: &str) -> Option
         .clients
         .iter()
         .find(|c| c.workspace_id == active_ws && c.title == ws.last_window_title)
-        .map(|c| c.class.clone())
-        .unwrap_or_default();
-    Some((cls, ws.last_window_title.clone()))
+        .map_or("", |c| c.class.as_str());
+    Some((cls, &ws.last_window_title))
 }
 
 fn toggle_edit(state: &Rc<RefCell<BarState>>) {
-    {
-        let mut st = state.borrow_mut();
-        st.editing = !st.editing;
-        for s in &st.surfaces {
-            if st.editing {
-                s.window.add_css_class("gantry-editing");
-            } else {
-                s.window.remove_css_class("gantry-editing");
+    let mut st = state.borrow_mut();
+    st.editing = !st.editing;
+    let editing = st.editing;
+    let cfg = st.cfg.clone();
+    for s in &mut st.surfaces {
+        if editing {
+            s.window.add_css_class("gantry-editing");
+            if s.edit_pill.is_none()
+                && let Some(side) = s.right_side.as_ref()
+            {
+                let ep = make_edit_pill(state, &cfg);
+                side.append(&ep);
+                s.edit_pill = Some(ep);
             }
+        } else {
+            s.window.remove_css_class("gantry-editing");
+        }
+        if let Some(ep) = &s.edit_pill {
+            ep.set_visible(editing);
         }
     }
-    rerender_all(state);
 }
 
 fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
@@ -1555,9 +2275,13 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
         }
         EditAction::ToggleQuiet(id) => {
             let mut st = state.borrow_mut();
-            let lcfg = st.lamps_cfg.get(&id).cloned().unwrap_or_default();
+            let lcfg = st
+                .lamps_cfg
+                .get(&id)
+                .map(|a| (**a).clone())
+                .unwrap_or_default();
             edit::toggle_quiet_park(&mut st.cfg, &lcfg, &id);
-            let next_lamps = effective_lamps(&st.cfg);
+            let next_lamps = wrap_lamps_cfg(effective_lamps_from(&st.cfg, &st.discovered));
             st.lamps_cfg = next_lamps;
             drop(st);
             rerender_all(state);
@@ -1569,36 +2293,67 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
                 .get(&id)
                 .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
             edit::toggle_show_value(&mut st.cfg, &id, current);
-            let next_lamps = effective_lamps(&st.cfg);
+            let next_lamps = wrap_lamps_cfg(effective_lamps_from(&st.cfg, &st.discovered));
             st.lamps_cfg = next_lamps;
-            drop(st);
-            rerender_all(state);
+            let show_value = st
+                .lamps_cfg
+                .get(&id)
+                .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+            let pal = st.palette_rgba;
+            let lamp_style = st.cfg.lamps.style;
+            let pos = st.cfg.position;
+            let height = st.cfg.height;
+            for s in &st.surfaces {
+                if let Some(lw) = s.lamp_widgets.get(&id) {
+                    lw.update(
+                        st.frames.get(&id),
+                        &pal,
+                        lamp_style,
+                        pos,
+                        height,
+                        show_value,
+                    );
+                }
+            }
         }
         EditAction::SetWsStyle(style) => {
-            {
-                let mut st = state.borrow_mut();
-                st.cfg.workspaces.style = style;
-                st.track_heat
-                    .store(style == WorkspaceStyle::Heat, Ordering::Relaxed);
+            let mut st = state.borrow_mut();
+            st.cfg.workspaces.style = style;
+            st.track_heat
+                .store(style == WorkspaceStyle::Heat, Ordering::Relaxed);
+            for s in &st.surfaces {
+                if let Some(ws) = &s.ws_view {
+                    ws.set_style(style, &st.hypr);
+                }
             }
-            rerender_all(state);
         }
         EditAction::SetLampStyle(style) => {
-            state.borrow_mut().cfg.lamps.style = style;
-            rerender_all(state);
+            let mut st = state.borrow_mut();
+            st.cfg.lamps.style = style;
+            let pal = st.palette_rgba;
+            let pos = st.cfg.position;
+            let height = st.cfg.height;
+            for s in &st.surfaces {
+                for (id, lw) in &s.lamp_widgets {
+                    let show_value = st
+                        .lamps_cfg
+                        .get(id)
+                        .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
+                    lw.update(st.frames.get(id), &pal, style, pos, height, show_value);
+                }
+            }
         }
         EditAction::SetTheme(name) => {
-            {
-                let mut st = state.borrow_mut();
-                if let Some(id) = bar_anchor::palette::ThemeId::parse(&name) {
-                    let _ = bar_anchor::palette::apply_suite(id, true);
-                    st.cfg.theme = "lamproom".into();
-                } else {
-                    st.cfg.theme = name;
-                }
-                refresh_palette(&mut st);
+            let mut st = state.borrow_mut();
+            if let Some(id) = bar_anchor::palette::ThemeId::parse(&name) {
+                let _ = bar_anchor::palette::apply_suite(id, true);
+                st.cfg.theme = "lamproom".into();
+            } else {
+                st.cfg.theme = name;
             }
-            rerender_all(state);
+            if refresh_palette(&mut st) {
+                apply_theme_in_place(&mut st);
+            }
         }
         EditAction::Save => {
             let cfg = state.borrow().cfg.clone();
@@ -1616,8 +2371,8 @@ fn handle_edit_action(state: &Rc<RefCell<BarState>>, action: EditAction) {
 fn build_lamp_widget(
     state: &Rc<RefCell<BarState>>,
     id: &str,
-    lcfg: &LampConfig,
-    frame: Option<&LampFrame>,
+    lcfg: &Arc<LampConfig>,
+    frame: Option<&Arc<LampFrame>>,
     cfg: &Config,
     palette: PaletteRgba,
     mon_name: &str,
@@ -1676,9 +2431,10 @@ fn build_lamp_widget(
             )
         }
     });
+    let id_rc: Rc<str> = Rc::from(id);
     let lw = LampWidget::new(
-        id.to_owned(),
-        lcfg.clone(),
+        Rc::clone(&id_rc),
+        Arc::clone(lcfg),
         frame.cloned(),
         palette,
         cfg.lamps.style,
@@ -1724,7 +2480,7 @@ fn build_lamp_widget(
                     btn,
                     &id_owned,
                     summary.as_ref(),
-                    live_frame.as_ref(),
+                    live_frame.as_deref(),
                     is_parked,
                     show_value,
                     Rc::new(move |act| handle_edit_action(&st_cb, act)),
@@ -1746,9 +2502,13 @@ fn build_lamp_widget(
         let right = lcfg.on_click_right.clone();
         let middle = lcfg.on_click_middle.clone();
         let anchor_fn = Rc::clone(&anchor_for);
+        let st_rm = Rc::clone(state);
         let gesture = gtk::GestureClick::new();
         gesture.set_button(0);
         gesture.connect_pressed(move |g, _, _, _| {
+            if st_rm.borrow().editing {
+                return;
+            }
             let cmd = match g.current_button() {
                 3 => right.as_deref(),
                 2 => middle.as_deref(),
@@ -1793,12 +2553,18 @@ fn build_lamp_widget(
 
 fn update_window_label(lbl: &gtk::Label, hypr: &WorkspaceSnapshot, mon_name: &str, max_chars: i32) {
     let text = active_window_class_title(hypr, mon_name)
-        .map(|(cls, title)| clamp_chars(&rewrite_window_title(&cls, &title), 52))
+        .map(|(cls, title)| {
+            let rw = rewrite_window_title_cow(cls, title);
+            clamp_chars(&rw, 52)
+        })
         .unwrap_or_default();
     if lbl.text().as_str() != text {
         lbl.set_text(&text);
     }
-    lbl.set_max_width_chars(max_chars.max(0));
+    let target_max = max_chars.max(0);
+    if lbl.max_width_chars() != target_max {
+        lbl.set_max_width_chars(target_max);
+    }
     if let Some(parent) = lbl.parent() {
         let vis = max_chars > 2 && !text.is_empty();
         if parent.is_visible() != vis {
@@ -1808,119 +2574,514 @@ fn update_window_label(lbl: &gtk::Label, hypr: &WorkspaceSnapshot, mon_name: &st
 }
 
 fn clamp_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_owned()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    if max > 0
+        && let Some((cut, _)) = s.char_indices().nth(max - 1)
+        && s[cut..].chars().nth(1).is_some()
+    {
+        let mut out = String::with_capacity(cut + '…'.len_utf8());
+        out.push_str(&s[..cut]);
         out.push('…');
-        out
+        return out;
     }
+    s.to_owned()
 }
 
-struct SocketCleanup(PathBuf);
-impl Drop for SocketCleanup {
+struct UnifiedIpcGuard {
+    stop: Arc<AtomicBool>,
+    wake_wr: RawFd,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _ctl_cleanup: SocketCleanup,
+    _lamps_cleanup: SocketCleanup,
+}
+
+impl Drop for UnifiedIpcGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        self.stop.store(true, Ordering::SeqCst);
+        let b = [1u8; 1];
+        // SAFETY: wake_wr stays valid until thread joins below.
+        unsafe {
+            let _ = libc::write(self.wake_wr, b.as_ptr().cast(), 1);
+        }
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        // SAFETY: thread has joined so wake_wr has no remaining users.
+        unsafe {
+            libc::close(self.wake_wr);
+        }
     }
 }
 
-fn start_ipc_server(tx: async_channel::Sender<Msg>) -> Option<SocketCleanup> {
-    let path = socket_path()?;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+struct PollClient {
+    id: u64,
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    write_buf: VecDeque<u8>,
+    is_lamps: bool,
+    is_sub: bool,
+    read_eof: bool,
+    pending_replies: u32,
+    discarding_line: bool,
+    deadline: Option<Instant>,
+    id_cache: HashMap<String, Arc<str>>,
+}
+
+fn set_nonblocking_fd(fd: RawFd) {
+    // SAFETY: standard POSIX fcntl call on owned fd.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL, 0);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
     }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).ok()?;
-    let cleanup = SocketCleanup(path);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_ok()
-                && let Ok(cmd) = serde_json::from_str::<IpcCommand>(line.trim())
-            {
-                if matches!(cmd, IpcCommand::SubscribeLamps) {
-                    let mut writer = reader.into_inner();
-                    let _ = writer.set_read_timeout(None);
-                    let _ = writer.set_write_timeout(Some(Duration::from_millis(500)));
-                    let Ok(ack) = serde_json::to_string(&Reply::Ok) else {
-                        continue;
-                    };
-                    if writer.write_all(ack.as_bytes()).is_err()
-                        || writer.write_all(b"\n").is_err()
-                        || writer.flush().is_err()
+}
+
+fn make_wake_pipe() -> Option<(RawFd, RawFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: fds is a valid 2-int array.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    if rc == 0 {
+        Some((fds[0], fds[1]))
+    } else {
+        None
+    }
+}
+
+fn start_unified_ipc_server(
+    tx: async_channel::Sender<Msg>,
+) -> Option<(UnifiedIpcGuard, Arc<Mutex<SubHub>>)> {
+    let ctl_path = socket_path()?;
+    let lamps_path = lamps_socket_path()?;
+    for p in [&ctl_path, &lamps_path] {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(p);
+    }
+    let ctl_listener = UnixListener::bind(&ctl_path).ok()?;
+    let lamps_listener = UnixListener::bind(&lamps_path).ok()?;
+    let _ = ctl_listener.set_nonblocking(true);
+    let _ = lamps_listener.set_nonblocking(true);
+    let (wake_rd, wake_wr) = make_wake_pipe()?;
+
+    let hub = Arc::new(Mutex::new(SubHub {
+        subscribers: HashMap::new(),
+        replies: VecDeque::new(),
+        wake_wr,
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let t_hub = Arc::clone(&hub);
+    let t_stop = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        let mut next_id = 1u64;
+        let mut clients: Vec<PollClient> = Vec::new();
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
+        let mut tmp = [0u8; 4096];
+        let ctl_fd = ctl_listener.as_raw_fd();
+        let lamps_fd = lamps_listener.as_raw_fd();
+
+        while !t_stop.load(Ordering::Acquire) {
+            // Pull queued IPC replies and subscriber lines (bounded by MAX_SUB_WRITE_BUF so
+            // SubHub's MAX_SUB_QUEUE drops slow subscribers instead of OOMing write_buf).
+            let dropped_subs: Vec<u64> = {
+                let mut h = t_hub.lock().unwrap_or_else(|e| e.into_inner());
+                while let Some((cid, bytes)) = h.replies.pop_front() {
+                    if let Some(c) = clients.iter_mut().find(|c| c.id == cid)
+                        && !c.is_sub
                     {
-                        continue;
+                        c.pending_replies = c.pending_replies.saturating_sub(1);
+                        c.write_buf.extend(bytes);
                     }
-                    let (sub_tx, sub_rx) = std::sync::mpsc::sync_channel::<Arc<str>>(256);
-                    if tx.send_blocking(Msg::SubscribeLamps(sub_tx)).is_ok() {
-                        std::thread::spawn(move || {
-                            while let Ok(payload) = sub_rx.recv() {
-                                if writer.write_all(payload.as_bytes()).is_err() {
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                    continue;
                 }
-                let (rtx, rrx) = std::sync::mpsc::channel();
-                let _ = tx.send_blocking(Msg::Ipc(cmd, rtx));
-                let reply = rrx
-                    .recv_timeout(Duration::from_secs(2))
-                    .unwrap_or_else(|_| Reply::Error {
-                        message: "timeout".into(),
-                    });
-                let mut writer = reader.into_inner();
-                if let Ok(json) = serde_json::to_string(&reply) {
-                    let _ = writeln!(writer, "{json}");
-                    let _ = writer.flush();
+                let mut dropped = Vec::new();
+                for c in &mut clients {
+                    if c.is_sub {
+                        if let Some(q) = h.subscribers.get_mut(&c.id) {
+                            while c.write_buf.len() < MAX_SUB_WRITE_BUF
+                                && let Some(line) = q.pop_front()
+                            {
+                                c.write_buf.extend(line.as_bytes());
+                            }
+                        } else {
+                            dropped.push(c.id);
+                        }
+                    }
+                }
+                dropped
+            };
+            // Drop evicted subscribers immediately before entering poll(..., -1).
+            if !dropped_subs.is_empty() {
+                clients.retain(|c| !dropped_subs.contains(&c.id));
+            }
+
+            fds.clear();
+            fds.push(libc::pollfd {
+                fd: wake_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.push(libc::pollfd {
+                fd: ctl_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            fds.push(libc::pollfd {
+                fd: lamps_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            let mut min_wait_ms: i32 = -1;
+            let now = Instant::now();
+            for c in &clients {
+                let mut ev = if c.read_eof { 0 } else { libc::POLLIN };
+                if !c.write_buf.is_empty() {
+                    ev |= libc::POLLOUT;
+                }
+                fds.push(libc::pollfd {
+                    fd: c.stream.as_raw_fd(),
+                    events: ev,
+                    revents: 0,
+                });
+                if let Some(dl) = c.deadline {
+                    let rem = dl.saturating_duration_since(now).as_millis() as i32;
+                    min_wait_ms = if min_wait_ms < 0 {
+                        rem.max(1)
+                    } else {
+                        min_wait_ms.min(rem.max(1))
+                    };
                 }
             }
-        }
-    });
-    Some(cleanup)
-}
 
-fn start_lamps_socket_server(tx: async_channel::Sender<Msg>) -> Option<SocketCleanup> {
-    let path = lamps_socket_path()?;
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).ok()?;
-    let cleanup = SocketCleanup(path);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let tx_client = tx.clone();
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stream);
-                for line in reader.lines().map_while(std::result::Result::ok) {
-                    if let Some((id, frame)) = parse_push_line(&line) {
-                        let (rtx, _) = std::sync::mpsc::channel();
-                        if tx_client
-                            .send_blocking(Msg::Ipc(
-                                IpcCommand::LampPush {
-                                    id,
-                                    frame: Box::new(frame),
-                                },
-                                rtx,
-                            ))
-                            .is_err()
-                        {
+            // SAFETY: fds slice contains valid open fds for the duration of poll().
+            let rc =
+                unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, min_wait_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if t_stop.load(Ordering::Acquire) {
+                break;
+            }
+
+            if fds[0].revents & libc::POLLIN != 0 {
+                let mut drain = [0u8; 64];
+                loop {
+                    // SAFETY: non-blocking pipe read into valid buffer.
+                    let n = unsafe { libc::read(wake_rd, drain.as_mut_ptr().cast(), drain.len()) };
+                    if n <= 0 {
+                        break;
+                    }
+                }
+            }
+
+            // Accept gantry.sock control clients (capped separately from subscribers).
+            if fds[1].revents & libc::POLLIN != 0 {
+                loop {
+                    match ctl_listener.accept() {
+                        Ok((stream, _)) => {
+                            let ctl_count =
+                                clients.iter().filter(|c| !c.is_lamps && !c.is_sub).count();
+                            if ctl_count >= MAX_CTL_CLIENTS {
+                                drop(stream);
+                                continue;
+                            }
+                            set_nonblocking_fd(stream.as_raw_fd());
+                            let id = next_id;
+                            next_id += 1;
+                            clients.push(PollClient {
+                                id,
+                                stream,
+                                read_buf: Vec::with_capacity(256),
+                                write_buf: VecDeque::new(),
+                                is_lamps: false,
+                                is_sub: false,
+                                read_eof: false,
+                                pending_replies: 0,
+                                discarding_line: false,
+                                deadline: Some(Instant::now() + Duration::from_secs(2)),
+                                id_cache: HashMap::new(),
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(10));
                             break;
                         }
                     }
                 }
-            });
+            }
+
+            // Accept lamps.sock push clients (capped, no idle timeout).
+            if fds[2].revents & libc::POLLIN != 0 {
+                loop {
+                    match lamps_listener.accept() {
+                        Ok((stream, _)) => {
+                            let lamps_count = clients.iter().filter(|c| c.is_lamps).count();
+                            if lamps_count >= MAX_LAMPS_CLIENTS {
+                                drop(stream);
+                                continue;
+                            }
+                            set_nonblocking_fd(stream.as_raw_fd());
+                            let id = next_id;
+                            next_id += 1;
+                            clients.push(PollClient {
+                                id,
+                                stream,
+                                read_buf: Vec::with_capacity(512),
+                                write_buf: VecDeque::new(),
+                                is_lamps: true,
+                                is_sub: false,
+                                read_eof: false,
+                                pending_replies: 0,
+                                discarding_line: false,
+                                deadline: None,
+                                id_cache: HashMap::new(),
+                            });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            let mut drop_indices: Vec<usize> = Vec::new();
+            let mut sub_count = clients.iter().filter(|c| c.is_sub).count();
+            let num_poll_clients = fds.len() - 3;
+            for i in 0..num_poll_clients {
+                let rev = fds[3 + i].revents;
+                let c = &mut clients[i];
+                let mut dead = rev & libc::POLLNVAL != 0;
+
+                let process_line = |c: &mut PollClient, sub_count: &mut usize, dead: &mut bool| {
+                    if let Ok(line) = std::str::from_utf8(&c.read_buf) {
+                        let trimmed = line.trim();
+                        if !trimmed.is_empty() {
+                            if c.is_lamps {
+                                // No per-connection dedup: central apply_frame_highlight handles equality.
+                                if let Some((lamp_id, frame)) = parse_push_line(trimmed) {
+                                    let id_arc = match c.id_cache.get(&lamp_id) {
+                                        Some(a) => Arc::clone(a),
+                                        None => {
+                                            let a: Arc<str> = Arc::from(lamp_id.as_str());
+                                            if c.id_cache.len() < 128 {
+                                                c.id_cache.insert(lamp_id, Arc::clone(&a));
+                                            }
+                                            a
+                                        }
+                                    };
+                                    if tx
+                                        .send_blocking(Msg::LampPush {
+                                            id: id_arc,
+                                            frame: Arc::new(frame),
+                                        })
+                                        .is_err()
+                                    {
+                                        *dead = true;
+                                    }
+                                }
+                            } else {
+                                match serde_json::from_str::<IpcCommand>(trimmed) {
+                                    Ok(IpcCommand::SubscribeLamps) => {
+                                        if c.pending_replies > 0 || *sub_count >= MAX_SUB_CLIENTS {
+                                            *dead = true;
+                                            return;
+                                        }
+                                        *sub_count += 1;
+                                        c.is_sub = true;
+                                        c.deadline = None;
+                                        if let Ok(mut ack) = serde_json::to_vec(&Reply::Ok) {
+                                            ack.push(b'\n');
+                                            c.write_buf.extend(ack);
+                                        }
+                                        t_hub
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .subscribers
+                                            .insert(c.id, VecDeque::new());
+                                        let _ = tx.send_blocking(Msg::SubscribeLamps(c.id));
+                                    }
+                                    Ok(cmd) => {
+                                        c.pending_replies = c.pending_replies.saturating_add(1);
+                                        c.deadline = Some(Instant::now() + Duration::from_secs(4));
+                                        let _ = tx.send_blocking(Msg::Ipc(cmd, c.id));
+                                    }
+                                    Err(_) => {
+                                        *dead = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if !c.is_lamps {
+                        *dead = true;
+                    }
+                };
+
+                if !dead && !c.read_eof && (rev & libc::POLLIN != 0) {
+                    loop {
+                        match c.stream.read(&mut tmp) {
+                            Ok(0) => {
+                                if !c.is_sub && !c.discarding_line && !c.read_buf.is_empty() {
+                                    process_line(c, &mut sub_count, &mut dead);
+                                    c.read_buf.clear();
+                                }
+                                if dead || c.is_lamps {
+                                    dead = true;
+                                } else if c.is_sub
+                                    || c.pending_replies > 0
+                                    || !c.write_buf.is_empty()
+                                {
+                                    // Preserve half-closed control clients and subscribers while reply/stream writes.
+                                    c.read_eof = true;
+                                } else {
+                                    dead = true;
+                                }
+                                break;
+                            }
+                            Ok(n) => {
+                                let slice = &tmp[..n];
+                                if c.is_sub {
+                                    // Subscribers don't send commands; break after one read so a
+                                    // noisy subscriber cannot pin the IPC thread.
+                                    break;
+                                }
+                                let mut start = 0usize;
+                                while start < slice.len() {
+                                    if let Some(rel) =
+                                        slice[start..].iter().position(|&b| b == b'\n')
+                                    {
+                                        let seg = &slice[start..start + rel];
+                                        start += rel + 1;
+                                        if c.discarding_line {
+                                            c.discarding_line = false;
+                                            c.read_buf.clear();
+                                            continue;
+                                        }
+                                        if c.read_buf.len() + seg.len() <= MAX_IPC_LINE_BYTES {
+                                            c.read_buf.extend_from_slice(seg);
+                                            process_line(c, &mut sub_count, &mut dead);
+                                        } else if !c.is_lamps {
+                                            dead = true;
+                                        }
+                                        c.read_buf.clear();
+                                        if dead || c.is_sub {
+                                            break;
+                                        }
+                                    } else {
+                                        let seg = &slice[start..];
+                                        if !c.discarding_line {
+                                            if c.read_buf.len() + seg.len() > MAX_IPC_LINE_BYTES {
+                                                c.read_buf.clear();
+                                                c.discarding_line = true;
+                                                if !c.is_lamps {
+                                                    dead = true;
+                                                    break;
+                                                }
+                                            } else {
+                                                c.read_buf.extend_from_slice(seg);
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if dead || c.is_sub {
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                dead = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // POLLHUP/POLLERR after draining POLLIN so buffered bytes from a peer that
+                // wrote and closed immediately (or has an unread reply) are still processed.
+                // Dropping immediately prevents 100% CPU poll() spins on closed ctl clients with pending replies.
+                if rev & (libc::POLLHUP | libc::POLLERR) != 0 {
+                    dead = true;
+                }
+                if !dead && !c.write_buf.is_empty() {
+                    loop {
+                        let (a, b) = c.write_buf.as_slices();
+                        let first = if !a.is_empty() { a } else { b };
+                        if first.is_empty() {
+                            break;
+                        }
+                        match c.stream.write(first) {
+                            Ok(0) => {
+                                dead = true;
+                                break;
+                            }
+                            Ok(wrote) => {
+                                c.write_buf.drain(..wrote);
+                                break;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => {
+                                dead = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !dead
+                    && c.read_eof
+                    && !c.is_lamps
+                    && !c.is_sub
+                    && c.pending_replies == 0
+                    && c.write_buf.is_empty()
+                {
+                    dead = true;
+                }
+                if !dead && !c.is_lamps && !c.is_sub && c.deadline.is_some_and(|dl| now >= dl) {
+                    dead = true;
+                }
+                if dead {
+                    drop_indices.push(i);
+                }
+            }
+
+            if !drop_indices.is_empty() {
+                let mut h = t_hub.lock().unwrap_or_else(|e| e.into_inner());
+                for idx in drop_indices.into_iter().rev() {
+                    let c = clients.swap_remove(idx);
+                    if c.is_sub {
+                        h.subscribers.remove(&c.id);
+                    }
+                }
+            }
+        }
+        // SAFETY: thread owns wake_rd exclusively.
+        unsafe {
+            libc::close(wake_rd);
         }
     });
-    Some(cleanup)
+
+    Some((
+        UnifiedIpcGuard {
+            stop,
+            wake_wr,
+            thread: Some(thread),
+            _ctl_cleanup: SocketCleanup(ctl_path),
+            _lamps_cleanup: SocketCleanup(lamps_path),
+        },
+        hub,
+    ))
 }
 
 fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
-    let (app, cfg, palette_rgba, lamps_cfg, frames, hypr, shared_art) = {
+    let (app, cfg, palette_rgba, lamps_cfg, frames, hypr, shared_art, tray_icon_cache) = {
         let st = state.borrow();
         (
             st.app.clone(),
@@ -1930,6 +3091,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
             st.frames.clone(),
             st.hypr.clone(),
             Rc::clone(&st.shared_art),
+            st.tray_icon_cache.clone(),
         )
     };
 
@@ -1962,12 +3124,19 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
 
     let mon_size = (1440.0, 720.0);
     let shoot_anim = AnimClock::new();
-    let mut shoot_widgets = HashMap::new();
-    let mut shoot_lamps = HashMap::new();
-    let mut shoot_quiet = Vec::new();
-    let mut shoot_ws = None;
-    let mut shoot_wl = None;
-    let mut shoot_tray_box = None;
+    let shoot_chev = Rc::new(Cell::new(palette_rgba.dim));
+    let budgets = compute_flex_char_budgets(&cfg, mon_size.0);
+    let mut out = BuildOutputs {
+        lamp_widgets: HashMap::new(),
+        groups: HashMap::new(),
+        lamp_group: HashMap::new(),
+        standalone_pills: HashMap::new(),
+        quiet_controls: Vec::new(),
+        ws_view: None,
+        window_label: None,
+        tray_ctrl: None,
+        edit_pill: None,
+    };
     let shoot_tray = TraySnapshot {
         items: vec![],
         steam_running: true,
@@ -1982,19 +3151,19 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &hypr,
         &shoot_tray,
         Some(&shoot_tray_handle),
+        &tray_icon_cache,
         &shared_art,
+        false,
+        false,
         false,
         &cfg.layout.left,
         "DP-3",
         mon_size,
+        budgets[0],
         &window,
         &shoot_anim,
-        &mut shoot_widgets,
-        &mut shoot_lamps,
-        &mut shoot_quiet,
-        &mut shoot_ws,
-        &mut shoot_wl,
-        &mut shoot_tray_box,
+        &shoot_chev,
+        &mut out,
     );
     let center = if cfg.layout.center.is_empty() {
         None
@@ -2008,19 +3177,19 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
             &hypr,
             &shoot_tray,
             Some(&shoot_tray_handle),
+            &tray_icon_cache,
             &shared_art,
+            false,
+            false,
             false,
             &cfg.layout.center,
             "DP-3",
             mon_size,
+            budgets[0],
             &window,
             &shoot_anim,
-            &mut shoot_widgets,
-            &mut shoot_lamps,
-            &mut shoot_quiet,
-            &mut shoot_ws,
-            &mut shoot_wl,
-            &mut shoot_tray_box,
+            &shoot_chev,
+            &mut out,
         ))
     };
     let end = build_side(
@@ -2032,72 +3201,130 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
         &hypr,
         &shoot_tray,
         Some(&shoot_tray_handle),
+        &tray_icon_cache,
         &shared_art,
         false,
+        false,
+        true,
         &cfg.layout.right,
         "DP-3",
         mon_size,
+        budgets[0],
         &window,
         &shoot_anim,
-        &mut shoot_widgets,
-        &mut shoot_lamps,
-        &mut shoot_quiet,
-        &mut shoot_ws,
-        &mut shoot_wl,
-        &mut shoot_tray_box,
+        &shoot_chev,
+        &mut out,
     );
     populate_root_box(&root, &start, center.as_ref(), &end, cfg.position);
-    apply_overflow_budgets(&cfg, mon_size.0, &shoot_lamps, shoot_wl.as_ref());
+    apply_budgets_to_widgets(&out.lamp_widgets, out.window_label.as_ref(), budgets);
     seed_settled_highlights(&shoot_anim, &frames);
     backdrop.append(&root);
     window.set_child(Some(&backdrop));
     window.present();
 
     let max_h = cfg.height;
-    let app_quit = app.clone();
-    let root_chk = root.clone();
-    let start_chk = start.clone();
-    let end_chk = end.clone();
-    glib::timeout_add_local_once(Duration::from_millis(300), move || {
-        let rw = root_chk.width();
-        let rh = root_chk.height();
-        if rh > max_h || rw > 1440 {
-            eprintln!(
-                "gantry-bar --shoot geometry assertion failed: root={rw}x{rh} (expected <=1440 x <={max_h})"
-            );
-            std::process::exit(1);
-        }
-        if start_chk.compute_expand(gtk::Orientation::Horizontal)
-            || end_chk.compute_expand(gtk::Orientation::Horizontal)
-        {
-            eprintln!(
-                "gantry-bar --shoot expand assertion failed: start_hexp={} end_hexp={}",
-                start_chk.compute_expand(gtk::Orientation::Horizontal),
-                end_chk.compute_expand(gtk::Orientation::Horizontal)
-            );
-            std::process::exit(1);
-        }
-        for (id, lw) in &shoot_lamps {
-            let w = lw.widget();
-            let hexp = w.compute_expand(gtk::Orientation::Horizontal);
-            let vexp = w.compute_expand(gtk::Orientation::Vertical);
-            if hexp || vexp {
+    let captured = Rc::new(Cell::new(false));
+    let lamps_rc = Rc::new(RefCell::new(out.lamp_widgets));
+    let do_capture = {
+        let captured = Rc::clone(&captured);
+        let app_quit = app.clone();
+        let root_chk = root.clone();
+        let start_chk = start.clone();
+        let end_chk = end.clone();
+        let backdrop_cap = backdrop.clone();
+        let root_cap = root.clone();
+        let win_cap = window.clone();
+        let out_p = out_path;
+        let lamps_rc = Rc::clone(&lamps_rc);
+        Rc::new(move || {
+            if captured.replace(true) {
+                return;
+            }
+            let rw = root_chk.width();
+            let rh = root_chk.height();
+            if rh > max_h || rw > 1440 {
                 eprintln!(
-                    "gantry-bar --shoot lamp expand assertion failed: {id} hexp={hexp} vexp={vexp}"
+                    "gantry-bar --shoot geometry assertion failed: root={rw}x{rh} (expected <=1440 x <={max_h})"
                 );
                 std::process::exit(1);
             }
+            if start_chk.compute_expand(gtk::Orientation::Horizontal)
+                || end_chk.compute_expand(gtk::Orientation::Horizontal)
+            {
+                eprintln!(
+                    "gantry-bar --shoot expand assertion failed: start_hexp={} end_hexp={}",
+                    start_chk.compute_expand(gtk::Orientation::Horizontal),
+                    end_chk.compute_expand(gtk::Orientation::Horizontal)
+                );
+                std::process::exit(1);
+            }
+            for (id, lw) in lamps_rc.borrow().iter() {
+                let w = lw.widget();
+                let hexp = w.compute_expand(gtk::Orientation::Horizontal);
+                let vexp = w.compute_expand(gtk::Orientation::Vertical);
+                if hexp || vexp {
+                    eprintln!(
+                        "gantry-bar --shoot lamp expand assertion failed: {id} hexp={hexp} vexp={vexp}"
+                    );
+                    std::process::exit(1);
+                }
+            }
+            let res = if root_cap.width() <= 0 || root_cap.height() <= 0 {
+                Err(anyhow::anyhow!("shoot timed out before layout completed"))
+            } else {
+                save_widget_png(&backdrop_cap, &win_cap, &out_p)
+            };
+            for lw in lamps_rc.borrow().values() {
+                lw.dispose();
+            }
+            if let Err(e) = res {
+                eprintln!("gantry-bar --shoot failed: {e}");
+                std::process::exit(1);
+            }
+            win_cap.close();
+            app_quit.quit();
+        })
+    };
+
+    // Capture right after layout + 2 frame-clock ticks (300 ms fallback).
+    let tick_count = Rc::new(Cell::new(0u8));
+    let cap_tick = Rc::clone(&do_capture);
+    let root_tick = root.clone();
+    let win_tick = window.clone();
+    window.add_tick_callback(move |_, _| {
+        if root_tick.width() > 0 && root_tick.height() > 0 && win_tick.renderer().is_some() {
+            let n = tick_count.get().saturating_add(1);
+            tick_count.set(n);
+            if n >= 2 {
+                let cap = Rc::clone(&cap_tick);
+                glib::idle_add_local_once(move || cap());
+                return glib::ControlFlow::Break;
+            }
         }
-        let res = save_widget_png(&backdrop, &window, &out_path);
-        for lw in shoot_lamps.values() {
-            lw.dispose();
-        }
-        if let Err(e) = res {
-            eprintln!("gantry-bar --shoot failed: {e}");
-            std::process::exit(1);
-        }
-        window.close();
-        app_quit.quit();
+        glib::ControlFlow::Continue
+    });
+
+    if std::env::var_os("GDK_BACKEND").as_deref() == Some(std::ffi::OsStr::new("broadway")) {
+        let bw_ready = Rc::new(Cell::new(0u8));
+        let cap_bw = Rc::clone(&do_capture);
+        let root_bw = root.clone();
+        let win_bw = window.clone();
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            if root_bw.width() > 0 && root_bw.height() > 0 && win_bw.renderer().is_some() {
+                let n = bw_ready.get().saturating_add(1);
+                bw_ready.set(n);
+                if n >= 2 {
+                    cap_bw();
+                    return glib::ControlFlow::Break;
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let cap_fb = do_capture;
+    glib::timeout_add_local_once(Duration::from_millis(300), move || {
+        cap_fb();
     });
 }
 
@@ -2138,88 +3365,68 @@ fn shrink_priority(cfg: &Config, key: &str, fallback: u32) -> u32 {
         .map_or(fallback, |idx| (idx as u32 + 1) * 10)
 }
 
-fn compute_flex_char_budgets(
-    cfg: &Config,
-    mon_w: f64,
-    fixed_estimate_px: f64,
-) -> HashMap<&'static str, i32> {
+/// Returns `[window_chars, tannoy_chars, timetable_chars]` with zero heap allocations.
+fn compute_flex_char_budgets(cfg: &Config, mon_w: f64) -> [i32; 3] {
+    let fixed_estimate_px = if mon_w >= 2000.0 { 1120.0 } else { 940.0 };
+    compute_flex_char_budgets_with(cfg, mon_w, fixed_estimate_px)
+}
+
+fn compute_flex_char_budgets_with(cfg: &Config, mon_w: f64, fixed_estimate_px: f64) -> [i32; 3] {
     let available = (mon_w - (cfg.margins[1] + cfg.margins[3]) as f64).max(200.0);
     let flex_budget = (available - fixed_estimate_px).max(160.0);
-    let slots = vec![
-        OverflowSlot {
-            id: "window".into(),
+    let slots = [
+        FlexSlot {
             min_w: 0.0,
             pref_w: 440.0,
             priority: shrink_priority(cfg, "window", 10),
         },
-        OverflowSlot {
-            id: "tannoy".into(),
+        FlexSlot {
             min_w: 110.0,
             pref_w: 360.0,
             priority: shrink_priority(cfg, "tannoy", 20),
         },
-        OverflowSlot {
-            id: "timetable".into(),
+        FlexSlot {
             min_w: 165.0,
             pref_w: 320.0,
             priority: shrink_priority(cfg, "timetable", 30),
         },
     ];
-    let widths = solve_widths(flex_budget, &slots);
+    let widths = solve_widths_array(flex_budget, &slots);
     let char_px = (cfg.font_size.max(9) as f64 * 0.62).max(6.0);
-    let mut out = HashMap::new();
-    for (slot, w) in slots.into_iter().zip(widths) {
-        let chars = (w / char_px).floor() as i32;
-        match slot.id.as_str() {
-            "window" => {
-                out.insert("window", chars.clamp(0, 52));
-            }
-            "tannoy" => {
-                out.insert("tannoy", chars.clamp(12, 42));
-            }
-            "timetable" => {
-                out.insert("timetable", chars.clamp(18, 44));
-            }
-            _ => {}
-        }
-    }
-    out
+    [
+        ((widths[0] / char_px).floor() as i32).clamp(0, 52),
+        ((widths[1] / char_px).floor() as i32).clamp(12, 42),
+        ((widths[2] / char_px).floor() as i32).clamp(18, 44),
+    ]
 }
 
-fn window_char_budget(cfg: &Config, mon_w: f64) -> i32 {
-    let fixed_estimate_px = if mon_w >= 2000.0 { 1120.0 } else { 940.0 };
-    compute_flex_char_budgets(cfg, mon_w, fixed_estimate_px)
-        .get("window")
-        .copied()
-        .unwrap_or(48)
-}
-
-fn apply_overflow_budgets(
-    cfg: &Config,
-    mon_w: f64,
+fn apply_budgets_to_widgets(
     lamp_widgets: &HashMap<String, LampWidget>,
     window_label: Option<&gtk::Label>,
+    budgets: [i32; 3],
 ) {
-    // Conservative fixed-module footprint (launcher + workspaces + groups + tray + spacing).
-    let fixed_estimate_px = if mon_w >= 2000.0 { 1120.0 } else { 940.0 };
-    let budgets = compute_flex_char_budgets(cfg, mon_w, fixed_estimate_px);
     if let Some(lbl) = window_label {
-        let chars = budgets.get("window").copied().unwrap_or(48);
+        let chars = budgets[0];
         lbl.set_max_width_chars(chars.max(0));
         if let Some(parent) = lbl.parent() {
             parent.set_visible(chars > 2 && !lbl.text().is_empty());
         }
     }
     if let Some(lw) = lamp_widgets.get("tannoy") {
-        lw.set_overflow_max_chars(budgets.get("tannoy").copied());
+        lw.set_overflow_max_chars(Some(budgets[1]));
     }
     if let Some(lw) = lamp_widgets.get("timetable") {
-        lw.set_overflow_max_chars(budgets.get("timetable").copied());
+        lw.set_overflow_max_chars(Some(budgets[2]));
     }
 }
 
 fn write_demo_art() -> Option<PathBuf> {
-    let path = std::env::temp_dir().join("gantry-demo-art.png");
+    let base = std::env::var_os("GANTRY_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&base);
+    let path = base.join("gantry-demo-art.png");
     let (w, h) = (160i32, 90i32);
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
@@ -2245,12 +3452,14 @@ fn write_demo_art() -> Option<PathBuf> {
     Some(path)
 }
 
-fn demo_frames() -> HashMap<String, LampFrame> {
-    let mk = |text: &str, class: &str, tooltip: &str| LampFrame {
-        text: text.into(),
-        class: ClassField::One(class.into()),
-        tooltip: tooltip.into(),
-        ..Default::default()
+fn demo_frames() -> HashMap<String, Arc<LampFrame>> {
+    let mk = |text: &str, class: &str, tooltip: &str| {
+        Arc::new(LampFrame {
+            text: text.into(),
+            class: ClassField::One(class.into()),
+            tooltip: tooltip.into(),
+            ..Default::default()
+        })
     };
     let tannoy_text = match write_demo_art() {
         Some(p) => format!("\0icon\x1f{}\nMarlow Fen - Paper Lanterns", p.display()),
@@ -2259,50 +3468,50 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     let mut m = HashMap::new();
     m.insert(
         "tannoy".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: tannoy_text,
             class: ClassField::One("playing progress-66".into()),
             tooltip: "Spotify".into(),
             progress: Some(0.66),
             ..Default::default()
-        },
+        }),
     );
     m.insert(
         "roundhouse".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "●".into(),
             class: ClassField::One("calm".into()),
             tooltip: "FROSTYARCH calm · 54/95 C".into(),
             rings: vec![0.28, 0.44, 0.36],
             ..Default::default()
-        },
+        }),
     );
     m.insert(
         "switchyard".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "◆".into(),
             class: ClassField::One("building".into()),
             tooltip: "dxt: skill-clips (rime)".into(),
             aspect: Some("amber".into()),
             steps: vec![0.9, 0.65, 0.4],
             ..Default::default()
-        },
+        }),
     );
     m.insert("waybill".into(), mk("▤ 1", "needs-you", "1 open decision"));
     m.insert(
         "broker".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "◈".into(),
             class: ClassField::One("held".into()),
             tooltip: "2 active grants".into(),
             grants: vec![0.72],
             ..Default::default()
-        },
+        }),
     );
     m.insert("tablet".into(), mk("◇", "held", "VPN probe ok"));
     m.insert(
         "logbook".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "◉ 00:14:22".into(),
             class: ClassField::One("recording meeting".into()),
             tooltip: "Recording Athena Cutover Sync · 2 marks".into(),
@@ -2337,11 +3546,11 @@ fn demo_frames() -> HashMap<String, LampFrame> {
                 },
             ],
             ..Default::default()
-        },
+        }),
     );
     m.insert(
         "tender".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "✦".into(),
             class: ClassField::One("api-active".into()),
             tooltip: "$14/$100 Prepay".into(),
@@ -2368,28 +3577,28 @@ fn demo_frames() -> HashMap<String, LampFrame> {
                 },
             ],
             ..Default::default()
-        },
+        }),
     );
     m.insert(
         "points".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "◁ Desk 50%".into(),
             class: ClassField::One("frost".into()),
             tooltip: "Desk speakers 50%\nMuted workspaces: 10".into(),
             vol: Some(0.50),
             ..Default::default()
-        },
+        }),
     );
     m.insert(
         "coupler".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "▫ 85%".into(),
             class: ClassField::One("quiet".into()),
             tooltip: "MX Master 3S 85%\nKey lights on".into(),
             bat: Some(0.85),
             kelvin: Some(4200),
             ..Default::default()
-        },
+        }),
     );
     m.insert("telegraph".into(), mk("◔ 2", "frost", "2 unread"));
     m.insert("lineside".into(), mk("▣ 3", "quiet", "3 shots today"));
@@ -2398,18 +3607,18 @@ fn demo_frames() -> HashMap<String, LampFrame> {
     m.insert("concourse".into(), mk("▤", "recording", "clipboard active"));
     m.insert(
         "timetable".into(),
-        LampFrame {
+        Arc::new(LampFrame {
             text: "<span color='#B48EAD'>19:16</span>  Standup 7m".into(),
             class: ClassField::One("soon".into()),
             tooltip: "Next meeting in 7m".into(),
-            strip: Some(DayStrip {
+            strip: Some(Box::new(DayStrip {
                 now: 0.56,
                 events: vec![[0.12, 0.22], [0.34, 0.44], [0.78, 0.86]],
                 next: Some([0.60, 0.72]),
                 focus: None,
-            }),
+            })),
             ..Default::default()
-        },
+        }),
     );
     m
 }
@@ -2599,20 +3808,19 @@ mod tests {
     #[test]
     fn overflow_budgets_shrink_window_first_and_fit_monitor() {
         let cfg = Config::default();
-        let wide = compute_flex_char_budgets(&cfg, 2560.0, 1120.0);
-        assert_eq!(wide["window"], 47);
-        assert_eq!(wide["tannoy"], 38);
-        assert_eq!(wide["timetable"], 34);
+        let wide = compute_flex_char_budgets_with(&cfg, 2560.0, 1120.0);
+        assert_eq!(wide[0], 47);
+        assert_eq!(wide[1], 38);
+        assert_eq!(wide[2], 34);
 
-        let narrow = compute_flex_char_budgets(&cfg, 1366.0, 940.0);
-        assert_eq!(narrow["window"], 0);
-        assert!(narrow["tannoy"] < wide["tannoy"]);
-        assert!(narrow["timetable"] >= 18);
+        let narrow = compute_flex_char_budgets_with(&cfg, 1366.0, 940.0);
+        assert_eq!(narrow[0], 0);
+        assert!(narrow[1] < wide[1]);
+        assert!(narrow[2] >= 18);
 
         let char_px = cfg.font_size as f64 * 0.62;
-        let used_narrow = 940.0
-            + (narrow["window"] as f64 + narrow["tannoy"] as f64 + narrow["timetable"] as f64)
-                * char_px;
+        let used_narrow =
+            940.0 + (narrow[0] as f64 + narrow[1] as f64 + narrow[2] as f64) * char_px;
         let avail_narrow = 1366.0 - (cfg.margins[1] + cfg.margins[3]) as f64;
         assert!(used_narrow <= avail_narrow + 1.0);
     }
