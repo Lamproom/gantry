@@ -582,6 +582,23 @@ impl LampFrame {
                 }
                 best_tone.unwrap_or_else(|| self.tone())
             }
+            "freight" => {
+                let mut best_rank = 4u8;
+                let mut best_tone = None;
+                for c in self.class.iter() {
+                    let (rank, tone) = match c {
+                        "conflict" | "stop" | "error" | "blocked" => return LampTone::Red,
+                        "transfer" | "busy" => (1, LampTone::Frost),
+                        "quiet" | "idle" | "mounted" => (2, LampTone::Dim),
+                        _ => continue,
+                    };
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_tone = Some(tone);
+                    }
+                }
+                best_tone.unwrap_or_else(|| self.tone())
+            }
             _ => self.tone(),
         }
     }
@@ -969,5 +986,20 @@ mod tests {
         assert_eq!(with("locked").tone_for("coupler-drives"), LampTone::Yellow);
         assert_eq!(with("blocked").tone_for("coupler-drives"), LampTone::Red);
         assert_eq!(with("error").tone_for("coupler-drives"), LampTone::Red);
+    }
+
+    #[test]
+    fn freight_lamp_tones() {
+        let with = |cls: &str| LampFrame {
+            text: "".into(),
+            class: ClassField::One(cls.into()),
+            tooltip: "Freight".into(),
+            ..Default::default()
+        };
+        assert_eq!(with("idle").tone_for("freight"), LampTone::Dim);
+        assert_eq!(with("mounted").tone_for("freight"), LampTone::Dim);
+        assert_eq!(with("transfer").tone_for("freight"), LampTone::Frost);
+        assert_eq!(with("conflict").tone_for("freight"), LampTone::Red);
+        assert_eq!(with("stop").tone_for("freight"), LampTone::Red);
     }
 }

@@ -160,6 +160,9 @@ struct CachedLampVisual {
     coupler_lights_on: bool,
     drives_aspect: DrivesAspect,
     depot_light: bool,
+    freight_pct: Option<u8>,
+    freight_mounted: bool,
+    freight_conflict: bool,
     strip: Option<Box<DayStrip>>,
 }
 
@@ -190,6 +193,9 @@ impl Default for CachedLampVisual {
             coupler_lights_on: false,
             drives_aspect: DrivesAspect::Quiet,
             depot_light: false,
+            freight_pct: None,
+            freight_mounted: false,
+            freight_conflict: false,
             strip: None,
         }
     }
@@ -238,6 +244,11 @@ impl CachedLampVisual {
                     }
                     "coupler-drives" => self.drives_aspect == other.drives_aspect,
                     "depot" => self.depot_light == other.depot_light,
+                    "freight" => {
+                        self.freight_pct == other.freight_pct
+                            && self.freight_mounted == other.freight_mounted
+                            && self.freight_conflict == other.freight_conflict
+                    }
                     "tablet" => {
                         self.tablet_aspect == other.tablet_aspect
                             && self.tablet_pct == other.tablet_pct
@@ -393,6 +404,17 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
     };
 
     let depot_light = id == "depot" && frame.is_some_and(|f| f.has_class("light"));
+    let (freight_pct, freight_mounted, freight_conflict) = if id == "freight" {
+        let pct = frame
+            .and_then(|f| f.percentage)
+            .filter(|p| p.is_finite())
+            .map(|p| p.round().clamp(0.0, 100.0) as u8);
+        let mounted = frame.is_some_and(|f| f.has_class("mounted"));
+        let conflict = frame.is_some_and(|f| f.has_class("conflict") || f.has_class("stop"));
+        (pct, mounted, conflict)
+    } else {
+        (None, false, false)
+    };
     let (tablet_aspect, tablet_pct) = if id == "tablet" {
         let asp = match frame.and_then(|f| f.aspect.as_deref()) {
             Some("portal") => TabletAspect::Portal,
@@ -462,6 +484,9 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         coupler_lights_on,
         drives_aspect,
         depot_light,
+        freight_pct,
+        freight_mounted,
+        freight_conflict,
         strip,
     }
 }
@@ -1736,6 +1761,7 @@ fn lamp_sheen_mode_for(
         "coupler-drives" => {
             f.has_class("flushing") || f.has_class("blocked") || f.has_class("error")
         }
+        "freight" => f.has_class("transfer") || f.has_class("conflict") || f.has_class("stop"),
         "tablet" => f.has_class("asking") || f.has_class("signin") || f.has_class("portal"),
         "tannoy" => false,
         _ => f.has_class("alarm") || f.has_class("critical"),
@@ -1779,6 +1805,7 @@ fn instrument_width(id: &str, _frame: Option<&LampFrame>) -> i32 {
         "points" => 30,
         "coupler" => 22,
         "coupler-drives" => 22,
+        "freight" => 22,
         "depot" => 22,
         "tablet" => 22,
         _ => 0,
@@ -2009,6 +2036,14 @@ fn instrument_label(
                 _ => plain.trim().to_owned(),
             };
             (!tok.is_empty()).then(|| (clamp_text(&tok, lcfg.max_length), false))
+        }
+        "freight" if has_canvas => {
+            if matches!(f.tone_for("freight"), LampTone::Dim) {
+                return None;
+            }
+            let plain = LampFrame::strip_pango_cow(&f.text);
+            let trimmed = plain.trim();
+            (!trimmed.is_empty()).then(|| (clamp_text(trimmed, lcfg.max_length), false))
         }
         "tablet" if has_canvas => {
             let quiet = f.has_class("held")
@@ -2848,6 +2883,56 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 }
             }
         }
+        "freight" => {
+            let outline = if inverted {
+                pal.ink
+            } else if v.freight_conflict {
+                pal.red
+            } else if v.freight_pct.is_some() {
+                pal.frost
+            } else {
+                pal.dim
+            };
+            rounded_rect(cr, 1.5, cy - 5.5, 19.0, 9.5, 1.8);
+            if inverted {
+                set_rgba(cr, pal.ink, 0.94);
+                let _ = cr.fill();
+            } else {
+                if v.freight_pct.is_some() {
+                    set_rgba(cr, outline, 0.14);
+                    let _ = cr.fill_preserve();
+                }
+                set_rgba(cr, outline, 0.92);
+                cr.set_line_width(1.35);
+                let _ = cr.stroke();
+            }
+            if v.freight_conflict {
+                rounded_rect(cr, 10.1, cy - 3.6, 1.8, 4.1, 0.6);
+                set_rgba(cr, pal.red, 0.98);
+                let _ = cr.fill();
+                cr.arc(11.0, cy + 2.0, 0.95, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+            } else if let Some(pct) = v.freight_pct {
+                let fill_w = (15.0 * (pct as f64 / 100.0)).clamp(2.0, 15.0);
+                rounded_rect(cr, 3.5, cy - 3.5, fill_w, 5.5, 0.9);
+                set_rgba(cr, if inverted { pal.ink } else { pal.frost }, 0.92);
+                let _ = cr.fill();
+            } else {
+                rounded_rect(cr, 7.5, cy - 4.0, 7.0, 6.5, 0.9);
+                set_rgba(cr, outline, if inverted { 0.85 } else { 0.45 });
+                let _ = cr.fill();
+                if v.freight_mounted {
+                    cr.arc(11.0, cy - 0.8, 1.5, 0.0, 2.0 * PI);
+                    set_rgba(cr, pal.yellow, 0.96);
+                    let _ = cr.fill();
+                }
+            }
+            for wx in [6.0, 16.0] {
+                cr.arc(wx, cy + 6.0, 1.6, 0.0, 2.0 * PI);
+                set_rgba(cr, outline, 0.92);
+                let _ = cr.fill();
+            }
+        }
         _ => {}
     }
 }
@@ -3469,6 +3554,53 @@ mod tests {
         assert_eq!(
             lamp_highlight_tone("coupler-drives", Some(&blocked)),
             Some(LampTone::Red)
+        );
+    }
+
+    #[test]
+    fn freight_instrument_width_labels_and_sheen() {
+        let cfg = LampConfig {
+            exec: "freight bar".into(),
+            ..Default::default()
+        };
+        let idle = LampFrame {
+            text: String::new(),
+            class: ClassField::Many(vec!["quiet".into(), "idle".into()]),
+            ..Default::default()
+        };
+        let xfer = LampFrame {
+            text: "64%".into(),
+            class: ClassField::Many(vec!["busy".into(), "transfer".into()]),
+            percentage: Some(64.0),
+            ..Default::default()
+        };
+        let conflict = LampFrame {
+            text: "!".into(),
+            class: ClassField::Many(vec!["busy".into(), "conflict".into()]),
+            ..Default::default()
+        };
+        assert_eq!(instrument_width("freight", Some(&idle)), 22);
+        assert_eq!(
+            instrument_label("freight", &cfg, Some(&idle), true, false),
+            None
+        );
+        assert_eq!(
+            instrument_label("freight", &cfg, Some(&xfer), true, false),
+            Some(("64%".into(), false))
+        );
+        assert_eq!(
+            instrument_label("freight", &cfg, Some(&conflict), true, false),
+            Some(("!".into(), false))
+        );
+        assert_eq!(lamp_sheen_mode("freight", Some(&idle)), SheenMode::None);
+        assert_eq!(lamp_sheen_mode("freight", Some(&xfer)), SheenMode::None);
+        assert_eq!(
+            lamp_highlight_tone("freight", Some(&conflict)),
+            Some(LampTone::Red)
+        );
+        assert_eq!(
+            lamp_sheen_mode("freight", Some(&conflict)),
+            SheenMode::Active
         );
     }
 }

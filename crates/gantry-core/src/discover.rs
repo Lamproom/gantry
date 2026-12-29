@@ -277,6 +277,7 @@ pub fn config_from_discovered(found: &[DiscoveredApp]) -> Config {
         "daypress",
         "depot",
         "concourse",
+        "freight",
     ]
     .into_iter()
     .filter(|id| has(id))
@@ -356,8 +357,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_covers_all_17_lamproom_apps() {
-        assert_eq!(catalog::lamps().count(), 17);
+    fn catalog_covers_all_18_lamproom_apps() {
+        assert_eq!(catalog::lamps().count(), 18);
     }
 
     #[test]

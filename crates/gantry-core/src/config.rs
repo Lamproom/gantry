@@ -78,6 +78,7 @@ impl Default for LayoutConfig {
                 "daypress".into(),
                 "depot".into(),
                 "concourse".into(),
+                "freight".into(),
                 "power".into(),
             ],
         );
