@@ -148,6 +148,7 @@ struct CachedLampVisual {
     points_muted: bool,
     coupler_bat: f64,
     coupler_lights_on: bool,
+    depot_light: bool,
     strip: Option<Box<DayStrip>>,
 }
 
@@ -176,6 +177,7 @@ impl Default for CachedLampVisual {
             points_muted: false,
             coupler_bat: 0.8,
             coupler_lights_on: false,
+            depot_light: false,
             strip: None,
         }
     }
@@ -222,6 +224,7 @@ impl CachedLampVisual {
                         self.coupler_bat == other.coupler_bat
                             && self.coupler_lights_on == other.coupler_lights_on
                     }
+                    "depot" => self.depot_light == other.depot_light,
                     "tablet" => {
                         self.tablet_aspect == other.tablet_aspect
                             && self.tablet_pct == other.tablet_pct
@@ -363,6 +366,7 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         (0.8, false)
     };
 
+    let depot_light = id == "depot" && frame.is_some_and(|f| f.has_class("light"));
     let (tablet_aspect, tablet_pct) = if id == "tablet" {
         let asp = match frame.and_then(|f| f.aspect.as_deref()) {
             Some("portal") => TabletAspect::Portal,
@@ -430,6 +434,7 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         points_muted,
         coupler_bat,
         coupler_lights_on,
+        depot_light,
         strip,
     }
 }
@@ -1743,6 +1748,7 @@ fn instrument_width(id: &str, _frame: Option<&LampFrame>) -> i32 {
         "tender" => 22,
         "points" => 30,
         "coupler" => 22,
+        "depot" => 22,
         "tablet" => 22,
         _ => 0,
     }
@@ -1945,6 +1951,21 @@ fn instrument_label(
             } else {
                 Some((clamp_text(body, lcfg.max_length), false))
             }
+        }
+        "depot" if has_canvas => {
+            if matches!(f.tone_for("depot"), LampTone::Dim) {
+                return None;
+            }
+            let (_, body) = f.split_icon_and_text_ref();
+            let plain = LampFrame::strip_pango_cow(body);
+            let mut it = plain.split_whitespace();
+            let tok = match it.next() {
+                Some(first) if !first.chars().any(char::is_alphanumeric) && first != "…" => {
+                    it.collect::<Vec<_>>().join(" ")
+                }
+                _ => plain.trim().to_owned(),
+            };
+            (!tok.is_empty()).then(|| (clamp_text(&tok, lcfg.max_length), false))
         }
         "tablet" if has_canvas => {
             let quiet = f.has_class("held")
@@ -2657,6 +2678,65 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 }
             }
         }
+        "depot" => {
+            let x0 = 3.0;
+            let x1 = w - 3.0;
+            let span = (x1 - x0).max(8.0);
+            let (k0, k1, k2) = if v.depot_light {
+                (0.28, 0.66, 0.36)
+            } else {
+                (0.72, 0.34, 0.64)
+            };
+            let accent = if inverted {
+                pal.ink
+            } else {
+                match tone {
+                    LampTone::Red => pal.red,
+                    LampTone::Orange => pal.orange,
+                    LampTone::Yellow => pal.yellow,
+                    _ => pal.frost,
+                }
+            };
+            let track_col = if inverted { pal.ink } else { pal.fg };
+            let hollow_fill = if inverted { pal.red } else { pal.well_bg };
+            let hollow_ring = if inverted { pal.ink } else { pal.bright };
+            let tracks = [
+                (cy - 5.5, x0 + span * k0, false),
+                (cy, x0 + span * k1, true),
+                (cy + 5.5, x0 + span * k2, false),
+            ];
+            for (ty, kx, solid) in tracks {
+                cr.set_line_width(1.55);
+                cr.move_to(x0, ty);
+                cr.line_to(x1, ty);
+                if solid {
+                    set_rgba(cr, accent, if inverted { 0.96 } else { 0.92 });
+                } else {
+                    set_rgba(cr, track_col, if inverted { 0.72 } else { 0.62 });
+                }
+                let _ = cr.stroke();
+
+                if solid
+                    && !inverted
+                    && matches!(tone, LampTone::Yellow | LampTone::Orange | LampTone::Red)
+                {
+                    cr.arc(kx, ty, 4.1, 0.0, 2.0 * PI);
+                    set_rgba(cr, accent, 0.24);
+                    let _ = cr.fill();
+                }
+                cr.arc(kx, ty, 2.35, 0.0, 2.0 * PI);
+                if solid {
+                    set_rgba(cr, accent, 0.98);
+                    let _ = cr.fill();
+                } else {
+                    set_rgba(cr, hollow_fill, 0.98);
+                    let _ = cr.fill_preserve();
+                    set_rgba(cr, hollow_ring, 0.95);
+                    cr.set_line_width(1.25);
+                    let _ = cr.stroke();
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -3090,8 +3170,51 @@ mod tests {
         assert_eq!(instrument_width("broker", Some(&idle)), 22);
         assert_eq!(instrument_width("tender", Some(&idle)), 22);
         assert_eq!(instrument_width("points", Some(&idle)), 30);
+        assert_eq!(instrument_width("depot", Some(&idle)), 22);
         assert_eq!(instrument_width("tablet", Some(&idle)), 22);
         let cfg = LampConfig::default();
+        assert_eq!(
+            instrument_label(
+                "depot",
+                &cfg,
+                Some(&frame("\u{2699}\u{fe0e}", "dark")),
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            instrument_label(
+                "depot",
+                &cfg,
+                Some(&frame("\u{2699}\u{fe0e}", "light")),
+                true,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            instrument_label(
+                "depot",
+                &cfg,
+                Some(&frame("\u{2699}\u{fe0e} 11s", "caution")),
+                true,
+                false
+            ),
+            Some(("11s".into(), false))
+        );
+        assert_eq!(
+            instrument_label(
+                "depot",
+                &cfg,
+                Some(&frame("\u{2699}\u{fe0e} err", "stop")),
+                true,
+                false
+            ),
+            Some(("err".into(), false))
+        );
+        assert!(compute_visual("depot", Some(&frame("\u{2699}\u{fe0e}", "light"))).depot_light);
+        assert!(!compute_visual("depot", Some(&frame("\u{2699}\u{fe0e}", "dark"))).depot_light);
         assert_eq!(
             instrument_label("tablet", &cfg, Some(&frame("●", "lan-ok")), true, false),
             None

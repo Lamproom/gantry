@@ -504,9 +504,26 @@ impl LampFrame {
         self.inferred_count_badge_cow().map(Cow::into_owned)
     }
 
-    /// Lamp-aware semantic tone overriding generic defaults for Concourse, Tannoy, and Timetable.
+    /// Lamp-aware semantic tone overriding generic defaults for Concourse, Depot, Tannoy, and Timetable.
     pub fn tone_for(&self, id: &str) -> LampTone {
         match id {
+            "depot" => {
+                let mut best_rank = 4u8;
+                let mut best_tone = None;
+                for c in self.class.iter() {
+                    let (rank, tone) = match c {
+                        "stop" | "error" | "failed" | "conflict" => return LampTone::Red,
+                        "caution" | "warn" | "amber" | "revert" => (1, LampTone::Yellow),
+                        "dark" | "light" | "quiet" => (2, LampTone::Dim),
+                        _ => continue,
+                    };
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_tone = Some(tone);
+                    }
+                }
+                best_tone.unwrap_or_else(|| self.tone())
+            }
             "tannoy" => {
                 let mut paused_or_stopped = false;
                 for c in self.class.iter() {
@@ -556,12 +573,14 @@ impl LampFrame {
             let (rank, tone) = match c {
                 "act" | "failed" | "alarm" | "error" | "broken" | "dropped" | "down" | "red"
                 | "critical" | "recording" | "dictating" | "api-critical" | "credits-out"
-                | "now" | "open" => return LampTone::Red,
+                | "now" | "open" | "stop" => return LampTone::Red,
                 "stale" | "api-active" | "portal" => (1, LampTone::Orange),
                 "heads-up" | "building" | "queued" | "needs-you" | "asking" | "ending"
                 | "degraded" | "connecting" | "signin" | "amber" | "dnd" | "warn" | "pinned"
                 | "low" | "cooldown" | "credits-wait" | "transcribing" | "processing" | "soon"
-                | "hidden" | "paused" | "night" | "missed" | "overdue" => (2, LampTone::Yellow),
+                | "hidden" | "paused" | "night" | "missed" | "overdue" | "caution" => {
+                    (2, LampTone::Yellow)
+                }
                 "ok" | "calm" | "credits-ready" | "focus" | "own" | "lan-ok" | "wifi-ok" => {
                     (3, LampTone::Green)
                 }
@@ -875,6 +894,22 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(long.format_elapsed().as_deref(), Some("1:02:05"));
+    }
+
+    #[test]
+    fn depot_classes_map_to_expected_tones() {
+        let with = |cls: &str| LampFrame {
+            class: ClassField::One(cls.into()),
+            ..Default::default()
+        };
+        assert_eq!(with("dark").tone_for("depot"), LampTone::Dim);
+        assert_eq!(with("light").tone_for("depot"), LampTone::Dim);
+        assert_eq!(with("caution").tone_for("depot"), LampTone::Yellow);
+        assert_eq!(with("revert").tone_for("depot"), LampTone::Yellow);
+        assert_eq!(with("stop").tone_for("depot"), LampTone::Red);
+        assert_eq!(with("conflict").tone_for("depot"), LampTone::Red);
+        assert_eq!(with("caution").tone(), LampTone::Yellow);
+        assert_eq!(with("stop").tone(), LampTone::Red);
     }
 
     #[test]
