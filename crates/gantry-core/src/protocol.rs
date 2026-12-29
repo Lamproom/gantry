@@ -504,7 +504,7 @@ impl LampFrame {
         self.inferred_count_badge_cow().map(Cow::into_owned)
     }
 
-    /// Lamp-aware semantic tone overriding generic defaults for Tannoy and Timetable.
+    /// Lamp-aware semantic tone overriding generic defaults for Concourse, Tannoy, and Timetable.
     pub fn tone_for(&self, id: &str) -> LampTone {
         match id {
             "tannoy" => {
@@ -523,6 +523,9 @@ impl LampFrame {
                     self.tone()
                 }
             }
+            // Concourse's `recording` is its healthy state (clipboard history is
+            // being saved), not a live microphone or screen as in Logbook.
+            "concourse" if self.class.iter().all(|c| c == "recording") => LampTone::Dim,
             "timetable" => {
                 let mut best_rank = 4u8;
                 let mut best_tone = None;
@@ -724,6 +727,22 @@ mod tests {
         };
         assert_eq!(f.display_text(Some(8)), "Marlow …");
         assert_eq!(f.display_text(Some(50)), f.text);
+    }
+
+    #[test]
+    fn concourse_recording_is_calm_but_broken_is_red() {
+        let tone = |id: &str, class: &str| {
+            LampFrame {
+                class: ClassField::One(class.into()),
+                ..Default::default()
+            }
+            .tone_for(id)
+        };
+        assert_eq!(tone("concourse", "recording"), LampTone::Dim);
+        assert_eq!(tone("concourse", "hidden"), LampTone::Yellow);
+        assert_eq!(tone("concourse", "paused"), LampTone::Yellow);
+        assert_eq!(tone("concourse", "broken"), LampTone::Red);
+        assert_eq!(tone("logbook", "recording"), LampTone::Red);
     }
 
     #[test]
