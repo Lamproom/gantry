@@ -554,15 +554,17 @@ impl LampFrame {
         let mut best_tone = LampTone::Dim;
         for c in self.class.iter() {
             let (rank, tone) = match c {
-                "act" | "failed" | "alarm" | "error" | "broken" | "dropped" | "red"
+                "act" | "failed" | "alarm" | "error" | "broken" | "dropped" | "down" | "red"
                 | "critical" | "recording" | "dictating" | "api-critical" | "credits-out"
                 | "now" | "open" => return LampTone::Red,
-                "stale" | "api-active" => (1, LampTone::Orange),
+                "stale" | "api-active" | "portal" => (1, LampTone::Orange),
                 "heads-up" | "building" | "queued" | "needs-you" | "asking" | "ending"
                 | "degraded" | "connecting" | "signin" | "amber" | "dnd" | "warn" | "pinned"
                 | "low" | "cooldown" | "credits-wait" | "transcribing" | "processing" | "soon"
                 | "hidden" | "paused" | "night" | "missed" | "overdue" => (2, LampTone::Yellow),
-                "ok" | "calm" | "credits-ready" | "focus" | "own" => (3, LampTone::Green),
+                "ok" | "calm" | "credits-ready" | "focus" | "own" | "lan-ok" | "wifi-ok" => {
+                    (3, LampTone::Green)
+                }
                 "running" | "held" | "frost" | "mic" | "saver" | "playing" | "next" | "in"
                 | "picking" => (4, LampTone::Frost),
                 "locked" => (5, LampTone::Blue),
@@ -873,5 +875,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(long.format_elapsed().as_deref(), Some("1:02:05"));
+    }
+
+    #[test]
+    fn tablet_network_classes_map_to_expected_tones() {
+        let with = |cls: &str| LampFrame {
+            class: ClassField::One(cls.into()),
+            ..Default::default()
+        };
+        assert_eq!(with("down").tone(), LampTone::Red);
+        assert_eq!(with("portal").tone(), LampTone::Orange);
+        assert_eq!(with("lan-ok").tone(), LampTone::Green);
+        assert_eq!(with("wifi-ok").tone(), LampTone::Green);
+        assert_eq!(with("held").tone(), LampTone::Frost);
     }
 }

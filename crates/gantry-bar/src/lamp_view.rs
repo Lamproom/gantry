@@ -112,6 +112,18 @@ enum SwitchyardAspect {
     Green,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TabletAspect {
+    #[default]
+    Off,
+    Eth,
+    Wifi,
+    VpnEth,
+    VpnWifi,
+    Portal,
+    Down,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct CachedLampVisual {
     tone: LampTone,
@@ -123,6 +135,8 @@ struct CachedLampVisual {
     progress: Option<f64>,
     rings: [f64; 3],
     aspect: SwitchyardAspect,
+    tablet_aspect: TabletAspect,
+    tablet_pct: Option<f64>,
     broker_fill: f64,
     broker_asking: bool,
     logbook_active: bool,
@@ -149,6 +163,8 @@ impl Default for CachedLampVisual {
             progress: None,
             rings: [0.14, 0.30, 0.22],
             aspect: SwitchyardAspect::Green,
+            tablet_aspect: TabletAspect::Off,
+            tablet_pct: None,
             broker_fill: 0.0,
             broker_asking: false,
             logbook_active: false,
@@ -205,6 +221,10 @@ impl CachedLampVisual {
                     "coupler" => {
                         self.coupler_bat == other.coupler_bat
                             && self.coupler_lights_on == other.coupler_lights_on
+                    }
+                    "tablet" => {
+                        self.tablet_aspect == other.tablet_aspect
+                            && self.tablet_pct == other.tablet_pct
                     }
                     _ => true,
                 }
@@ -343,6 +363,50 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         (0.8, false)
     };
 
+    let (tablet_aspect, tablet_pct) = if id == "tablet" {
+        let asp = match frame.and_then(|f| f.aspect.as_deref()) {
+            Some("portal") => TabletAspect::Portal,
+            Some("down") => TabletAspect::Down,
+            Some("vpn-wifi") => TabletAspect::VpnWifi,
+            Some("vpn-eth") => TabletAspect::VpnEth,
+            Some("wifi") => TabletAspect::Wifi,
+            Some("eth") => TabletAspect::Eth,
+            Some("off") => TabletAspect::Off,
+            _ => match frame {
+                Some(f) if f.has_class("portal") => TabletAspect::Portal,
+                Some(f) if f.has_class("down") => TabletAspect::Down,
+                Some(f) if f.has_class("wifi-ok") => TabletAspect::Wifi,
+                Some(f) if f.has_class("lan-ok") => TabletAspect::Eth,
+                Some(f)
+                    if f.has_class("held")
+                        || f.has_class("unchecked")
+                        || f.has_class("stale")
+                        || f.has_class("degraded")
+                        || f.has_class("connecting")
+                        || f.has_class("signin")
+                        || f.has_class("asking")
+                        || f.has_class("failed")
+                        || f.has_class("dropped")
+                        || f.has_class("broken") =>
+                {
+                    TabletAspect::VpnEth
+                }
+                _ => TabletAspect::Off,
+            },
+        };
+        let pct = matches!(asp, TabletAspect::Wifi | TabletAspect::Portal)
+            .then(|| {
+                frame
+                    .and_then(|f| f.percentage)
+                    .filter(|p| p.is_finite())
+                    .map(|p| (p / 100.0).clamp(0.0, 1.0))
+            })
+            .flatten();
+        (asp, pct)
+    } else {
+        (TabletAspect::Off, None)
+    };
+
     CachedLampVisual {
         tone,
         highlight,
@@ -353,6 +417,8 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         progress,
         rings,
         aspect,
+        tablet_aspect,
+        tablet_pct,
         broker_fill,
         broker_asking,
         logbook_active: lb_active,
@@ -1635,6 +1701,7 @@ fn lamp_sheen_mode_for(
         "switchyard" => f.has_class("building") || f.has_class("queued"),
         "logbook" => f.has_class("recording") || f.has_class("dictating"),
         "broker" => f.asking || f.has_class("asking") || f.has_class("open"),
+        "tablet" => f.has_class("asking") || f.has_class("signin") || f.has_class("portal"),
         "tannoy" => false,
         _ => f.has_class("alarm") || f.has_class("critical"),
     };
@@ -1676,6 +1743,7 @@ fn instrument_width(id: &str, _frame: Option<&LampFrame>) -> i32 {
         "tender" => 22,
         "points" => 30,
         "coupler" => 22,
+        "tablet" => 22,
         _ => 0,
     }
 }
@@ -1877,6 +1945,26 @@ fn instrument_label(
             } else {
                 Some((clamp_text(body, lcfg.max_length), false))
             }
+        }
+        "tablet" if has_canvas => {
+            let quiet = f.has_class("held")
+                || f.has_class("lan-ok")
+                || f.has_class("wifi-ok")
+                || f.has_class("off")
+                || f.has_class("unchecked");
+            if quiet {
+                return None;
+            }
+            let (_, body) = f.split_icon_and_text_ref();
+            let plain = LampFrame::strip_pango_cow(body);
+            let mut it = plain.split_whitespace();
+            let word = match it.next() {
+                Some(first) if !first.chars().any(char::is_alphanumeric) && first != "…" => {
+                    it.collect::<Vec<_>>().join(" ")
+                }
+                _ => plain.trim().to_owned(),
+            };
+            (!word.is_empty()).then(|| (clamp_text(&word, lcfg.max_length), false))
         }
         _ => Some(classic_label_for(id, lcfg, frame, show_value)),
     }
@@ -2423,6 +2511,152 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 let _ = cr.fill();
             }
         }
+        "tablet" => {
+            let cx = w * 0.5;
+            let main_col = if inverted {
+                pal.ink
+            } else if tone == LampTone::Dim {
+                pal.dim
+            } else {
+                color
+            };
+            // On inverted red alert pills, shapes fill with `pal.ink`, so inner
+            // cutouts (X, token, jack pins) punch through in `pal.red` (>= 6:1).
+            let mark_col = if inverted { pal.red } else { main_col };
+            match v.tablet_aspect {
+                TabletAspect::Eth => {
+                    let jw = 13.0;
+                    let jh = 11.0;
+                    let jx = cx - jw * 0.5;
+                    let jy = cy - jh * 0.5 - 0.5;
+                    rounded_rect(cr, jx, jy, jw, jh, 2.0);
+                    set_rgba(cr, if inverted { pal.ink } else { pal.well_bg }, 0.92);
+                    let _ = cr.fill_preserve();
+                    set_rgba(cr, main_col, 0.92);
+                    cr.set_line_width(1.3);
+                    let _ = cr.stroke();
+                    // Latch notch on bottom edge.
+                    rounded_rect(cr, cx - 2.6, jy + jh - 0.6, 5.2, 2.2, 0.7);
+                    set_rgba(cr, main_col, 0.92);
+                    let _ = cr.fill();
+                    // 4 pins inside.
+                    cr.set_line_width(1.1);
+                    for i in 0..4 {
+                        let px = cx - 3.3 + i as f64 * 2.2;
+                        cr.move_to(px, jy + 2.6);
+                        cr.line_to(px, jy + 6.4);
+                    }
+                    set_rgba(cr, mark_col, 0.90);
+                    let _ = cr.stroke();
+                }
+                TabletAspect::Wifi | TabletAspect::Portal => {
+                    let base_y = cy + 5.2;
+                    let pct = v.tablet_pct.unwrap_or(1.0);
+                    let levels = [pct > 0.0, pct >= 0.25, pct >= 0.55, pct >= 0.80];
+                    let is_portal = v.tablet_aspect == TabletAspect::Portal;
+                    let arc_col = if inverted {
+                        pal.ink
+                    } else if is_portal {
+                        pal.orange
+                    } else {
+                        main_col
+                    };
+                    let unlit_col = if inverted { pal.ink } else { pal.dim };
+                    cr.set_line_width(1.55);
+                    for (idx, r) in [3.8, 6.8, 9.8].into_iter().enumerate() {
+                        cr.new_sub_path();
+                        cr.arc(cx, base_y, r, -PI * 0.76, -PI * 0.24);
+                        let lit = levels[idx + 1];
+                        set_rgba(
+                            cr,
+                            if lit { arc_col } else { unlit_col },
+                            if lit { 0.95 } else { 0.28 },
+                        );
+                        let _ = cr.stroke();
+                    }
+                    cr.arc(cx, base_y, 1.5, 0.0, 2.0 * PI);
+                    set_rgba(cr, arc_col, if levels[0] { 0.98 } else { 0.35 });
+                    let _ = cr.fill();
+                    if is_portal {
+                        cr.arc(cx + 6.8, cy - 5.2, 2.6, 0.0, 2.0 * PI);
+                        set_rgba(cr, if inverted { pal.red } else { pal.well_bg }, 0.95);
+                        let _ = cr.fill();
+                        cr.arc(cx + 6.8, cy - 5.2, 1.8, 0.0, 2.0 * PI);
+                        set_rgba(cr, if inverted { pal.ink } else { pal.orange }, 0.98);
+                        let _ = cr.fill();
+                    }
+                }
+                TabletAspect::Down => {
+                    let bw = 13.0;
+                    let bh = 11.0;
+                    let bx = cx - bw * 0.5;
+                    let by = cy - bh * 0.5;
+                    rounded_rect(cr, bx, by, bw, bh, 2.2);
+                    set_rgba(cr, if inverted { pal.ink } else { pal.well_bg }, 0.94);
+                    let _ = cr.fill_preserve();
+                    set_rgba(cr, main_col, 0.92);
+                    cr.set_line_width(1.3);
+                    let _ = cr.stroke();
+                    cr.move_to(bx + 3.2, by + 2.6);
+                    cr.line_to(bx + bw - 3.2, by + bh - 2.6);
+                    cr.move_to(bx + bw - 3.2, by + 2.6);
+                    cr.line_to(bx + 3.2, by + bh - 2.6);
+                    set_rgba(cr, mark_col, 0.96);
+                    cr.set_line_width(1.5);
+                    let _ = cr.stroke();
+                }
+                TabletAspect::Off | TabletAspect::VpnEth | TabletAspect::VpnWifi => {
+                    let r = 6.2;
+                    let arch_y = cy - 0.8;
+                    let base_y = cy + 6.2;
+                    // Railway tunnel portal arch.
+                    cr.new_path();
+                    cr.move_to(cx - r, base_y);
+                    cr.line_to(cx - r, arch_y);
+                    cr.arc(cx, arch_y, r, PI, 0.0);
+                    cr.line_to(cx + r, base_y);
+                    cr.close_path();
+                    if v.tablet_aspect == TabletAspect::Off {
+                        let (c, a) = if inverted || tone != LampTone::Dim {
+                            (main_col, 0.95)
+                        } else {
+                            (pal.dim, 0.55)
+                        };
+                        set_rgba(cr, c, a);
+                        cr.set_line_width(1.35);
+                        let _ = cr.stroke();
+                    } else {
+                        set_rgba(cr, if inverted { pal.ink } else { pal.well_bg }, 0.95);
+                        let _ = cr.fill_preserve();
+                        set_rgba(cr, main_col, 0.95);
+                        cr.set_line_width(1.35);
+                        let _ = cr.stroke();
+                        // Single-line railway token inside the portal.
+                        cr.arc(cx, cy + 0.8, 2.7, 0.0, 2.0 * PI);
+                        set_rgba(cr, mark_col, 0.98);
+                        let _ = cr.fill();
+                        // Carrier pip at lower-right.
+                        if v.tablet_aspect == TabletAspect::VpnWifi {
+                            cr.arc(cx + 6.3, base_y - 1.2, 2.6, 0.0, 2.0 * PI);
+                            set_rgba(cr, if inverted { pal.red } else { pal.well_bg }, 0.95);
+                            let _ = cr.fill();
+                            cr.new_sub_path();
+                            cr.arc(cx + 6.3, base_y + 0.2, 2.4, -PI * 0.78, -PI * 0.22);
+                            set_rgba(cr, if inverted { pal.ink } else { pal.green }, 0.95);
+                            cr.set_line_width(1.1);
+                            let _ = cr.stroke();
+                        } else {
+                            rounded_rect(cr, cx + 4.4, base_y - 2.9, 3.6, 3.6, 0.9);
+                            set_rgba(cr, if inverted { pal.red } else { pal.well_bg }, 0.95);
+                            let _ = cr.fill();
+                            rounded_rect(cr, cx + 5.1, base_y - 2.2, 2.2, 2.2, 0.5);
+                            set_rgba(cr, if inverted { pal.ink } else { pal.green }, 0.94);
+                            let _ = cr.fill();
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -2856,6 +3090,22 @@ mod tests {
         assert_eq!(instrument_width("broker", Some(&idle)), 22);
         assert_eq!(instrument_width("tender", Some(&idle)), 22);
         assert_eq!(instrument_width("points", Some(&idle)), 30);
+        assert_eq!(instrument_width("tablet", Some(&idle)), 22);
+        let cfg = LampConfig::default();
+        assert_eq!(
+            instrument_label("tablet", &cfg, Some(&frame("●", "lan-ok")), true, false),
+            None
+        );
+        assert_eq!(
+            instrument_label(
+                "tablet",
+                &cfg,
+                Some(&frame("\u{f0319} portal", "portal")),
+                true,
+                false
+            ),
+            Some(("portal".into(), false))
+        );
     }
 
     #[test]
