@@ -148,6 +148,19 @@ pub fn lamps_from_discovered(found: &[DiscoveredApp]) -> BTreeMap<String, LampCo
                     show_value: None,
                 },
             );
+            if spec.id == "coupler" {
+                map.insert(
+                    "coupler-drives".into(),
+                    LampConfig {
+                        exec: format!("{exec_bin} bar --drives"),
+                        icon: Some("\u{f02ca}".into()),
+                        on_click: Some("coupler toggle --tab drives".into()),
+                        on_click_right: Some("coupler drive eject --quick".into()),
+                        max_length: Some(24),
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
     map
@@ -290,6 +303,9 @@ pub fn config_from_discovered(found: &[DiscoveredApp]) -> Config {
         if cfg.layout.groups.get(grp).is_some_and(|v| !v.is_empty()) {
             right.push(format!("group:{grp}"));
         }
+        if grp == "audio" && has("coupler") {
+            right.push("coupler-drives".into());
+        }
     }
     if has("timetable") {
         right.push("timetable".into());
@@ -388,5 +404,25 @@ mod tests {
         let lo = &map["layover"];
         assert_eq!(lo.exec, "/usr/bin/layover bar");
         assert_eq!(lo.quiet_in, None);
+    }
+
+    #[test]
+    fn coupler_discovery_registers_quiet_coupler_drives_lamp() {
+        let found = vec![DiscoveredApp {
+            spec: "coupler",
+            binary: "coupler",
+            path: PathBuf::from("/usr/bin/coupler"),
+            group: "audio",
+        }];
+        let cfg = config_from_discovered(&found);
+        let drv = &cfg.lamp["coupler-drives"];
+        assert_eq!(drv.exec, "/usr/bin/coupler bar --drives");
+        assert_eq!(drv.on_click.as_deref(), Some("coupler toggle --tab drives"));
+        assert_eq!(
+            drv.on_click_right.as_deref(),
+            Some("coupler drive eject --quick")
+        );
+        assert!(cfg.layout.right.iter().any(|x| x == "coupler-drives"));
+        assert_eq!(cfg.layout.groups["audio"], vec!["coupler"]);
     }
 }

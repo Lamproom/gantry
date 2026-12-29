@@ -88,6 +88,7 @@ impl Default for LayoutConfig {
                 "tannoy".into(),
                 "group:lamps".into(),
                 "group:audio".into(),
+                "coupler-drives".into(),
                 "group:desk".into(),
                 "timetable".into(),
                 "tray".into(),

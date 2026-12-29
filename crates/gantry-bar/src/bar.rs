@@ -687,13 +687,46 @@ fn sync_group_membership(
     }
     new_box.insert_child_after(&w, prev.as_ref());
 
-    let has_drawer = gs.drawer_box.first_child().is_some();
-    if gs.quiet_wrap.is_visible() != has_drawer {
+    apply_group_visibility(gs, &slot.lamp_widgets);
+}
+
+fn group_container_visibility(
+    members: &[String],
+    in_drawer: &HashSet<String>,
+    own_visible: impl Fn(&str) -> bool,
+) -> (bool, bool) {
+    let has_drawer = members
+        .iter()
+        .any(|m| in_drawer.contains(m) && own_visible(m));
+    let has_active = members
+        .iter()
+        .any(|m| !in_drawer.contains(m) && own_visible(m));
+    (has_drawer, has_active || has_drawer)
+}
+
+fn apply_group_visibility(gs: &GroupSlot, lamp_widgets: &HashMap<String, LampWidget>) {
+    // Must use get_visible() (the widget's own flag), never is_visible():
+    // is_visible() includes ancestor visibility, so hidden group pills, quiet
+    // drawers, or a hidden bar surface permanently latch containers closed.
+    let (has_drawer, has_any) = group_container_visibility(&gs.members, &gs.in_drawer, |m| {
+        lamp_widgets
+            .get(m)
+            .is_some_and(|lw| lw.widget().get_visible())
+    });
+    if gs.quiet_wrap.get_visible() != has_drawer {
         gs.quiet_wrap.set_visible(has_drawer);
     }
-    let has_any = gs.active_box.first_child().is_some() || has_drawer;
-    if gs.pill.is_visible() != has_any {
+    if gs.pill.get_visible() != has_any {
         gs.pill.set_visible(has_any);
+    }
+}
+
+fn sync_group_pill_visibility(slot: &SurfaceSlot, lamp_id: &str) {
+    for gs in slot.groups.values() {
+        if !gs.members.iter().any(|m| m == lamp_id) {
+            continue;
+        }
+        apply_group_visibility(gs, &slot.lamp_widgets);
     }
 }
 
@@ -706,6 +739,14 @@ fn overlay_inputs_changed(id: &str, prev: Option<&LampFrame>, next: &LampFrame) 
             rec(p) != rec(next) || mic(p) != mic(next)
         }),
         _ => false,
+    }
+}
+
+fn is_lamp_hidden(id: &str, frame: Option<&LampFrame>) -> bool {
+    match (id, frame) {
+        ("coupler-drives", None) => true,
+        ("coupler-drives", Some(f)) => f.text.is_empty(),
+        (_, f) => f.is_some_and(LampFrame::is_hidden),
     }
 }
 
@@ -731,7 +772,7 @@ fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: &str, frame: Arc<Lam
     broadcast_lamp_update(&st, id, &frame);
 
     let lcfg = st.lamps_cfg.get(id).cloned();
-    let is_hidden = frame.is_hidden();
+    let is_hidden = is_lamp_hidden(id, Some(&frame));
     let show_value = lcfg
         .as_deref()
         .map_or(st.cfg.lamps.show_values, |l| st.cfg.lamp_show_value(l));
@@ -756,10 +797,22 @@ fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: &str, frame: Arc<Lam
     let overlays = update_overlays.then(|| build_ws_overlays(&st.frames));
 
     for s in &mut st.surfaces {
-        let hidden_standalone = is_hidden && s.standalone_pills.contains_key(id);
-        if hidden_standalone {
+        let is_standalone = s.standalone_pills.contains_key(id);
+        let hidden_now = is_hidden && (is_standalone || id == "coupler-drives");
+        if hidden_now {
             s.anim.set_lamp_ambient(id, Default::default());
+            if let Some(lw) = s.lamp_widgets.get(id) {
+                lw.popdown_peek();
+                if !is_standalone && lw.widget().get_visible() {
+                    lw.widget().set_visible(false);
+                    sync_group_pill_visibility(s, id);
+                }
+            }
         } else if let Some(lw) = s.lamp_widgets.get(id) {
+            if !is_standalone && !lw.widget().get_visible() {
+                lw.widget().set_visible(true);
+                sync_group_pill_visibility(s, id);
+            }
             lw.update(Some(&frame), &pal, lamp_style, pos, height, show_value);
         }
         if let Some((ref gname, want_quiet)) = quiet_group
@@ -769,11 +822,11 @@ fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: &str, frame: Arc<Lam
         }
         if let Some(pill) = s.standalone_pills.get(id) {
             let want_vis = !is_hidden;
-            if pill.is_visible() != want_vis {
+            if pill.get_visible() != want_vis {
                 pill.set_visible(want_vis);
             }
         }
-        if hidden_standalone {
+        if hidden_now {
             s.anim.sync_highlight(id, None, false);
         } else if let HighlightTransition::Animate(next, animate) = transition {
             s.anim.sync_highlight(id, next, animate);
@@ -811,22 +864,36 @@ fn apply_frame_clear(state: &Rc<RefCell<BarState>>, id: &str) {
         .as_deref()
         .and_then(|l| l.quiet_in.as_deref().filter(|q| !q.is_empty()));
 
+    let is_hidden = is_lamp_hidden(id, None);
     for s in &mut st.surfaces {
         if let Some(gname) = quiet_group
             && s.lamp_group.get(id).map(String::as_str) == Some(gname)
         {
             sync_group_membership(s, gname, id, true);
         }
-        if let Some(pill) = s.standalone_pills.get(id)
-            && !pill.is_visible()
-        {
-            pill.set_visible(true);
+        if let Some(pill) = s.standalone_pills.get(id) {
+            let want_vis = !is_hidden;
+            if pill.get_visible() != want_vis {
+                pill.set_visible(want_vis);
+            }
         }
-        if let HighlightTransition::Animate(next, animate) = transition {
-            s.anim.sync_highlight(id, next, animate);
-        }
-        if let Some(lw) = s.lamp_widgets.get(id) {
-            lw.update(None, &pal, lamp_style, pos, height, show_value);
+        if is_hidden {
+            s.anim.set_lamp_ambient(id, Default::default());
+            s.anim.sync_highlight(id, None, false);
+            if let Some(lw) = s.lamp_widgets.get(id) {
+                lw.popdown_peek();
+                if !s.standalone_pills.contains_key(id) && lw.widget().get_visible() {
+                    lw.widget().set_visible(false);
+                    sync_group_pill_visibility(s, id);
+                }
+            }
+        } else {
+            if let HighlightTransition::Animate(next, animate) = transition {
+                s.anim.sync_highlight(id, next, animate);
+            }
+            if let Some(lw) = s.lamp_widgets.get(id) {
+                lw.update(None, &pal, lamp_style, pos, height, show_value);
+            }
         }
         if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
             ws.update_overlays(ov);
@@ -983,7 +1050,7 @@ fn flush_hidden_dirty(state: &Rc<RefCell<BarState>>) {
                 (q.to_owned(), qf)
             })
         });
-        let is_hidden = frame_opt.as_ref().is_some_and(|f| f.is_hidden());
+        let is_hidden = is_lamp_hidden(id, frame_opt.as_deref());
         let next_hl = lamp_highlight_tone(id, frame_opt.as_deref());
         for s in &mut st.surfaces {
             if let Some((ref gname, want_quiet)) = quiet_group
@@ -991,13 +1058,25 @@ fn flush_hidden_dirty(state: &Rc<RefCell<BarState>>) {
             {
                 sync_group_membership(s, gname, id, want_quiet);
             }
+            let is_standalone = s.standalone_pills.contains_key(id);
             if let Some(pill) = s.standalone_pills.get(id) {
                 pill.set_visible(!is_hidden);
             }
-            if is_hidden && s.standalone_pills.contains_key(id) {
+            if is_hidden && (is_standalone || id == "coupler-drives") {
                 s.anim.set_lamp_ambient(id, Default::default());
                 s.anim.set_highlight_immediate(id, None);
+                if let Some(lw) = s.lamp_widgets.get(id) {
+                    lw.popdown_peek();
+                    if !is_standalone && lw.widget().get_visible() {
+                        lw.widget().set_visible(false);
+                        sync_group_pill_visibility(s, id);
+                    }
+                }
             } else if let Some(lw) = s.lamp_widgets.get(id) {
+                if !is_standalone && !lw.widget().get_visible() {
+                    lw.widget().set_visible(true);
+                    sync_group_pill_visibility(s, id);
+                }
                 // Snap highlight curtain immediately before update so alerts cleared while hidden never linger or drain on unhide.
                 s.anim.set_highlight_immediate(id, next_hl);
                 lw.update(
@@ -1971,6 +2050,9 @@ fn build_side(
                     Rc::clone(shared_art),
                 );
                 let w = lw.widget();
+                if member == "coupler-drives" && is_lamp_hidden(member, frame.map(Arc::as_ref)) {
+                    w.set_visible(false);
+                }
                 out.lamp_widgets.insert(member.clone(), lw);
                 if quiet_capable {
                     out.lamp_group.insert(member.clone(), group_name.to_owned());
@@ -2051,18 +2133,16 @@ fn build_side(
                 quiet_wrap.set_visible(false);
             }
 
-            pill.set_visible(!configured_members.is_empty());
-            out.groups.insert(
-                group_name.to_owned(),
-                GroupSlot {
-                    pill: pill.clone(),
-                    active_box,
-                    quiet_wrap,
-                    drawer_box,
-                    members: configured_members,
-                    in_drawer,
-                },
-            );
+            let gs = GroupSlot {
+                pill: pill.clone(),
+                active_box,
+                quiet_wrap,
+                drawer_box,
+                members: configured_members,
+                in_drawer,
+            };
+            apply_group_visibility(&gs, &out.lamp_widgets);
+            out.groups.insert(group_name.to_owned(), gs);
             side.append(&pill);
             continue;
         }
@@ -2118,7 +2198,7 @@ fn build_side(
                     continue;
                 };
                 let frame = frames.get(id);
-                let is_hidden = frame.is_some_and(|f| f.is_hidden());
+                let is_hidden = is_lamp_hidden(id, frame.map(Arc::as_ref));
                 let pill = make_pill(cfg, 0);
                 let lw = build_lamp_widget(
                     state,
@@ -3600,6 +3680,15 @@ fn demo_frames() -> HashMap<String, Arc<LampFrame>> {
             ..Default::default()
         }),
     );
+    m.insert(
+        "coupler-drives".into(),
+        Arc::new(LampFrame {
+            text: "\u{f02ca} 38.4 MB/s".into(),
+            class: ClassField::Many(vec!["amber".into(), "flushing".into()]),
+            tooltip: "CAMERA_SD (64.0 GiB) flushing".into(),
+            ..Default::default()
+        }),
+    );
     m.insert("telegraph".into(), mk("◔ 2", "frost", "2 unread"));
     m.insert("lineside".into(), mk("▣ 3", "quiet", "3 shots today"));
     m.insert("layover".into(), mk("☾", "armed", "armed"));
@@ -3870,6 +3959,108 @@ mod tests {
         assert_eq!(
             classify_highlight_transition(Some(&(Some(LampTone::Red), None)), None, None),
             HighlightTransition::Animate(None, false)
+        );
+    }
+
+    #[test]
+    fn coupler_drives_hides_when_missing_empty_or_offline() {
+        assert!(is_lamp_hidden("coupler-drives", None));
+        let empty =
+            LampFrame::parse_line(r#"{"text":"","class":["empty"],"alt":"empty","tooltip":""}"#)
+                .unwrap();
+        assert!(is_lamp_hidden("coupler-drives", Some(&empty)));
+        let offline = LampFrame::parse_line(
+            r#"{"text":"","class":["offline"],"alt":"offline","tooltip":"Coupler is not running"}"#,
+        )
+        .unwrap();
+        assert!(is_lamp_hidden("coupler-drives", Some(&offline)));
+        assert!(!is_lamp_hidden("coupler", Some(&offline)));
+
+        let mounted = LampFrame::parse_line(
+            r#"{"text":"\udb80\udf2a","class":["frost","mounted"],"alt":"mounted","tooltip":"SD"}"#,
+        )
+        .unwrap();
+        assert!(!is_lamp_hidden("coupler-drives", Some(&mounted)));
+        let flushing = LampFrame::parse_line(
+            r#"{"text":"\udb80\udf2a 38.4 MB/s","class":["amber","flushing"],"alt":"flushing","tooltip":"SD"}"#,
+        )
+        .unwrap();
+        assert!(!is_lamp_hidden("coupler-drives", Some(&flushing)));
+    }
+
+    #[test]
+    fn group_visibility_tracks_own_flags_across_drawer_and_hidden_transitions() {
+        let members = vec!["a".to_owned(), "b".to_owned()];
+        let mut in_drawer = HashSet::new();
+        let mut own: HashMap<&str, bool> = [("a", true), ("b", true)].into_iter().collect();
+
+        // A: nothing quiet at build, then `b` moves to drawer.
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (false, true)
+        );
+        in_drawer.insert("b".to_owned());
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (true, true)
+        );
+        // A2: `a` moves to drawer too; pill stays shown because drawer is visible.
+        in_drawer.insert("a".to_owned());
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (true, true)
+        );
+        // A3: `a` returns to active; drawer stays visible because `b` is visible in it.
+        in_drawer.remove("a");
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (true, true)
+        );
+        // B: drawer member hidden, then shown again.
+        own.insert("b", false);
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (false, true)
+        );
+        own.insert("b", true);
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (true, true)
+        );
+        // Both members hidden -> drawer and pill both hide.
+        own.insert("a", false);
+        own.insert("b", false);
+        assert_eq!(
+            group_container_visibility(&members, &in_drawer, |m| own[m]),
+            (false, false)
+        );
+
+        // C/D: group with only coupler-drives transitions hidden -> mounted -> ejected -> remounted.
+        let drives_only = vec!["coupler-drives".to_owned()];
+        let empty_drawer = HashSet::new();
+        assert_eq!(
+            group_container_visibility(&drives_only, &empty_drawer, |_| false),
+            (false, false)
+        );
+        assert_eq!(
+            group_container_visibility(&drives_only, &empty_drawer, |_| true),
+            (false, true)
+        );
+        assert_eq!(
+            group_container_visibility(&drives_only, &empty_drawer, |_| false),
+            (false, false)
+        );
+        assert_eq!(
+            group_container_visibility(&drives_only, &empty_drawer, |_| true),
+            (false, true)
+        );
+
+        // Stray non-member entry in in_drawer does not force drawer open.
+        let mut stray = HashSet::new();
+        stray.insert("not-a-member".to_owned());
+        assert_eq!(
+            group_container_visibility(&drives_only, &stray, |_| true),
+            (false, true)
         );
     }
 }

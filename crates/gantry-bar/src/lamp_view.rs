@@ -113,6 +113,16 @@ enum SwitchyardAspect {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DrivesAspect {
+    #[default]
+    Quiet,
+    Mounted,
+    Flushing,
+    Locked,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum TabletAspect {
     #[default]
     Off,
@@ -148,6 +158,7 @@ struct CachedLampVisual {
     points_muted: bool,
     coupler_bat: f64,
     coupler_lights_on: bool,
+    drives_aspect: DrivesAspect,
     depot_light: bool,
     strip: Option<Box<DayStrip>>,
 }
@@ -177,6 +188,7 @@ impl Default for CachedLampVisual {
             points_muted: false,
             coupler_bat: 0.8,
             coupler_lights_on: false,
+            drives_aspect: DrivesAspect::Quiet,
             depot_light: false,
             strip: None,
         }
@@ -224,6 +236,7 @@ impl CachedLampVisual {
                         self.coupler_bat == other.coupler_bat
                             && self.coupler_lights_on == other.coupler_lights_on
                     }
+                    "coupler-drives" => self.drives_aspect == other.drives_aspect,
                     "depot" => self.depot_light == other.depot_light,
                     "tablet" => {
                         self.tablet_aspect == other.tablet_aspect
@@ -365,6 +378,19 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
     } else {
         (0.8, false)
     };
+    let drives_aspect = if id == "coupler-drives" {
+        match frame {
+            Some(f) if f.has_class("blocked") || f.has_class("error") || f.has_class("red") => {
+                DrivesAspect::Blocked
+            }
+            Some(f) if f.has_class("flushing") => DrivesAspect::Flushing,
+            Some(f) if f.has_class("locked") => DrivesAspect::Locked,
+            Some(f) if f.has_class("mounted") || f.has_class("frost") => DrivesAspect::Mounted,
+            _ => DrivesAspect::Quiet,
+        }
+    } else {
+        DrivesAspect::Quiet
+    };
 
     let depot_light = id == "depot" && frame.is_some_and(|f| f.has_class("light"));
     let (tablet_aspect, tablet_pct) = if id == "tablet" {
@@ -434,6 +460,7 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         points_muted,
         coupler_bat,
         coupler_lights_on,
+        drives_aspect,
         depot_light,
         strip,
     }
@@ -1706,6 +1733,9 @@ fn lamp_sheen_mode_for(
         "switchyard" => f.has_class("building") || f.has_class("queued"),
         "logbook" => f.has_class("recording") || f.has_class("dictating"),
         "broker" => f.asking || f.has_class("asking") || f.has_class("open"),
+        "coupler-drives" => {
+            f.has_class("flushing") || f.has_class("blocked") || f.has_class("error")
+        }
         "tablet" => f.has_class("asking") || f.has_class("signin") || f.has_class("portal"),
         "tannoy" => false,
         _ => f.has_class("alarm") || f.has_class("critical"),
@@ -1748,6 +1778,7 @@ fn instrument_width(id: &str, _frame: Option<&LampFrame>) -> i32 {
         "tender" => 22,
         "points" => 30,
         "coupler" => 22,
+        "coupler-drives" => 22,
         "depot" => 22,
         "tablet" => 22,
         _ => 0,
@@ -1944,6 +1975,18 @@ fn instrument_label(
             })
             .flatten()
             .map(|s| (s, false)),
+        "coupler-drives" => {
+            let (_, body) = f.split_icon_and_text_ref();
+            let plain = LampFrame::strip_pango_cow(body);
+            let mut it = plain.split_whitespace();
+            let rest = match it.next() {
+                Some(first) if !first.chars().any(char::is_alphanumeric) => {
+                    it.collect::<Vec<_>>().join(" ")
+                }
+                _ => plain.trim().to_owned(),
+            };
+            (!rest.is_empty()).then(|| (clamp_text(&rest, lcfg.max_length), false))
+        }
         "timetable" => {
             let (_, body) = f.split_icon_and_text_ref();
             if body.contains('<') {
@@ -2530,6 +2573,74 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 cr.arc(18.6, cy - 5.8, 2.1, 0.0, 2.0 * PI);
                 set_rgba(cr, if inverted { pal.ink } else { pal.yellow }, 0.98);
                 let _ = cr.fill();
+            }
+        }
+        "coupler-drives" => {
+            let outline = if inverted {
+                pal.ink
+            } else {
+                match v.drives_aspect {
+                    DrivesAspect::Blocked => pal.red,
+                    DrivesAspect::Flushing | DrivesAspect::Locked => pal.yellow,
+                    DrivesAspect::Mounted => pal.frost,
+                    DrivesAspect::Quiet => pal.dim,
+                }
+            };
+            let mark = if inverted { pal.red } else { outline };
+            // USB drive body + right-side plug tab with two pin notches.
+            rounded_rect(cr, 1.6, cy - 5.5, 13.8, 11.0, 2.4);
+            if inverted {
+                set_rgba(cr, pal.ink, 0.94);
+                let _ = cr.fill();
+            } else {
+                if v.drives_aspect == DrivesAspect::Mounted {
+                    set_rgba(cr, outline, 0.16);
+                    let _ = cr.fill_preserve();
+                }
+                set_rgba(cr, outline, 0.92);
+                cr.set_line_width(1.4);
+                let _ = cr.stroke();
+            }
+            rounded_rect(cr, 15.4, cy - 3.2, 5.0, 6.4, 1.1);
+            set_rgba(cr, outline, if inverted { 0.94 } else { 0.85 });
+            cr.set_line_width(1.25);
+            let _ = cr.stroke();
+            for dy in [-1.3, 1.3] {
+                cr.arc(17.9, cy + dy, 0.75, 0.0, 2.0 * PI);
+                set_rgba(cr, outline, if inverted { 0.94 } else { 0.85 });
+                let _ = cr.fill();
+            }
+            match v.drives_aspect {
+                DrivesAspect::Blocked => {
+                    rounded_rect(cr, 7.6, cy - 3.4, 1.8, 4.2, 0.8);
+                    set_rgba(cr, mark, 0.98);
+                    let _ = cr.fill();
+                    cr.arc(8.5, cy + 2.6, 1.0, 0.0, 2.0 * PI);
+                    set_rgba(cr, mark, 0.98);
+                    let _ = cr.fill();
+                }
+                DrivesAspect::Flushing => {
+                    for (i, bh) in [4.0, 6.8, 5.0].into_iter().enumerate() {
+                        rounded_rect(cr, 4.3 + i as f64 * 3.1, cy + 3.2 - bh, 1.9, bh, 0.7);
+                        set_rgba(cr, mark, 0.96);
+                        let _ = cr.fill();
+                    }
+                }
+                DrivesAspect::Locked => {
+                    cr.arc(8.5, cy - 1.2, 2.1, PI, 0.0);
+                    set_rgba(cr, mark, 0.96);
+                    cr.set_line_width(1.3);
+                    let _ = cr.stroke();
+                    rounded_rect(cr, 5.6, cy - 0.8, 5.8, 4.4, 1.0);
+                    set_rgba(cr, mark, 0.96);
+                    let _ = cr.fill();
+                }
+                DrivesAspect::Mounted => {
+                    cr.arc(6.0, cy, 2.0, 0.0, 2.0 * PI);
+                    set_rgba(cr, mark, 0.96);
+                    let _ = cr.fill();
+                }
+                DrivesAspect::Quiet => {}
             }
         }
         "tablet" => {
@@ -3304,6 +3415,60 @@ mod tests {
         assert_eq!(
             instrument_label("logbook", &cfg, Some(&rec), true, false),
             Some(("14:22".into(), false))
+        );
+    }
+
+    #[test]
+    fn coupler_drives_instrument_metrics_and_tones() {
+        let cfg = LampConfig {
+            max_length: Some(24),
+            ..Default::default()
+        };
+        let mk = |text: &str, cls: &str| LampFrame {
+            text: text.into(),
+            class: ClassField::One(cls.into()),
+            tooltip: "Drive".into(),
+            ..Default::default()
+        };
+        let mounted = mk("\u{f02ca}", "mounted");
+        let multi = mk("\u{f02ca} 2", "mounted");
+        let flushing = mk("\u{f02ca} 38.4 MB/s", "flushing");
+        let locked = mk("\u{f02ca} 1", "locked");
+        let blocked = mk("\u{f02ca} 1", "blocked");
+
+        assert_eq!(instrument_width("coupler-drives", Some(&mounted)), 22);
+        assert_eq!(
+            instrument_label("coupler-drives", &cfg, Some(&mounted), true, false),
+            None
+        );
+        assert_eq!(
+            instrument_label("coupler-drives", &cfg, Some(&multi), true, false),
+            Some(("2".into(), false))
+        );
+        assert_eq!(
+            instrument_label("coupler-drives", &cfg, Some(&flushing), true, false),
+            Some(("38.4 MB/s".into(), false))
+        );
+        assert_eq!(
+            instrument_label("coupler-drives", &cfg, Some(&blocked), true, false),
+            Some(("1".into(), false))
+        );
+        assert_eq!(lamp_highlight_tone("coupler-drives", Some(&mounted)), None);
+        assert_eq!(
+            lamp_sheen_mode("coupler-drives", Some(&mounted)),
+            SheenMode::None
+        );
+        assert_eq!(
+            lamp_sheen_mode("coupler-drives", Some(&flushing)),
+            SheenMode::Active
+        );
+        assert_eq!(
+            lamp_sheen_mode("coupler-drives", Some(&locked)),
+            SheenMode::Waiting
+        );
+        assert_eq!(
+            lamp_highlight_tone("coupler-drives", Some(&blocked)),
+            Some(LampTone::Red)
         );
     }
 }

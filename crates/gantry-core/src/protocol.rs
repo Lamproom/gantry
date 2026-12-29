@@ -219,9 +219,12 @@ impl LampFrame {
         }
     }
 
-    /// Returns true if the frame requests hiding the pill completely (empty text).
+    /// Returns true if the frame requests hiding the pill completely (empty text,
+    /// empty tooltip, and either no classes or only `"empty"`).
     pub fn is_hidden(&self) -> bool {
-        self.text.is_empty() && self.tooltip.is_empty() && self.class.is_empty()
+        self.text.is_empty()
+            && self.tooltip.is_empty()
+            && (self.class.is_empty() || self.class.iter().all(|c| c == "empty"))
     }
 
     /// Borrowed variant of `split_icon_and_text` with zero allocations.
@@ -552,6 +555,24 @@ impl LampFrame {
                         "soon" => (1, LampTone::Yellow),
                         "next" => (2, LampTone::Frost),
                         "away" => (3, LampTone::Green),
+                        _ => continue,
+                    };
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_tone = Some(tone);
+                    }
+                }
+                best_tone.unwrap_or_else(|| self.tone())
+            }
+            "coupler-drives" => {
+                let mut best_rank = 4u8;
+                let mut best_tone = None;
+                for c in self.class.iter() {
+                    let (rank, tone) = match c {
+                        "blocked" | "error" | "red" => return LampTone::Red,
+                        "flushing" | "locked" | "amber" => (1, LampTone::Yellow),
+                        "mounted" | "frost" => (2, LampTone::Frost),
+                        "quiet" | "empty" => (3, LampTone::Dim),
                         _ => continue,
                     };
                     if rank < best_rank {
@@ -923,5 +944,30 @@ mod tests {
         assert_eq!(with("lan-ok").tone(), LampTone::Green);
         assert_eq!(with("wifi-ok").tone(), LampTone::Green);
         assert_eq!(with("held").tone(), LampTone::Frost);
+    }
+
+    #[test]
+    fn coupler_drives_classes_and_hidden_empty() {
+        let empty =
+            LampFrame::parse_line(r#"{"text":"","class":["empty"],"alt":"empty","tooltip":""}"#)
+                .unwrap();
+        assert!(empty.is_hidden());
+        assert_eq!(empty.tone_for("coupler-drives"), LampTone::Dim);
+
+        let with = |cls: &str| LampFrame {
+            text: "\u{f02ca}".into(),
+            class: ClassField::One(cls.into()),
+            tooltip: "SD".into(),
+            ..Default::default()
+        };
+        assert!(!with("mounted").is_hidden());
+        assert_eq!(with("mounted").tone_for("coupler-drives"), LampTone::Frost);
+        assert_eq!(
+            with("flushing").tone_for("coupler-drives"),
+            LampTone::Yellow
+        );
+        assert_eq!(with("locked").tone_for("coupler-drives"), LampTone::Yellow);
+        assert_eq!(with("blocked").tone_for("coupler-drives"), LampTone::Red);
+        assert_eq!(with("error").tone_for("coupler-drives"), LampTone::Red);
     }
 }
