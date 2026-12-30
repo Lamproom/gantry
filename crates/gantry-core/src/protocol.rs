@@ -520,6 +520,8 @@ impl LampFrame {
     /// Lamp-aware semantic tone overriding generic defaults for Concourse, Depot, Tannoy, and Timetable.
     pub fn tone_for(&self, id: &str) -> LampTone {
         match id {
+            // Calm means nothing waits on you: dim, as in Waybill's own drawer.
+            "waybill" if self.class.iter().all(|c| c == "calm") => LampTone::Dim,
             "depot" => {
                 let mut best_rank = 4u8;
                 let mut best_tone = None;
@@ -813,6 +815,8 @@ mod tests {
         };
         assert_eq!(tone("concourse", "recording"), LampTone::Dim);
         assert_eq!(tone("concourse", "hidden"), LampTone::Yellow);
+        assert_eq!(tone("waybill", "calm"), LampTone::Dim);
+        assert_eq!(tone("waybill", "needs-you"), LampTone::Yellow);
         assert_eq!(tone("concourse", "paused"), LampTone::Yellow);
         assert_eq!(tone("concourse", "broken"), LampTone::Red);
         assert_eq!(tone("logbook", "recording"), LampTone::Red);
