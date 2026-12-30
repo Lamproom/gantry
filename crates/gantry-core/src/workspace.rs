@@ -739,10 +739,12 @@ pub fn parse_niri_snapshot(
         if win.is_floating {
             continue;
         }
-        let ws_idx = win
+        let Some(ws_idx) = win
             .workspace_id
             .and_then(|id| ws_id_to_idx.get(&id).copied())
-            .unwrap_or(1);
+        else {
+            continue;
+        };
         if let Some(l) = win.layout.as_ref() {
             if let Some([col, _]) = l.pos_in_scrolling_layout
                 && col >= 1
@@ -772,10 +774,13 @@ pub fn parse_niri_snapshot(
     let mut ws_counts: BTreeMap<i64, usize> = BTreeMap::new();
     let mut ws_last_title: BTreeMap<i64, String> = BTreeMap::new();
     for win in raw_wins {
-        let ws_idx = win
+        // A window being dragged is on no workspace: it does not belong on the first one.
+        let Some(ws_idx) = win
             .workspace_id
             .and_then(|id| ws_id_to_idx.get(&id).copied())
-            .unwrap_or(1);
+        else {
+            continue;
+        };
         let out_origin = win
             .workspace_id
             .and_then(|id| ws_outputs.get(&id).copied())
@@ -807,7 +812,7 @@ pub fn parse_niri_snapshot(
                         size[1],
                     )
                 } else {
-                    (0.0, 0.0, size[0], size[1])
+                    (out_origin.0, out_origin.1, size[0], size[1])
                 }
             }
             None => (0.0, 0.0, 0.0, 0.0),
@@ -1231,6 +1236,11 @@ mod tests {
         let nn = parse_niri_snapshot(niri_out, niri_ws, niri_null_wins).unwrap();
         assert_eq!(nn.clients[0].x, 0.0);
         assert_eq!(nn.clients[1].x, 1260.0);
+        // A window being dragged has no workspace, and does not count on workspace 1.
+        let niri_dragged = r#"{"Ok":{"Windows":[{"id":60,"title":"a","app_id":"kitty","workspace_id":null,"is_focused":true,"is_floating":true,"is_urgent":false}]}}"#;
+        let nd = parse_niri_snapshot(niri_out, niri_ws, niri_dragged).unwrap();
+        assert!(nd.clients.is_empty());
+        assert_eq!(nd.workspaces[0].windows, 0);
         // Niri error reply must return Err rather than silently wiping workspaces.
         assert!(parse_niri_snapshot(niri_out, r#"{"Err":"boom"}"#, niri_wins).is_err());
         assert!(parse_niri_snapshot(niri_out, niri_ws, r#"{"Err":"boom"}"#).is_err());
