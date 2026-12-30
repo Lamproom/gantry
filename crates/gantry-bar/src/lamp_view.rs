@@ -3550,8 +3550,14 @@ mod tests {
         let label = |text: &str, class: &str, show: bool| {
             instrument_label("logbook", &cfg, Some(&frame(text, class)), true, show).map(|l| l.0)
         };
-        assert_eq!(label("\u{f036c} chrome", "mic", true), Some("chrome".into()));
-        assert_eq!(label("\u{f051f} 2/3", "transcribing", true), Some("2/3".into()));
+        assert_eq!(
+            label("\u{f036c} chrome", "mic", true),
+            Some("chrome".into())
+        );
+        assert_eq!(
+            label("\u{f051f} 2/3", "transcribing", true),
+            Some("2/3".into())
+        );
         assert_eq!(label("\u{f051f} 2/3", "transcribing", false), None);
         assert_eq!(label("\u{f036c} ?", "unknown", false), Some("?".into()));
         assert_eq!(label("\u{f036c}", "off", true), None);

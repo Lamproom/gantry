@@ -1237,8 +1237,7 @@ impl AnimClock {
                 inner.waiting_secs = 0.0;
                 inner.last_ambient_us = None;
             }
-            let has_continuous =
-                amb.sheen == SheenMode::Active || amb.art_playing;
+            let has_continuous = amb.sheen == SheenMode::Active || amb.art_playing;
             if has_continuous {
                 inner.last_ambient_us = None;
                 true
