@@ -1184,6 +1184,13 @@ impl AnimClock {
         }
     }
 
+    /// Drops the highlights of lamps this surface no longer shows.
+    pub fn retain_highlights(&self, keep: impl Fn(&str) -> bool) {
+        let mut inner = self.inner.borrow_mut();
+        inner.curtains.retain(|id, _| keep(id));
+        inner.refresh_pop_count();
+    }
+
     /// Seeds a highlight in its fully settled state without starting the frame clock
     /// or clobbering an in-flight transition.
     pub fn set_highlight_settled(&self, id: &str, tone: LampTone) {

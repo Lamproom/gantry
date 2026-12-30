@@ -467,8 +467,8 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
             }
             for id in lamp_order.drain(..) {
                 if let Some((frame, is_push)) = lamp_latest.remove(&id) {
-                    if is_push {
-                        record_pushed_id(&st_loop, id.as_ref());
+                    if !accept_lamp(&mut st_loop.borrow_mut(), id.as_ref(), is_push) {
+                        continue;
                     }
                     let saved = {
                         let st = st_loop.borrow();
@@ -479,7 +479,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
                             .borrow_mut()
                             .demo_saved
                             .insert(id.to_string(), Some(frame));
-                    } else if can_track_lamp(&st_loop, id.as_ref()) {
+                    } else {
                         apply_frame_highlight(&st_loop, id.as_ref(), frame);
                     }
                 }
@@ -613,21 +613,24 @@ fn apply_theme_reload(state: &Rc<RefCell<BarState>>) {
     }
 }
 
-fn can_track_lamp(state: &Rc<RefCell<BarState>>, id: &str) -> bool {
-    let st = state.borrow();
-    st.lamps_cfg.contains_key(id)
-        || st.frames.contains_key(id)
-        || st.pushed_ids.len() < MAX_UNKNOWN_PUSH_IDS
-}
-
-fn record_pushed_id(state: &Rc<RefCell<BarState>>, id: &str) {
-    let mut st = state.borrow_mut();
-    if st.pushed_ids.contains(id) {
-        return;
+/// Whether to take a frame for `id`: any configured lamp, and up to
+/// `MAX_UNKNOWN_PUSH_IDS` ids that only ever arrive as pushes. A frame still queued
+/// from a lamp that a reload removed is neither.
+fn accept_lamp(st: &mut BarState, id: &str, is_push: bool) -> bool {
+    let configured = st.lamps_cfg.contains_key(id);
+    if !is_push || st.pushed_ids.contains(id) {
+        return configured || st.pushed_ids.contains(id);
     }
-    if st.lamps_cfg.contains_key(id) || st.pushed_ids.len() < MAX_UNKNOWN_PUSH_IDS {
-        st.pushed_ids.insert(id.to_owned());
+    let unknown = st
+        .pushed_ids
+        .iter()
+        .filter(|p| !st.lamps_cfg.contains_key(*p))
+        .count();
+    if !configured && unknown >= MAX_UNKNOWN_PUSH_IDS {
+        return false;
     }
+    st.pushed_ids.insert(id.to_owned());
+    true
 }
 
 fn broadcast_lamp_update(st: &BarState, id: &str, frame: &LampFrame) {
@@ -737,7 +740,9 @@ fn sync_group_pill_visibility(slot: &SurfaceSlot, lamp_id: &str) {
 
 fn overlay_inputs_changed(id: &str, prev: Option<&LampFrame>, next: &LampFrame) -> bool {
     match id {
-        "points" => prev.is_none_or(|p| p.tooltip != next.tooltip),
+        "points" => prev.is_none_or(|p| {
+            p.tooltip != next.tooltip || p.muted_workspaces != next.muted_workspaces
+        }),
         "logbook" => prev.is_none_or(|p| {
             let rec = |f: &LampFrame| f.has_class("recording") || f.has_class("dictating");
             let mic = |f: &LampFrame| f.has_class("mic") || f.has_class("running");
@@ -837,10 +842,13 @@ fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: &str, frame: Arc<Lam
                 pill.set_visible(want_vis);
             }
         }
-        if hidden_now {
-            s.anim.sync_highlight(id, None, false);
-        } else if let HighlightTransition::Animate(next, animate) = transition {
-            s.anim.sync_highlight(id, next, animate);
+        // A monitor that hides this lamp has nothing to animate.
+        if s.lamp_widgets.contains_key(id) {
+            if hidden_now {
+                s.anim.sync_highlight(id, None, false);
+            } else if let HighlightTransition::Animate(next, animate) = transition {
+                s.anim.sync_highlight(id, next, animate);
+            }
         }
         if let (Some(ov), Some(ws)) = (overlays.as_ref(), s.ws_view.as_ref()) {
             ws.update_overlays(ov);
@@ -899,10 +907,10 @@ fn apply_frame_clear(state: &Rc<RefCell<BarState>>, id: &str) {
                 }
             }
         } else {
-            if let HighlightTransition::Animate(next, animate) = transition {
-                s.anim.sync_highlight(id, next, animate);
-            }
             if let Some(lw) = s.lamp_widgets.get(id) {
+                if let HighlightTransition::Animate(next, animate) = transition {
+                    s.anim.sync_highlight(id, next, animate);
+                }
                 lw.update(None, &pal, lamp_style, pos, height, show_value);
             }
         }
@@ -1238,7 +1246,9 @@ fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
             Reply::Ok
         }
         IpcCommand::LampPush { id, frame } => {
-            record_pushed_id(state, id.as_str());
+            if !accept_lamp(&mut state.borrow_mut(), &id, true) {
+                return error_reply("too many lamps gantry.toml does not know");
+            }
             let frame_arc = Arc::new(*frame);
             let saved = {
                 let st = state.borrow();
@@ -1246,7 +1256,7 @@ fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
             };
             if saved {
                 state.borrow_mut().demo_saved.insert(id, Some(frame_arc));
-            } else if can_track_lamp(state, id.as_str()) {
+            } else {
                 apply_frame_highlight(state, id.as_str(), frame_arc);
             }
             Reply::Ok
@@ -1261,12 +1271,14 @@ fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
                 .map(Supervisor::summaries)
                 .unwrap_or_default();
             for pid_id in &st.pushed_ids {
-                if !lamps.iter().any(|l| &l.id == pid_id) {
-                    let text = st
-                        .frames
-                        .get(pid_id)
-                        .map(|f| f.text.clone())
-                        .unwrap_or_default();
+                let text = st
+                    .frames
+                    .get(pid_id)
+                    .map(|f| f.text.clone())
+                    .unwrap_or_default();
+                if let Some(lamp) = lamps.iter_mut().find(|l| &l.id == pid_id) {
+                    lamp.text = text;
+                } else {
                     lamps.push(gantry_core::ipc::LampSummary {
                         id: pid_id.clone(),
                         pid: None,
@@ -1509,9 +1521,15 @@ fn start_demo_pulse(state: &Rc<RefCell<BarState>>, target: Option<String>) -> Re
     Reply::Ok
 }
 
-fn seed_settled_highlights(anim: &AnimClock, frames: &HashMap<String, Arc<LampFrame>>) {
+fn seed_settled_highlights(
+    anim: &AnimClock,
+    frames: &HashMap<String, Arc<LampFrame>>,
+    lamp_widgets: &HashMap<String, LampWidget>,
+) {
     for (id, frame) in frames {
-        if let Some(tone) = lamp_highlight_tone(id, Some(frame)) {
+        if lamp_widgets.contains_key(id)
+            && let Some(tone) = lamp_highlight_tone(id, Some(frame))
+        {
             anim.set_highlight_settled(id, tone);
         }
     }
@@ -1586,6 +1604,29 @@ fn populate_root_box(
     }
 }
 
+/// Drops what lamps last said when a reload removed them or gave them another command,
+/// so a removed Points or Logbook does not mark workspaces for good.
+fn forget_departed_lamps(st: &mut BarState, next: &BTreeMap<String, Arc<LampConfig>>) {
+    let gone: Vec<String> = st
+        .lamps_cfg
+        .iter()
+        .filter(|(id, old)| {
+            !st.pushed_ids.contains(*id)
+                && next
+                    .get(*id)
+                    .is_none_or(|new| new.exec.trim() != old.exec.trim())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in &gone {
+        st.frames.remove(id);
+        st.prev_highlights.remove(id);
+    }
+    for s in &st.surfaces {
+        s.anim.retain_highlights(|id| !gone.iter().any(|g| g == id));
+    }
+}
+
 /// Applies gantry.toml to the running bar. On an error the bar keeps what it has.
 fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) -> anyhow::Result<()> {
     let (mut cfg, _) = Config::load_or_default()?;
@@ -1622,6 +1663,9 @@ fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) -> anyhow::Re
             if lamps_changed {
                 sup.reconcile(&next_lamps);
             }
+        }
+        if lamps_changed {
+            forget_departed_lamps(&mut st, &next_lamps);
         }
         let geom_changed = st.cfg.position != cfg.position
             || st.cfg.margins != cfg.margins
@@ -1986,7 +2030,9 @@ fn rebuild_surface_at(state: &Rc<RefCell<BarState>>, idx: usize) {
 
     populate_root_box(&root_box, &start, center.as_ref(), &end, cfg.position);
     apply_budgets_to_widgets(&out.lamp_widgets, out.window_label.as_ref(), budgets);
-    seed_settled_highlights(&anim, &frames);
+    // A lamp that left this surface must not come back in the colors it left with.
+    anim.retain_highlights(|id| out.lamp_widgets.contains_key(id));
+    seed_settled_highlights(&anim, &frames, &out.lamp_widgets);
 
     let mut st = state.borrow_mut();
     if let Some(slot) = st.surfaces.get_mut(idx) {
@@ -3346,7 +3392,7 @@ fn run_shoot(state: &Rc<RefCell<BarState>>, out_path: PathBuf) {
     );
     populate_root_box(&root, &start, center.as_ref(), &end, cfg.position);
     apply_budgets_to_widgets(&out.lamp_widgets, out.window_label.as_ref(), budgets);
-    seed_settled_highlights(&shoot_anim, &frames);
+    seed_settled_highlights(&shoot_anim, &frames, &out.lamp_widgets);
     backdrop.append(&root);
     window.set_child(Some(&backdrop));
     window.present();
