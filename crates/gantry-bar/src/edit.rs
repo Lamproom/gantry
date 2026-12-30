@@ -44,17 +44,24 @@ fn shift_in_vec(items: &mut [String], id: &str, delta: isize) -> bool {
     false
 }
 
-/// Toggles whether `id` is parked inside the `"desk"` quiet drawer when quiet.
-pub fn toggle_quiet_park(cfg: &mut Config, lamps_cfg: &LampConfig, id: &str) {
-    let entry = cfg
-        .lamp
-        .entry(id.to_owned())
-        .or_insert_with(|| lamps_cfg.clone());
-    if entry.quiet_in.as_deref().is_some_and(|q| !q.is_empty()) {
+/// Toggles whether `id` is parked inside its group's quiet drawer when quiet.
+/// Writes only what changed, so a discovered lamp's commands stay out of the file.
+pub fn toggle_quiet_park(cfg: &mut Config, effective: &LampConfig, id: &str) {
+    // A lamp only ever parks in the drawer of the group it sits in.
+    let group = cfg
+        .layout
+        .groups
+        .iter()
+        .find(|(_, members)| members.iter().any(|m| m == id))
+        .map(|(name, _)| name.clone());
+    let Some(group) = group else { return };
+    let parked = effective.quiet_in.as_deref().is_some_and(|q| !q.is_empty());
+    let entry = cfg.lamp.entry(id.to_owned()).or_default();
+    if parked {
         entry.quiet_in = Some(String::new());
     } else {
-        entry.quiet_in = Some("desk".into());
-        if entry.quiet_classes.is_empty() {
+        entry.quiet_in = Some(group);
+        if effective.quiet_classes.is_empty() {
             entry.quiet_classes = vec!["quiet".into(), "off".into(), "armed".into()];
         }
     }
@@ -79,13 +86,21 @@ pub fn toggle_show_value(cfg: &mut Config, id: &str, currently_shown: bool) {
 pub fn save_config_atomic(cfg: &Config) -> anyhow::Result<std::path::PathBuf> {
     let path = Config::default_path()
         .ok_or_else(|| anyhow::anyhow!("cannot determine gantry.toml path"))?;
+    save_config_to(cfg, &path)?;
+    Ok(path)
+}
+
+fn save_config_to(cfg: &Config, path: &std::path::Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("toml.tmp");
+    // A stowed gantry.toml is a symlink: renaming over it would replace the link
+    // with a plain file and leave the real config stale.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension("toml.tmp");
     std::fs::write(&tmp, cfg.to_toml_pretty()?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(path)
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
 }
 
 /// Opens the live inspector popover anchored on `btn` while in `gantry edit` mode.
@@ -275,6 +290,13 @@ pub fn show_inspector_popover(
 
     pop.set_child(Some(&root));
     pop.connect_closed(|p| p.unparent());
+    // A reload can drop the button while the inspector is open.
+    let weak = pop.downgrade();
+    btn.connect_destroy(move |_| {
+        if let Some(p) = weak.upgrade().filter(|p| p.parent().is_some()) {
+            p.unparent();
+        }
+    });
     pop.popup();
 }
 
@@ -290,6 +312,51 @@ mod tests {
         assert!(reorder_lamp(&mut cfg, "coupler", -1));
         assert_eq!(cfg.layout.groups["audio"], vec!["coupler", "points"]);
         assert!(!reorder_lamp(&mut cfg, "coupler", -1));
+    }
+
+    #[test]
+    fn save_writes_through_a_stowed_symlink() {
+        let dir = std::env::temp_dir().join(format!("gantry-save-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dots")).unwrap();
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        let real = dir.join("dots/gantry.toml");
+        let link = dir.join("config/gantry.toml");
+        std::fs::write(&real, "theme = \"nord\"\n").unwrap();
+        std::os::unix::fs::symlink("../dots/gantry.toml", &link).unwrap();
+
+        let cfg = Config {
+            theme: "paper".into(),
+            ..Default::default()
+        };
+        save_config_to(&cfg, &link).unwrap();
+        let still_link = std::fs::symlink_metadata(&link).unwrap().is_symlink();
+        let saved = Config::load_from_path(&real).unwrap().theme;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(still_link);
+        assert_eq!(saved, "paper");
+    }
+
+    #[test]
+    fn quiet_park_uses_the_lamps_own_group_and_saves_no_commands() {
+        let mut cfg = Config::default();
+        let discovered = LampConfig {
+            exec: "/usr/bin/waybill bar".into(),
+            ..Default::default()
+        };
+        toggle_quiet_park(&mut cfg, &discovered, "waybill");
+        assert_eq!(cfg.lamp["waybill"].quiet_in.as_deref(), Some("lamps"));
+        assert!(cfg.lamp["waybill"].exec.is_empty());
+
+        let parked = LampConfig {
+            quiet_in: Some("lamps".into()),
+            ..discovered
+        };
+        toggle_quiet_park(&mut cfg, &parked, "waybill");
+        assert_eq!(cfg.lamp["waybill"].quiet_in.as_deref(), Some(""));
+
+        // In no group, so in no drawer.
+        toggle_quiet_park(&mut cfg, &LampConfig::default(), "tannoy");
+        assert!(!cfg.lamp.contains_key("tannoy"));
     }
 
     #[test]
