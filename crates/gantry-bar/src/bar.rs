@@ -1596,8 +1596,11 @@ fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) {
         }
         let next_lamps = wrap_lamps_cfg(effective_lamps_from(&cfg, &st.discovered));
         let lamps_changed = st.lamps_cfg != next_lamps;
-        if lamps_changed && let Some(sup) = st.supervisor.as_mut() {
-            sup.reconcile(&next_lamps);
+        if let Some(sup) = st.supervisor.as_mut() {
+            sup.set_restart_interval(cfg.lamps.restart_interval_secs);
+            if lamps_changed {
+                sup.reconcile(&next_lamps);
+            }
         }
         let geom_changed = st.cfg.position != cfg.position
             || st.cfg.margins != cfg.margins

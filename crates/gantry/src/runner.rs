@@ -13,12 +13,16 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const MAX_LAMP_LINE_BYTES: usize = 64 * 1024;
+/// A lamp that ran this long was working: its next exit is news again.
+const LAMP_SETTLED: Duration = Duration::from_secs(60);
+/// How long a lamp may take to exit after closing its stdout.
+const EOF_GRACE: Duration = Duration::from_secs(2);
 static STRIP_GSK_RENDERER: AtomicBool = AtomicBool::new(false);
 
 /// Marks that `gantry-bar` itself defaulted `GSK_RENDERER`, so spawned children
@@ -153,6 +157,25 @@ fn wait_pidfd_unreaped(pidfd: i32) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn pidfd_exits_within(pidfd: i32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let mut fds = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, and the caller keeps pidfd open for the call.
+        let rc = unsafe { libc::poll(&mut fds, 1, rem.as_millis() as libc::c_int) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return rc > 0;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LampEvent {
     pub id: Arc<str>,
@@ -193,57 +216,45 @@ impl ManagedLamp {
         }
     }
 
-    fn wait_and_join(mut self, deadline: Instant) {
-        let now = Instant::now();
-        let rem = deadline.saturating_duration_since(now);
-        let timed_out = {
-            let guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard {
-                false
-            } else {
-                let (guard, _) = self
-                    .done
-                    .1
-                    .wait_timeout_while(guard, rem, |done| !*done)
-                    .unwrap_or_else(|e| e.into_inner());
-                !*guard
-            }
-        };
-        if timed_out {
-            let guard = self.child_handle.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(h) = guard.as_ref() {
-                send_signal_handle(h, libc::SIGKILL);
-            }
-            drop(guard);
-            // Wait briefly for the reader thread after SIGKILL; detach if a setsid
-            // descendant kept stdout open so reload/quit never hangs.
-            let done_guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
-            let (done_guard, _) = self
-                .done
-                .1
-                .wait_timeout_while(done_guard, Duration::from_millis(800), |done| !*done)
-                .unwrap_or_else(|e| e.into_inner());
-            if !*done_guard {
-                let _ = self.thread.take();
-                return;
-            }
-        }
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
+    fn wait_done(&self, deadline: Instant) -> bool {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let guard = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (guard, _) = self
+            .done
+            .1
+            .wait_timeout_while(guard, rem, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *guard
+    }
+
+    fn kill(&self) {
+        let guard = self.child_handle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = guard.as_ref() {
+            send_signal_handle(h, libc::SIGKILL);
         }
     }
 }
 
-fn shutdown_batch(mut departing: Vec<ManagedLamp>) {
-    if departing.is_empty() {
-        return;
-    }
+/// Stops lamps within about a second in total, however many of them refuse to die:
+/// a reload runs this on the bar's own thread.
+fn shutdown_batch(departing: Vec<ManagedLamp>) {
     for m in &departing {
         m.signal_stop();
     }
     let deadline = Instant::now() + Duration::from_millis(200);
-    for m in departing.drain(..) {
-        m.wait_and_join(deadline);
+    for m in &departing {
+        if !m.wait_done(deadline) {
+            m.kill();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(800);
+    for mut m in departing {
+        // Detach the reader if a setsid descendant kept stdout open.
+        if m.wait_done(deadline)
+            && let Some(h) = m.thread.take()
+        {
+            let _ = h.join();
+        }
     }
 }
 
@@ -251,7 +262,7 @@ pub type EventCallback = Arc<dyn Fn(LampEvent) + Send + Sync + 'static>;
 
 pub struct Supervisor {
     lamps: HashMap<String, ManagedLamp>,
-    restart_interval: Duration,
+    restart_interval: Arc<AtomicU64>,
     on_event: EventCallback,
 }
 
@@ -259,9 +270,14 @@ impl Supervisor {
     pub fn new(restart_interval_secs: u64, on_event: EventCallback) -> Self {
         Self {
             lamps: HashMap::new(),
-            restart_interval: Duration::from_secs(restart_interval_secs.max(1)),
+            restart_interval: Arc::new(AtomicU64::new(restart_interval_secs.max(1))),
             on_event,
         }
+    }
+
+    /// Applies a reloaded `restart_interval_secs` to running lamps from their next restart.
+    pub fn set_restart_interval(&self, secs: u64) {
+        self.restart_interval.store(secs.max(1), Ordering::Relaxed);
     }
 
     /// Reconciles running lamps against `desired`. Lamps whose `exec` string is
@@ -301,7 +317,7 @@ impl Supervisor {
                 Arc::from(id.as_str()),
                 exec.to_owned(),
                 c.quiet_classes.clone(),
-                self.restart_interval,
+                Arc::clone(&self.restart_interval),
                 Arc::clone(&self.on_event),
             );
             self.lamps.insert(id.clone(), managed);
@@ -377,7 +393,7 @@ fn spawn_lamp(
     id: Arc<str>,
     exec: String,
     quiet_classes: Vec<String>,
-    restart_interval: Duration,
+    restart_interval: Arc<AtomicU64>,
     on_event: EventCallback,
 ) -> ManagedLamp {
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -396,6 +412,8 @@ fn spawn_lamp(
 
     let thread = thread::spawn(move || {
         let mut first = true;
+        // One line per run of failures: a lamp that is missing restarts every few seconds.
+        let mut reported = false;
         let mut line_buf = Vec::with_capacity(512);
         let mut last_raw = String::new();
         while !t_stop_flag.load(Ordering::Acquire) {
@@ -404,7 +422,8 @@ fn spawn_lamp(
                     let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
                     st.restarts = st.restarts.saturating_add(1);
                 }
-                if wait_interruptible(restart_interval, &t_stop) {
+                let secs = restart_interval.load(Ordering::Relaxed);
+                if wait_interruptible(Duration::from_secs(secs), &t_stop) {
                     break;
                 }
             }
@@ -426,8 +445,14 @@ fn spawn_lamp(
             }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
-                Err(_) => continue,
+                Err(e) => {
+                    if !std::mem::replace(&mut reported, true) {
+                        eprintln!("gantry-bar: lamp {t_id} did not start: {e}");
+                    }
+                    continue;
+                }
             };
+            let started = Instant::now();
 
             let child_pid = child.id();
             let handle = ChildHandle {
@@ -502,8 +527,28 @@ fn spawn_lamp(
                 }
             }
 
+            // A lamp that closed its stdout can never show anything again: replace it
+            // instead of keeping its last frame for good.
+            #[cfg(target_os = "linux")]
+            for sig in [libc::SIGTERM, libc::SIGKILL] {
+                let pidfd = t_handle
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map_or(-1, |h| h.pidfd);
+                if pidfd < 0
+                    || t_stop_flag.load(Ordering::SeqCst)
+                    || pidfd_exits_within(pidfd, EOF_GRACE)
+                {
+                    break;
+                }
+                if let Some(h) = t_handle.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    send_signal_handle(h, sig);
+                }
+            }
+
             // Keep ChildHandle populated until the child has exited (via waitid WNOWAIT
-            // on pidfd) so signal_stop/wait_and_join can kill a lamp that closed stdout
+            // on pidfd) so signal_stop/shutdown_batch can kill a lamp that closed stdout
             // without exiting, while preventing PID/pgid reuse before child.wait().
             #[cfg(target_os = "linux")]
             let pidfd = {
@@ -516,10 +561,11 @@ fn spawn_lamp(
                 hguard.as_ref().map_or(-1, |h| h.pidfd)
             };
             #[cfg(target_os = "linux")]
-            if pidfd >= 0 && wait_pidfd_unreaped(pidfd) {
+            let status = if pidfd >= 0 && wait_pidfd_unreaped(pidfd) {
                 let old_handle = t_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
-                let _ = child.wait();
+                let status = child.wait();
                 drop(old_handle);
+                status
             } else {
                 {
                     let hguard = t_handle.lock().unwrap_or_else(|e| e.into_inner());
@@ -529,12 +575,13 @@ fn spawn_lamp(
                         send_signal_handle(h, libc::SIGKILL);
                     }
                 }
-                let _ = child.wait();
+                let status = child.wait();
                 let old_handle = t_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(old_handle);
-            }
+                status
+            };
             #[cfg(not(target_os = "linux"))]
-            {
+            let status = {
                 {
                     let hguard = t_handle.lock().unwrap_or_else(|e| e.into_inner());
                     if t_stop_flag.load(Ordering::SeqCst)
@@ -543,9 +590,19 @@ fn spawn_lamp(
                         send_signal_handle(h, libc::SIGKILL);
                     }
                 }
-                let _ = child.wait();
+                let status = child.wait();
                 let old_handle = t_handle.lock().unwrap_or_else(|e| e.into_inner()).take();
                 drop(old_handle);
+                status
+            };
+            if started.elapsed() > LAMP_SETTLED {
+                reported = false;
+            }
+            if !t_stop_flag.load(Ordering::SeqCst) && !std::mem::replace(&mut reported, true) {
+                match status {
+                    Ok(st) => eprintln!("gantry-bar: lamp {t_id} exited ({st}), restarting it"),
+                    Err(e) => eprintln!("gantry-bar: lamp {t_id} was lost: {e}"),
+                }
             }
             {
                 let mut st = t_stats.lock().unwrap_or_else(|e| e.into_inner());
@@ -894,6 +951,30 @@ mod tests {
         let ev2 = rx.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(ev1.frame.text, "same");
         assert_eq!(ev2.frame.text, "next");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lamp_that_closes_stdout_is_replaced() {
+        let (tx, rx) = mpsc::channel::<LampEvent>();
+        let mut sup = Supervisor::new(
+            1,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+        let mut cfg = BTreeMap::new();
+        cfg.insert(
+            "mute".into(),
+            LampConfig {
+                exec: r#"sh -c 'echo "{\"text\":\"$$\"}"; exec >&-; sleep 30'"#.into(),
+                ..Default::default()
+            },
+        );
+        sup.reconcile(&cfg);
+        let first = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let second = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_ne!(first.frame.text, second.frame.text);
     }
 
     #[test]
