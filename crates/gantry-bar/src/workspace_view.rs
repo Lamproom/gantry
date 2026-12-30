@@ -22,9 +22,18 @@ use std::rc::Rc;
 /// Extra live cross-lamp overlay pips drawn inside workspaces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceOverlays {
-    pub muted_workspaces: Vec<i64>,
+    /// By id or name, as Points keeps them.
+    pub muted_workspaces: Vec<String>,
     /// `None` = off, `Some(true)` = recording/dictating (red), `Some(false)` = app mic (frost).
     pub mic_recording: Option<bool>,
+}
+
+impl WorkspaceOverlays {
+    fn mutes(&self, slot: &CachedSlot) -> bool {
+        self.muted_workspaces
+            .iter()
+            .any(|m| *m == slot.name || m.parse() == Ok(slot.ws_id))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +79,7 @@ struct CachedSlot {
     x: f64,
     w: f64,
     ws_id: i64,
+    name: String,
     active: bool,
     urgent: bool,
     separator_before: bool,
@@ -316,9 +326,7 @@ impl WorkspaceView {
                 }
                 if !visible_changed {
                     for s in &st.layout.slots {
-                        if st.overlays.muted_workspaces.contains(&s.ws_id)
-                            != overlays.muted_workspaces.contains(&s.ws_id)
-                        {
+                        if st.overlays.mutes(s) != overlays.mutes(s) {
                             visible_changed = true;
                             break;
                         }
@@ -510,6 +518,7 @@ fn build_layout(
             x,
             w: sw,
             ws_id: ws.id,
+            name: ws.name.clone(),
             active: ws.active,
             urgent: ws.urgent,
             separator_before: sep_before,
@@ -888,7 +897,7 @@ fn draw_static_workspaces(cr: &cairo::Context, height: f64, st: &WsViewState) {
             }
         }
 
-        if st.overlays.muted_workspaces.contains(&s.ws_id) {
+        if st.overlays.mutes(s) {
             cr.arc(s.x + s.w - 4.0, 5.0, 2.2, 0.0, 2.0 * PI);
             set_rgba(cr, pal.yellow, 1.0);
             let _ = cr.fill();

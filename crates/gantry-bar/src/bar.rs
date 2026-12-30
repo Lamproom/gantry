@@ -2262,7 +2262,14 @@ fn make_edit_pill(state: &Rc<RefCell<BarState>>, cfg: &Config) -> gtk::Box {
 fn build_ws_overlays(frames: &HashMap<String, Arc<LampFrame>>) -> WorkspaceOverlays {
     let muted_workspaces = frames
         .get("points")
-        .map(|f| parse_muted_workspaces(&f.tooltip))
+        .map(|f| {
+            if f.muted_workspaces.is_empty() {
+                // A Points older than 0.5 says it in its tooltip only.
+                parse_muted_workspaces(&f.tooltip)
+            } else {
+                f.muted_workspaces.clone()
+            }
+        })
         .unwrap_or_default();
     let mic_recording = frames.get("logbook").and_then(|f| {
         if f.has_class("recording") || f.has_class("dictating") {

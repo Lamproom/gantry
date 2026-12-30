@@ -2561,7 +2561,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 if inverted {
                     pal.ink
                 } else if muted {
-                    pal.yellow
+                    pal.dim
                 } else {
                     pal.frost
                 },
@@ -2576,7 +2576,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 if inverted {
                     pal.ink
                 } else if muted {
-                    pal.yellow
+                    pal.dim
                 } else {
                     pal.bright
                 },

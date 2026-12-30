@@ -260,21 +260,18 @@ pub fn rewrite_window_title(class: &str, title: &str) -> String {
     rewrite_window_title_cow(class, title).into_owned()
 }
 
-/// Extracts workspace IDs from Points' tooltip line (`Muted workspaces: 10, 3`).
-pub fn parse_muted_workspaces(points_tooltip: &str) -> Vec<i64> {
-    let mut out = Vec::new();
+/// Extracts workspace ids and names from Points' tooltip line (`Muted workspaces: 10, 3`).
+pub fn parse_muted_workspaces(points_tooltip: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     for line in points_tooltip.lines() {
         if let Some(rest) = line.trim().strip_prefix("Muted workspaces:") {
-            for tok in rest.split([',', ' ', '\t']) {
-                if let Ok(id) = tok.trim().parse::<i64>()
-                    && !out.contains(&id)
-                {
-                    out.push(id);
+            for tok in rest.split(',').map(str::trim) {
+                if !tok.is_empty() && !out.iter().any(|o| o == tok) {
+                    out.push(tok.to_owned());
                 }
             }
         }
     }
-    out.sort_unstable();
     out
 }
 
@@ -1187,8 +1184,10 @@ mod tests {
             "  #eng"
         );
         assert_eq!(
-            parse_muted_workspaces("Output: Desk 50%\nMuted workspaces: 10, 3\nLast: 09:25"),
-            vec![3, 10]
+            parse_muted_workspaces(
+                "Output: Desk 50%\nMuted workspaces: 10, chat room\nLast: 09:25"
+            ),
+            vec!["10", "chat room"]
         );
         assert_eq!(
             parse_hypr_active_window(r#"{"address":"0xabc","class":"kitty","title":"sh"}"#),

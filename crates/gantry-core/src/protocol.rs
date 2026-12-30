@@ -168,6 +168,9 @@ pub struct LampFrame {
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol: Option<f64>,
+    /// Points: the workspaces whose apps are held, by id or name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub muted_workspaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bat: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
