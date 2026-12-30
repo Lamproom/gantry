@@ -175,6 +175,9 @@ struct CachedLampVisual {
     strip: Option<Box<DayStrip>>,
 }
 
+/// Three empty tracks: Roundhouse is offline, or not heard from yet.
+const NO_RINGS: [f64; 3] = [-1.0; 3];
+
 impl Default for CachedLampVisual {
     fn default() -> Self {
         Self {
@@ -185,7 +188,7 @@ impl Default for CachedLampVisual {
             is_playing: false,
             has_chrome: false,
             progress: None,
-            rings: [0.14, 0.30, 0.22],
+            rings: NO_RINGS,
             aspect: SwitchyardAspect::Green,
             tablet_aspect: TabletAspect::Off,
             tablet_pct: None,
@@ -340,9 +343,9 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
     let rings = if id == "roundhouse" {
         frame
             .and_then(LampFrame::inferred_roundhouse_rings)
-            .unwrap_or([0.14, 0.30, 0.22])
+            .unwrap_or(NO_RINGS)
     } else {
-        [0.14, 0.30, 0.22]
+        NO_RINGS
     };
     let aspect = if id == "switchyard" {
         match frame.and_then(|f| f.aspect.as_deref()) {
@@ -2032,7 +2035,11 @@ fn instrument_label(
         return (!has_canvas).then(|| (lcfg.icon.clone().unwrap_or_else(|| id.to_owned()), false));
     };
     match id {
-        "roundhouse" | "broker" | "tender" | "switchyard" => show_value
+        "roundhouse" => show_value
+            .then(|| f.roundhouse_pin())
+            .flatten()
+            .map(|b| (b, false)),
+        "broker" | "tender" | "switchyard" => show_value
             .then(|| f.inferred_count_badge_cow().map(Cow::into_owned))
             .flatten()
             .map(|b| (b, false)),
@@ -2400,19 +2407,23 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             }
             let _ = cr.stroke();
 
+            // Roundhouse's lamp says when a reading is trouble: a build at 100% CPU is not.
             let calm_colors = [(pal.fg, 0.65), (pal.frost, 0.85), (pal.blue, 0.75)];
             for (idx, (&ratio, &(base_c, base_a))) in
                 v.rings.iter().zip(calm_colors.iter()).enumerate()
             {
+                if ratio < 0.0 {
+                    continue;
+                }
                 let r = 9.6 - idx as f64 * 3.0;
                 let span = (PI * 1.5) * ratio.clamp(0.05, 1.0);
                 let (rc, ra) = if inverted {
                     (pal.ink, 0.94)
-                } else if tone == LampTone::Red || ratio >= 0.90 {
+                } else if tone == LampTone::Red {
                     (pal.red, 0.95)
-                } else if tone == LampTone::Orange || ratio >= 0.80 {
+                } else if tone == LampTone::Orange {
                     (pal.orange, 0.95)
-                } else if tone == LampTone::Yellow || ratio >= 0.75 {
+                } else if tone == LampTone::Yellow {
                     (pal.yellow, 0.95)
                 } else {
                     (base_c, base_a)
@@ -3311,7 +3322,7 @@ mod tests {
             None
         );
 
-        for id in ["broker", "roundhouse", "tender", "switchyard"] {
+        for id in ["broker", "tender", "switchyard"] {
             let f = frame("● 2", "frost");
             assert_eq!(
                 instrument_label(id, &cfg, Some(&f), true, true),
@@ -3319,6 +3330,15 @@ mod tests {
             );
             assert_eq!(instrument_label(id, &cfg, Some(&f), true, false), None);
         }
+        let pinned = frame("● 54°", "calm");
+        assert_eq!(
+            instrument_label("roundhouse", &cfg, Some(&pinned), true, true),
+            Some(("54°".into(), false))
+        );
+        assert_eq!(
+            instrument_label("roundhouse", &cfg, Some(&pinned), true, false),
+            None
+        );
         let rec = frame("\u{f044a} 3", "recording");
         assert_eq!(
             instrument_label("logbook", &cfg, Some(&rec), true, true),

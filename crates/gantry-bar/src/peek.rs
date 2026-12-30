@@ -241,10 +241,12 @@ impl PeekWidgets {
             if data.id.as_ref() == "roundhouse"
                 && let Some([cpu, mem, gpu]) = f.inferred_roundhouse_rings()
             {
-                metrics[0] = Some(("CPU", cpu));
-                metrics[1] = Some(("MEM", mem));
-                metrics[2] = Some(("GPU", gpu));
-                count = 3;
+                for (name, v) in [("CPU", cpu), ("MEM", mem), ("GPU", gpu)] {
+                    if v >= 0.0 {
+                        metrics[count] = Some((name, v));
+                        count += 1;
+                    }
+                }
             } else if data.id.as_ref() == "tender" {
                 tender_tanks = f.inferred_tender_tanks_cow();
                 for (i, t) in tender_tanks.iter().take(MAX_METRIC_ROWS).enumerate() {

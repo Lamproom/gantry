@@ -367,14 +367,16 @@ impl LampFrame {
         self.percentage.map(|p| (p / 100.0).clamp(0.0, 1.0))
     }
 
-    /// Returns `[cpu, mem, gpu]` ratios (`0.0..=1.0`) for Roundhouse from `rings` or tooltip.
+    /// Returns `[cpu, mem, gpu]` ratios (`0.0..=1.0`) for Roundhouse from `rings`, or from the
+    /// tooltip of a Roundhouse older than 0.13. `-1.0` is a part with no reading, and `None` is
+    /// no reading at all (offline).
     pub fn inferred_roundhouse_rings(&self) -> Option<[f64; 3]> {
-        if self.rings.len() >= 3 {
-            return Some([
-                self.rings[0].clamp(0.0, 1.0),
-                self.rings[1].clamp(0.0, 1.0),
-                self.rings[2].clamp(0.0, 1.0),
-            ]);
+        if self.has_class("offline") {
+            return None;
+        }
+        if let [cpu, mem, gpu, ..] = self.rings[..] {
+            let ratio = |v: f64| if v >= 0.0 { v.min(1.0) } else { -1.0 };
+            return Some([cpu, mem, gpu].map(ratio));
         }
         let mut cpu = None;
         let mut mem = None;
@@ -400,7 +402,7 @@ impl LampFrame {
             }
         }
         if cpu.is_some() || mem.is_some() || gpu.is_some() {
-            Some([cpu.unwrap_or(0.15), mem.unwrap_or(0.3), gpu.unwrap_or(0.1)])
+            Some([cpu, mem, gpu].map(|v| v.unwrap_or(-1.0)))
         } else {
             None
         }
@@ -511,6 +513,15 @@ impl LampFrame {
                     .then(|| Cow::Owned(tok.to_owned()))
             }
         }
+    }
+
+    /// Returns the reading Roundhouse is pinned to show beside its lamp (`"54°"`, `"43%"`).
+    pub fn roundhouse_pin(&self) -> Option<String> {
+        let (_, body) = self.split_icon_and_text_ref();
+        let plain = Self::strip_pango_cow(body);
+        let tok = plain.split_whitespace().last()?;
+        let digits = tok.strip_suffix(['°', '%'])?;
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| tok.to_owned())
     }
 
     /// Extracts a numeric badge suffix from `text` (e.g. `"● 8"` -> `Some("8")`).
@@ -892,6 +903,22 @@ mod tests {
         assert!((rings[0] - 0.13).abs() < 0.001);
         assert!((rings[1] - 0.30).abs() < 0.001);
         assert!((rings[2] - 0.33).abs() < 0.001);
+
+        // A part nobody read is not a guess, and offline is no reading.
+        let no_gpu = LampFrame::parse_line(
+            r#"{"text":"● 54°","class":"calm","tooltip":"CPU 99%","rings":[0.2,0.5,-1]}"#,
+        )
+        .unwrap();
+        assert_eq!(no_gpu.inferred_roundhouse_rings(), Some([0.2, 0.5, -1.0]));
+        assert_eq!(no_gpu.roundhouse_pin().as_deref(), Some("54°"));
+        let offline = LampFrame {
+            text: "●".into(),
+            class: ClassField::One("offline".into()),
+            tooltip: "CPU 13%".into(),
+            ..Default::default()
+        };
+        assert_eq!(offline.inferred_roundhouse_rings(), None);
+        assert_eq!(offline.roundhouse_pin(), None);
 
         let tender = LampFrame {
             tooltip: "Antigravity 5h (NB2): ~92 / ~107 left\nElevenLabs: 23 / 121,146\nSuno: 8,720 / 10,000\nMeshy: 25 / 3,000".into(),
