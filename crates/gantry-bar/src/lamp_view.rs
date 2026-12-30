@@ -2638,7 +2638,8 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             );
             let _ = cr.fill();
             let knob_r = 3.5;
-            let knob_x = (track_x + fw).clamp(track_x + knob_r, w - 1.0 - knob_r);
+            let knob_min = track_x + knob_r;
+            let knob_x = (track_x + fw).clamp(knob_min, (w - 1.0 - knob_r).max(knob_min));
             cr.arc(knob_x, cy, knob_r, 0.0, 2.0 * PI);
             set_rgba(
                 cr,
@@ -2997,11 +2998,17 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             } else if let Some(pct) = v.freight_pct {
                 let fill_w = (15.0 * (pct as f64 / 100.0)).clamp(2.0, 15.0);
                 rounded_rect(cr, 3.5, cy - 3.5, fill_w, 5.5, 0.9);
-                set_rgba(cr, if inverted { pal.ink } else { pal.frost }, 0.92);
+                // On a red pill the car is solid ink, so its load is cut out of it.
+                set_rgba(cr, if inverted { pal.red } else { pal.frost }, 0.92);
                 let _ = cr.fill();
             } else {
                 rounded_rect(cr, 7.5, cy - 4.0, 7.0, 6.5, 0.9);
-                set_rgba(cr, outline, if inverted { 0.85 } else { 0.45 });
+                let (load, alpha) = if inverted {
+                    (pal.red, 0.92)
+                } else {
+                    (outline, 0.45)
+                };
+                set_rgba(cr, load, alpha);
                 let _ = cr.fill();
                 if v.freight_mounted {
                     cr.arc(11.0, cy - 0.8, 1.5, 0.0, 2.0 * PI);
