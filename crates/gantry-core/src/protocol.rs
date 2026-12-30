@@ -175,6 +175,9 @@ pub struct LampFrame {
     pub bat: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kelvin: Option<u32>,
+    /// Coupler (0.7): whether any key light is on; absent with no lights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lights_on: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip: Option<Box<DayStrip>>,
 }
@@ -479,8 +482,12 @@ impl LampFrame {
         self.text.split_whitespace().find_map(parse_exact_pct)
     }
 
-    /// Returns true if Coupler key lights appear on.
+    /// Whether Coupler's key lights are on: its own word, or read off the
+    /// tooltip of a Coupler older than 0.7.
     pub fn inferred_coupler_lights_on(&self) -> bool {
+        if let Some(on) = self.lights_on {
+            return on;
+        }
         if self.kelvin.is_some() {
             return true;
         }

@@ -160,7 +160,11 @@ struct CachedLampVisual {
     tanks: Vec<Tank>,
     points_vol: f64,
     points_muted: bool,
-    coupler_bat: f64,
+    /// `None` with no reading: the gauge is drawn empty.
+    coupler_bat: Option<f64>,
+    coupler_tone: LampTone,
+    /// Bluetooth is off or missing: the gauge is crossed out.
+    coupler_off: bool,
     coupler_lights_on: bool,
     drives_aspect: DrivesAspect,
     depot_light: bool,
@@ -195,7 +199,9 @@ impl Default for CachedLampVisual {
             tanks: Vec::new(),
             points_vol: 0.5,
             points_muted: false,
-            coupler_bat: 0.8,
+            coupler_bat: None,
+            coupler_tone: LampTone::Dim,
+            coupler_off: false,
             coupler_lights_on: false,
             drives_aspect: DrivesAspect::Quiet,
             depot_light: false,
@@ -244,6 +250,8 @@ impl CachedLampVisual {
                     }
                     "coupler" => {
                         self.coupler_bat == other.coupler_bat
+                            && self.coupler_tone == other.coupler_tone
+                            && self.coupler_off == other.coupler_off
                             && self.coupler_lights_on == other.coupler_lights_on
                     }
                     "coupler-drives" => self.drives_aspect == other.drives_aspect,
@@ -384,15 +392,15 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
     } else {
         (0.5, false)
     };
-    let (coupler_bat, coupler_lights_on) = if id == "coupler" {
-        let bat = frame
-            .and_then(LampFrame::inferred_coupler_bat)
-            .unwrap_or(0.8);
-        let on = frame.is_some_and(LampFrame::inferred_coupler_lights_on);
-        (bat, on)
-    } else {
-        (0.8, false)
-    };
+    let coupler = frame.filter(|_| id == "coupler");
+    let coupler_bat = coupler.and_then(LampFrame::inferred_coupler_bat);
+    let coupler_tone = coupler.map_or(LampTone::Dim, LampFrame::tone);
+    let coupler_off = coupler.is_some_and(|f| {
+        ["bluetooth-off", "bluetooth-missing", "offline"]
+            .iter()
+            .any(|c| f.has_class(c))
+    });
+    let coupler_lights_on = coupler.is_some_and(LampFrame::inferred_coupler_lights_on);
     let drives_aspect = if id == "coupler-drives" {
         match frame {
             Some(f) if f.has_class("blocked") || f.has_class("error") || f.has_class("red") => {
@@ -491,6 +499,8 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         points_vol,
         points_muted,
         coupler_bat,
+        coupler_tone,
+        coupler_off,
         coupler_lights_on,
         drives_aspect,
         depot_light,
@@ -2635,7 +2645,6 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let _ = cr.fill();
         }
         "coupler" => {
-            let bat = v.coupler_bat;
             let outline = if inverted { pal.ink } else { pal.dim };
             rounded_rect(cr, 1.2, cy - 5.5, 16.8, 11.0, 2.3);
             set_rgba(cr, outline, if inverted { 0.94 } else { 0.78 });
@@ -2644,19 +2653,27 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             rounded_rect(cr, 19.0, cy - 2.5, 2.0, 5.0, 0.8);
             set_rgba(cr, outline, if inverted { 0.94 } else { 0.78 });
             let _ = cr.fill();
-            let (bc, ba) = if inverted {
-                (pal.ink, 0.94)
-            } else if bat < 0.15 {
-                (pal.red, 0.95)
-            } else if bat < 0.30 {
-                (pal.yellow, 0.95)
-            } else {
-                (pal.fg, 0.72)
-            };
-            let bw = (12.8 * bat.clamp(0.08, 1.0)).max(2.4);
-            rounded_rect(cr, 3.2, cy - 3.5, bw, 7.0, 1.2);
-            set_rgba(cr, bc, ba);
-            let _ = cr.fill();
+            if let Some(bat) = v.coupler_bat {
+                // Coupler decides what is low (its thresholds and hours left are the user's).
+                let (bc, ba) = match v.coupler_tone {
+                    _ if inverted => (pal.ink, 0.94),
+                    LampTone::Red => (pal.red, 0.95),
+                    LampTone::Yellow => (pal.yellow, 0.95),
+                    LampTone::Frost => (pal.frost, 0.90),
+                    _ => (pal.fg, 0.72),
+                };
+                let bw = (12.8 * bat.clamp(0.08, 1.0)).max(2.4);
+                rounded_rect(cr, 3.2, cy - 3.5, bw, 7.0, 1.2);
+                set_rgba(cr, bc, ba);
+                let _ = cr.fill();
+            }
+            if v.coupler_off {
+                cr.move_to(4.4, cy + 7.2);
+                cr.line_to(15.0, cy - 7.2);
+                cr.set_line_width(1.4);
+                set_rgba(cr, outline, 0.94);
+                let _ = cr.stroke();
+            }
             if v.coupler_lights_on {
                 cr.arc(18.6, cy - 5.8, 3.1, 0.0, 2.0 * PI);
                 set_rgba(cr, if inverted { pal.red } else { pal.well_bg }, 0.95);
@@ -3228,6 +3245,30 @@ mod tests {
                 false
             ),
             ("\u{f0581} nothing".into(), false)
+        );
+    }
+
+    #[test]
+    fn coupler_gauge_shows_only_what_coupler_says() {
+        assert_eq!(compute_visual("coupler", None).coupler_bat, None);
+        let off = LampFrame {
+            class: ClassField::Many(vec!["quiet".into(), "bluetooth-off".into()]),
+            lights_on: Some(false),
+            tooltip: "Key lights on".into(),
+            ..Default::default()
+        };
+        let v = compute_visual("coupler", Some(&off));
+        assert!(v.coupler_bat.is_none() && v.coupler_off && !v.coupler_lights_on);
+        // 60% can still be amber: it will not last the day.
+        let short = LampFrame {
+            class: ClassField::One("amber".into()),
+            percentage: Some(60.0),
+            ..Default::default()
+        };
+        let v = compute_visual("coupler", Some(&short));
+        assert_eq!(
+            (v.coupler_bat, v.coupler_tone),
+            (Some(0.6), LampTone::Yellow)
         );
     }
 
