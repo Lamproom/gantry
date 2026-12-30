@@ -557,14 +557,18 @@ impl LampFrame {
             // being saved), not a live microphone or screen as in Logbook.
             "concourse" if self.class.iter().all(|c| c == "recording") => LampTone::Dim,
             "timetable" => {
-                let mut best_rank = 4u8;
+                let mut best_rank = 5u8;
                 let mut best_tone = None;
                 for c in self.class.iter() {
                     let (rank, tone) = match c {
                         "now" => return LampTone::Red,
-                        "soon" => (1, LampTone::Yellow),
-                        "next" => (2, LampTone::Frost),
-                        "away" => (3, LampTone::Green),
+                        // An agenda that is out of date or read with the wrong settings is
+                        // said before a meeting it may have wrong.
+                        "soon" | "config-error" => (1, LampTone::Yellow),
+                        "stale" => (2, LampTone::Orange),
+                        "next" => (3, LampTone::Frost),
+                        // As in Timetable's drawer: violet is quiet and away.
+                        "away" => (4, LampTone::Purple),
                         _ => continue,
                     };
                     if rank < best_rank {
@@ -826,7 +830,20 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(f2.tone(), LampTone::Dim);
-        assert_eq!(f2.tone_for("timetable"), LampTone::Green);
+        assert_eq!(f2.tone_for("timetable"), LampTone::Purple);
+        let timetable = |c: &str| {
+            LampFrame {
+                class: ClassField::One(c.into()),
+                ..Default::default()
+            }
+            .tone_for("timetable")
+        };
+        assert_eq!(timetable("next"), LampTone::Frost);
+        assert_eq!(timetable("next stale"), LampTone::Orange);
+        assert_eq!(timetable("quiet away stale"), LampTone::Orange);
+        assert_eq!(timetable("soon stale"), LampTone::Yellow);
+        assert_eq!(timetable("free config-error"), LampTone::Yellow);
+        assert_eq!(timetable("now stale config-error"), LampTone::Red);
 
         let playing = LampFrame {
             class: ClassField::One("playing progress-50".into()),
