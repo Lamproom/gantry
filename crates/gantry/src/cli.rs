@@ -4,10 +4,12 @@ use anyhow::{Context, Result, bail};
 use gantry_core::config::Config;
 use gantry_core::discover::{config_from_discovered, discover_system_path};
 use gantry_core::ipc::{Command as IpcCommand, Reply, lamps_socket_path, socket_path};
+use gantry_core::protocol::LampFrame;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 
 pub fn run_cli(args: &[String]) -> Result<()> {
     let sub = args.first().map(String::as_str).unwrap_or("run");
@@ -236,7 +238,11 @@ fn cmd_doctor() -> Result<()> {
         Err(e) => println!("config     : error ({e})"),
     }
     let found = discover_system_path();
-    println!("lamproom   : {} of 16 apps found in PATH", found.len());
+    println!(
+        "lamproom   : {} of {} apps found in PATH",
+        found.len(),
+        bar_anchor::catalog::lamps().count()
+    );
     let gtk_ok = Command::new("pkg-config")
         .args(["--exists", "gtk4", "gtk4-layer-shell-0"])
         .status()
@@ -286,10 +292,16 @@ fn cmd_push(args: &[String]) -> Result<()> {
     let (Some(id), Some(json)) = (args.first(), args.get(1)) else {
         bail!("usage: gantry push <lamp-id> '<json-frame>'");
     };
+    if id.trim().is_empty() {
+        bail!("the lamp id is empty");
+    }
     let frame: serde_json::Value = serde_json::from_str(json).context("invalid frame JSON")?;
+    // lamps.sock answers nothing, so a frame the bar would drop is refused here.
+    serde_json::from_value::<LampFrame>(frame.clone()).context("not a lamp frame")?;
     let path = lamps_socket_path().context("no runtime directory for lamps.sock")?;
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("gantry lamps.sock is not listening ({})", path.display()))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let payload = serde_json::json!({ "id": id, "frame": frame });
     writeln!(stream, "{payload}")?;
     stream.flush()?;
@@ -297,16 +309,36 @@ fn cmd_push(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The first line of what a lamp shows, without Tannoy's cover art prefix.
+fn status_text(raw: &str) -> String {
+    let frame = LampFrame {
+        text: raw.to_owned(),
+        ..Default::default()
+    };
+    let (_, body) = frame.split_icon_and_text_ref();
+    LampFrame::strip_pango(body)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn send_command(cmd: &IpcCommand) -> Result<Reply> {
     let path = socket_path().context("no runtime directory for gantry socket")?;
     let mut stream = UnixStream::connect(&path)
         .with_context(|| format!("gantry is not running ({})", path.display()))?;
+    // A bar that hangs must not hang its callers. A reload waits for lamps that
+    // are slow to stop, so this is generous.
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     let line = serde_json::to_string(cmd)?;
     writeln!(stream, "{line}")?;
     stream.flush()?;
     let mut reader = BufReader::new(stream);
     let mut buf = String::new();
-    reader.read_line(&mut buf)?;
+    reader
+        .read_line(&mut buf)
+        .context("gantry did not answer")?;
     serde_json::from_str(buf.trim()).context("invalid reply from gantry")
 }
 
@@ -349,7 +381,7 @@ fn cmd_status(args: &[String]) -> Result<()> {
                         l.rss_kib as f64 / 1024.0,
                         l.quiet,
                         l.last_latency_us,
-                        l.text
+                        status_text(&l.text)
                     );
                 }
             }

@@ -223,10 +223,10 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         };
     }
     if let Some(ws) = &opts.ws_style_override {
-        cfg.workspaces.style = parse_ws_style(ws);
+        cfg.workspaces.style = parse_ws_style(ws).unwrap_or_default();
     }
     if let Some(ls) = &opts.lamp_style_override {
-        cfg.lamps.style = parse_lamp_style(ls);
+        cfg.lamps.style = parse_lamp_style(ls).unwrap_or_default();
     }
 
     let discovered = if cfg.suite.eq_ignore_ascii_case("auto") {
@@ -456,7 +456,9 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
                 break;
             }
             if reload_cfg {
-                apply_reload(&st_loop, false);
+                if let Err(e) = apply_reload(&st_loop, false) {
+                    eprintln!("gantry-bar: gantry.toml not applied: {e:#}");
+                }
             } else if reload_theme {
                 apply_theme_reload(&st_loop);
             }
@@ -1132,23 +1134,37 @@ fn flush_hidden_dirty(state: &Rc<RefCell<BarState>>) {
     }
 }
 
+fn error_reply(message: impl Into<String>) -> Reply {
+    Reply::Error {
+        message: message.into(),
+    }
+}
+
 fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
     match cmd {
         IpcCommand::Ping => Reply::Pong,
-        IpcCommand::Reload => {
-            apply_reload(state, true);
-            Reply::Ok
-        }
+        IpcCommand::Reload => match apply_reload(state, true) {
+            Ok(()) => Reply::Ok,
+            Err(e) => error_reply(format!("{e:#}")),
+        },
         IpcCommand::SetTheme { name } => {
             let mut st = state.borrow_mut();
-            if st.cfg.theme == "lamproom" {
-                if let Some(id) = bar_anchor::palette::ThemeId::parse(&name)
-                    && bar_anchor::palette::active_theme() != id
-                {
-                    let _ = bar_anchor::palette::write_active(id);
+            let key = name.trim().to_ascii_lowercase();
+            let current = st.cfg.theme.trim().to_ascii_lowercase();
+            match bar_anchor::palette::ThemeId::parse(&key) {
+                // Following the suite: change the suite's theme, not just the bar's.
+                Some(id) if matches!(current.as_str(), "lamproom" | "auto") => {
+                    if bar_anchor::palette::active_theme() != id
+                        && let Err(e) = bar_anchor::palette::write_active(id)
+                    {
+                        return error_reply(format!("could not save the theme: {e:#}"));
+                    }
                 }
-            } else {
-                st.cfg.theme = name;
+                Some(_) => st.cfg.theme = key,
+                None if matches!(key.as_str(), "daypress" | "lamproom" | "auto") => {
+                    st.cfg.theme = key;
+                }
+                None => return error_reply(format!("unknown theme '{name}'")),
             }
             if refresh_palette(&mut st) {
                 if st.visible {
@@ -1160,8 +1176,10 @@ fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
             Reply::Ok
         }
         IpcCommand::SetWorkspaceStyle { style } => {
+            let Some(next_style) = parse_ws_style(&style) else {
+                return error_reply(format!("unknown workspace style '{style}'"));
+            };
             let mut st = state.borrow_mut();
-            let next_style = parse_ws_style(&style);
             st.cfg.workspaces.style = next_style;
             st.track_heat
                 .store(next_style == WorkspaceStyle::Heat, Ordering::Relaxed);
@@ -1173,8 +1191,10 @@ fn handle_ipc_command(state: &Rc<RefCell<BarState>>, cmd: IpcCommand) -> Reply {
             Reply::Ok
         }
         IpcCommand::SetLampStyle { style } => {
+            let Some(next_style) = parse_lamp_style(&style) else {
+                return error_reply(format!("unknown lamp style '{style}'"));
+            };
             let mut st = state.borrow_mut();
-            let next_style = parse_lamp_style(&style);
             st.cfg.lamps.style = next_style;
             let pal = st.palette_rgba;
             let pos = st.cfg.position;
@@ -1566,10 +1586,9 @@ fn populate_root_box(
     }
 }
 
-fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) {
-    let Ok((mut cfg, _)) = Config::load_or_default() else {
-        return;
-    };
+/// Applies gantry.toml to the running bar. On an error the bar keeps what it has.
+fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) -> anyhow::Result<()> {
+    let (mut cfg, _) = Config::load_or_default()?;
     let need_rerender = {
         let mut st = state.borrow_mut();
         if let Some(t) = &st.opts.theme_override {
@@ -1583,10 +1602,10 @@ fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) {
             };
         }
         if let Some(ws) = &st.opts.ws_style_override {
-            cfg.workspaces.style = parse_ws_style(ws);
+            cfg.workspaces.style = parse_ws_style(ws).unwrap_or_default();
         }
         if let Some(ls) = &st.opts.lamp_style_override {
-            cfg.lamps.style = parse_lamp_style(ls);
+            cfg.lamps.style = parse_lamp_style(ls).unwrap_or_default();
         }
         let suite_changed = !st.cfg.suite.eq_ignore_ascii_case(&cfg.suite);
         if suite_changed || force_rescan {
@@ -1667,6 +1686,7 @@ fn apply_reload(state: &Rc<RefCell<BarState>>, force_rescan: bool) {
     if need_rerender {
         rerender_all(state);
     }
+    Ok(())
 }
 
 fn reconcile_monitors(state: &Rc<RefCell<BarState>>) {
@@ -2291,23 +2311,25 @@ fn build_ws_overlays(frames: &HashMap<String, Arc<LampFrame>>) -> WorkspaceOverl
     }
 }
 
-fn parse_ws_style(s: &str) -> WorkspaceStyle {
-    match s.trim().to_ascii_lowercase().as_str() {
+fn parse_ws_style(s: &str) -> Option<WorkspaceStyle> {
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "tape" => WorkspaceStyle::Tape,
         "rail" => WorkspaceStyle::Rail,
         "shapes" => WorkspaceStyle::Shapes,
         "blueprint" => WorkspaceStyle::Blueprint,
         "heat" => WorkspaceStyle::Heat,
         "text" => WorkspaceStyle::Text,
-        _ => WorkspaceStyle::Tape,
-    }
+        _ => return None,
+    })
 }
 
-fn parse_lamp_style(s: &str) -> LampStyle {
-    match s.trim().to_ascii_lowercase().as_str() {
+fn parse_lamp_style(s: &str) -> Option<LampStyle> {
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "instruments" => LampStyle::Instruments,
         "waybar" => LampStyle::Waybar,
         "fresnel" => LampStyle::Fresnel,
-        _ => LampStyle::Instruments,
-    }
+        _ => return None,
+    })
 }
 
 fn active_window_class_title<'a>(
