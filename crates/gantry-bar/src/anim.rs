@@ -150,7 +150,7 @@ impl DrawBatch {
             || self
                 .bg_draws
                 .iter()
-                .any(|w| w.is_mapped() || !w.is_visible())
+                .any(|w| w.is_mapped() || !w.get_visible())
             || self.canvas_draws.iter().any(gtk::Widget::is_mapped)
             || self.art_draws.iter().any(gtk::Widget::is_mapped)
             || self.allocs.iter().any(gtk::Widget::is_mapped)
@@ -165,7 +165,7 @@ impl DrawBatch {
             did_queue = true;
         }
         for bg in self.bg_draws.drain(..) {
-            if !bg.is_visible() {
+            if !bg.get_visible() {
                 bg.set_visible(true);
             }
             if bg.is_mapped() {
@@ -174,7 +174,7 @@ impl DrawBatch {
             }
         }
         for bg in self.bg_hides.drain(..) {
-            if bg.is_visible() {
+            if bg.get_visible() {
                 bg.set_visible(false);
             }
         }
@@ -1106,7 +1106,7 @@ impl AnimClock {
             (poke, bg_show, bg_hide)
         };
         if let Some(bg) = show_bg {
-            if !bg.is_visible() {
+            if !bg.get_visible() {
                 bg.set_visible(true);
             }
             if bg.is_mapped() {
@@ -1114,7 +1114,7 @@ impl AnimClock {
             }
         }
         if let Some(bg) = hide_bg
-            && bg.is_visible()
+            && bg.get_visible()
         {
             bg.set_visible(false);
         }
@@ -1170,7 +1170,7 @@ impl AnimClock {
             (bg_show, bg_hide)
         };
         if let Some(bg) = show_bg {
-            if !bg.is_visible() {
+            if !bg.get_visible() {
                 bg.set_visible(true);
             }
             if bg.is_mapped() {
@@ -1178,7 +1178,7 @@ impl AnimClock {
             }
         }
         if let Some(bg) = hide_bg
-            && bg.is_visible()
+            && bg.get_visible()
         {
             bg.set_visible(false);
         }

@@ -2667,7 +2667,8 @@ fn update_window_label(lbl: &gtk::Label, hypr: &WorkspaceSnapshot, mon_name: &st
     }
     if let Some(parent) = lbl.parent() {
         let vis = max_chars > 2 && !text.is_empty();
-        if parent.is_visible() != vis {
+        // Its own flag: is_visible() is false for everything in a hidden bar.
+        if parent.get_visible() != vis {
             parent.set_visible(vis);
         }
     }

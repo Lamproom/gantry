@@ -1428,7 +1428,7 @@ impl LampWidget {
         let (revealer, actions_box, slots_rc) = self.ensure_actions_bundle();
         if has_actions {
             self.container.add_css_class("gantry-lamp-capsule");
-            if !revealer.is_visible() {
+            if !revealer.get_visible() {
                 revealer.set_visible(true);
             }
             revealer.set_reveal_child(true);

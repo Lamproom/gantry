@@ -1954,7 +1954,7 @@ impl TrayPillController {
             .collect();
 
         if visible_items.is_empty() && !show_steam {
-            if self.pill.is_visible() {
+            if self.pill.get_visible() {
                 self.pill.set_visible(false);
             }
             // Drop removed buttons (closing any active popover parented to them).
@@ -2114,7 +2114,7 @@ impl TrayPillController {
         }
         self.order = new_order;
 
-        if !self.pill.is_visible() {
+        if !self.pill.get_visible() {
             self.pill.set_visible(true);
         }
         true
