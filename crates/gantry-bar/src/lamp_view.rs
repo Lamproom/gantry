@@ -112,6 +112,8 @@ enum SwitchyardAspect {
     Amber,
     #[default]
     Green,
+    /// No light: Switchyard does not answer.
+    Dark,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -347,7 +349,10 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
     } else {
         NO_RINGS
     };
-    let aspect = if id == "switchyard" {
+    let aspect = if id == "switchyard" && frame.is_none_or(|f| f.has_class("offline")) {
+        // Nobody to ask is not "all quiet".
+        SwitchyardAspect::Dark
+    } else if id == "switchyard" {
         match frame.and_then(|f| f.aspect.as_deref()) {
             Some("red") => SwitchyardAspect::Red,
             Some("amber") => SwitchyardAspect::Amber,
