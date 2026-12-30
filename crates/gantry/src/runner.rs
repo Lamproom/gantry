@@ -758,6 +758,7 @@ pub fn read_rss_kib(pid: u32) -> u64 {
 
 /// Spawns a click/scroll action detached, handing Gantry's exact widget rect to
 /// `bar-anchor` both via environment variables and `bar-click.json`.
+/// Its stderr goes to Gantry's own (the journal), so a failing action says why.
 /// Returns the spawned `Child` so callers can reap it without ignoring `SIGCHLD`.
 pub fn run_action(
     cmd: &str,
@@ -769,10 +770,7 @@ pub fn run_action(
         return Ok(None);
     }
     let mut proc_cmd = build_exec_command(trimmed, false);
-    proc_cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    proc_cmd.stdin(Stdio::null()).stdout(Stdio::null());
     if let Some(a) = anchor {
         let _ = bar_anchor::handoff::write_click(a, bar_ns);
         if let Ok(json) = serde_json::to_string(a) {

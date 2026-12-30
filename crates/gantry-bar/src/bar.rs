@@ -2583,7 +2583,7 @@ fn build_lamp_widget(
             if let Some(cmd) = &cmd_opt {
                 let a = anchor_fn(btn.upcast_ref());
                 match run_action(cmd, Some(&a), "gantry") {
-                    Ok(Some(child)) => crate::reap_child(child),
+                    Ok(Some(child)) => crate::reap_action(child, cmd),
                     Ok(None) => {}
                     Err(e) => eprintln!("gantry-bar: click action failed: {e}"),
                 }
@@ -2611,8 +2611,10 @@ fn build_lamp_widget(
                 && let Some(w) = g.widget()
             {
                 let a = anchor_fn(&w);
-                if let Ok(Some(child)) = run_action(c, Some(&a), "gantry") {
-                    crate::reap_child(child);
+                match run_action(c, Some(&a), "gantry") {
+                    Ok(Some(child)) => crate::reap_action(child, c),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("gantry-bar: click action failed: {e}"),
                 }
             }
         });
@@ -2634,7 +2636,7 @@ fn build_lamp_widget(
             if let Some(c) = cmd
                 && let Ok(Some(child)) = run_action(c, None, "gantry")
             {
-                crate::reap_child(child);
+                crate::reap_action(child, c);
             }
             glib::Propagation::Stop
         });

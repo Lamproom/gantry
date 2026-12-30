@@ -12,6 +12,7 @@ mod workspace_view;
 use bar::BarOptions;
 use gtk::glib;
 use gtk::prelude::*;
+use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 
 /// Reaps a detached child process on the GTK main loop without ignoring `SIGCHLD`.
@@ -24,6 +25,27 @@ pub fn reap_child(child: std::process::Child) {
         ctx.invoke(move || {
             let _ = glib::child_watch_add_local(pid, |_, _| {});
         });
+    }
+}
+
+/// Reaps a click or scroll action like [`reap_child`], and logs it when it failed:
+/// nothing else says why a click did nothing.
+pub fn reap_action(child: std::process::Child, cmd: &str) {
+    let pid = glib::Pid(child.id() as i32);
+    let cmd = cmd.to_owned();
+    let watch = move || {
+        let _ = glib::child_watch_add_local(pid, move |_, status| {
+            let status = std::process::ExitStatus::from_raw(status);
+            if !status.success() {
+                eprintln!("gantry-bar: action `{cmd}` failed: {status}");
+            }
+        });
+    };
+    let ctx = glib::MainContext::default();
+    if ctx.is_owner() {
+        watch();
+    } else {
+        ctx.invoke(watch);
     }
 }
 

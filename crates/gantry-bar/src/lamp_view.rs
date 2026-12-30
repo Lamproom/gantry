@@ -1573,7 +1573,7 @@ impl LampWidget {
                     let cmd = cmd_click.borrow().clone();
                     let anchor = anchor_for(btn.upcast_ref());
                     match run_action(&cmd, Some(&anchor), "gantry") {
-                        Ok(Some(child)) => crate::reap_child(child),
+                        Ok(Some(child)) => crate::reap_action(child, &cmd),
                         Ok(None) => {}
                         Err(e) => eprintln!("gantry-bar: inline action failed: {e}"),
                     }
