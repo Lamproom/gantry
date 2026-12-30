@@ -211,7 +211,9 @@ pub fn merge_lamp_overrides(
                 existing.show_value = custom.show_value;
             }
         } else {
-            map.insert(id.clone(), custom.clone());
+            let mut lamp = custom.clone();
+            lamp.quiet_in = lamp.quiet_in.filter(|q| !q.is_empty());
+            map.insert(id.clone(), lamp);
         }
     }
 }
