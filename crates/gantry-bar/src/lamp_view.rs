@@ -36,6 +36,8 @@ fn next_art_use() -> u64 {
     NEXT_ART_USE.fetch_add(1, Ordering::Relaxed)
 }
 
+/// What Tannoy ends its text with to ask for a redraw (a zero-width space).
+const REDRAW_MARK: char = '\u{200b}';
 const MAX_ART_CACHE_ENTRIES: usize = 8;
 const MAX_ART_FILE_DIM: i32 = 8192;
 const MAX_STRIP_EVENTS: usize = 256;
@@ -815,6 +817,10 @@ impl LampWidget {
             st.show_value = show_value;
             st.last_frame = frame.cloned();
         }
+        // Tannoy asks for a redraw nobody can see, to learn whether a recorder
+        // still copies the bar. GTK draws nothing new for a zero-width space.
+        let probe = frame.is_some_and(|f| f.text.ends_with(REDRAW_MARK));
+        self.label.set_opacity(if probe { 0.99 } else { 1.0 });
         self.sync_visuals(frame.map(Arc::as_ref));
     }
 
@@ -1707,13 +1713,13 @@ fn snapshot_eq_badge(snap: &gtk::Snapshot, pal: &PaletteRgba, phase: f64) {
         &graphene::Rect::new(ox, oy, bw, bh),
     );
     snap.pop();
-    let yellow = to_gdk_rgba(pal.yellow, 0.96);
+    let frost = to_gdk_rgba(pal.frost, 0.96);
     for i in 0..3 {
         let lv = 0.28 + 0.72 * ((phase * 1.8 + i as f64 * 1.25).sin() * 0.5 + 0.5);
         let bar_h = ((lv * 8.0).max(2.0)) as f32;
         let rx = ox + 1.8 + i as f32 * 2.8;
         let ry = oy + bh - 1.5 - bar_h;
-        snap.append_color(&yellow, &graphene::Rect::new(rx, ry, 1.8, bar_h));
+        snap.append_color(&frost, &graphene::Rect::new(rx, ry, 1.8, bar_h));
     }
 }
 
@@ -2959,7 +2965,7 @@ fn snapshot_chrome_overlay(snap: &gtk::Snapshot, w: f32, h: f32, st: &LampViewSt
             2.2,
             1.1,
             to_gdk_rgba(
-                if v.is_playing { pal.yellow } else { pal.dim },
+                if v.is_playing { pal.frost } else { pal.dim },
                 if v.is_playing { 0.95 } else { 0.75 },
             ),
         );

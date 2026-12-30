@@ -742,10 +742,16 @@ fn overlay_inputs_changed(id: &str, prev: Option<&LampFrame>, next: &LampFrame) 
     }
 }
 
+/// Lamps that take no room while they have nothing to say, whatever their
+/// tooltip and class: no drive attached, nothing playing. Inside a group too.
+fn hides_when_empty(id: &str) -> bool {
+    matches!(id, "coupler-drives" | "tannoy")
+}
+
 fn is_lamp_hidden(id: &str, frame: Option<&LampFrame>) -> bool {
     match (id, frame) {
-        ("coupler-drives", None) => true,
-        ("coupler-drives", Some(f)) => f.text.is_empty(),
+        (_, None) if hides_when_empty(id) => true,
+        (_, Some(f)) if hides_when_empty(id) => f.text.is_empty(),
         (_, f) => f.is_some_and(LampFrame::is_hidden),
     }
 }
@@ -798,7 +804,7 @@ fn apply_frame_highlight(state: &Rc<RefCell<BarState>>, id: &str, frame: Arc<Lam
 
     for s in &mut st.surfaces {
         let is_standalone = s.standalone_pills.contains_key(id);
-        let hidden_now = is_hidden && (is_standalone || id == "coupler-drives");
+        let hidden_now = is_hidden && (is_standalone || hides_when_empty(id));
         if hidden_now {
             s.anim.set_lamp_ambient(id, Default::default());
             if let Some(lw) = s.lamp_widgets.get(id) {
@@ -1062,7 +1068,7 @@ fn flush_hidden_dirty(state: &Rc<RefCell<BarState>>) {
             if let Some(pill) = s.standalone_pills.get(id) {
                 pill.set_visible(!is_hidden);
             }
-            if is_hidden && (is_standalone || id == "coupler-drives") {
+            if is_hidden && (is_standalone || hides_when_empty(id)) {
                 s.anim.set_lamp_ambient(id, Default::default());
                 s.anim.set_highlight_immediate(id, None);
                 if let Some(lw) = s.lamp_widgets.get(id) {
@@ -2050,7 +2056,7 @@ fn build_side(
                     Rc::clone(shared_art),
                 );
                 let w = lw.widget();
-                if member == "coupler-drives" && is_lamp_hidden(member, frame.map(Arc::as_ref)) {
+                if hides_when_empty(member) && is_lamp_hidden(member, frame.map(Arc::as_ref)) {
                     w.set_visible(false);
                 }
                 out.lamp_widgets.insert(member.clone(), lw);
@@ -3965,6 +3971,12 @@ mod tests {
     #[test]
     fn coupler_drives_hides_when_missing_empty_or_offline() {
         assert!(is_lamp_hidden("coupler-drives", None));
+        let stopped = LampFrame::parse_line(
+            r#"{"text":"","class":["stopped"],"alt":"stopped","tooltip":"Nothing is playing"}"#,
+        )
+        .unwrap();
+        assert!(is_lamp_hidden("tannoy", Some(&stopped)));
+        assert!(!is_lamp_hidden("roundhouse", Some(&stopped)));
         let empty =
             LampFrame::parse_line(r#"{"text":"","class":["empty"],"alt":"empty","tooltip":""}"#)
                 .unwrap();

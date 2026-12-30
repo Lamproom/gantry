@@ -531,7 +531,7 @@ impl LampFrame {
                 let mut paused_or_stopped = false;
                 for c in self.class.iter() {
                     if c == "playing" {
-                        return LampTone::Yellow;
+                        return LampTone::Frost;
                     }
                     if c == "paused" || c == "stopped" {
                         paused_or_stopped = true;
@@ -822,7 +822,7 @@ mod tests {
             class: ClassField::One("playing progress-50".into()),
             ..Default::default()
         };
-        assert_eq!(playing.tone_for("tannoy"), LampTone::Yellow);
+        assert_eq!(playing.tone_for("tannoy"), LampTone::Frost);
         let paused = LampFrame {
             class: ClassField::One("paused progress-50".into()),
             ..Default::default()
