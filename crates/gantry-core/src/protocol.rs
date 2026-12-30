@@ -83,11 +83,22 @@ impl ClassField {
     }
 }
 
+/// Reads `null` as the field's default. A Go lamp writes an empty slice as `null`,
+/// and one such field must not cost the whole frame.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Option::<T>::deserialize(d).map(Option::unwrap_or_default)
+}
+
 /// Optional fuel tank reading for Tender. `status` is `ok`, `low`, `out`, `stale` or `unknown`;
 /// a Tender older than 0.7 gives none, and its levels are read off its tooltip.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tank {
     pub label: String,
+    #[serde(default, deserialize_with = "null_default")]
     pub fill: f64,
     #[serde(default)]
     pub status: Option<String>,
@@ -111,7 +122,7 @@ pub struct LampAction {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct DayStrip {
     pub now: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub events: Vec<[f64; 2]>,
     #[serde(default)]
     pub next: Option<[f64; 2]>,
@@ -126,9 +137,14 @@ pub struct DayStrip {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct LampFrame {
+    #[serde(deserialize_with = "null_default")]
     pub text: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub alt: String,
+    #[serde(deserialize_with = "null_default")]
     pub tooltip: String,
     pub class: ClassField,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,38 +155,74 @@ pub struct LampFrame {
     pub progress: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ring: Option<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub rings: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub psi: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub steps: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub places: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub grants: Vec<f64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub asking: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub levels: Vec<f64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub marks: Vec<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marks_count: Option<u32>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub actions: Vec<LampAction>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tanks: Vec<Tank>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub locked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vol: Option<f64>,
     /// Points: the workspaces whose apps are held, by id or name.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub muted_workspaces: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bat: Option<f64>,
@@ -181,6 +233,13 @@ pub struct LampFrame {
     pub lights_on: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strip: Option<Box<DayStrip>>,
+}
+
+/// Whether what follows a `<` makes it a tag, not a plain character ("<3").
+fn opens_tag(rest: &[u8]) -> bool {
+    rest.first()
+        .is_some_and(|&b| b == b'/' || b.is_ascii_alphabetic())
+        && rest.contains(&b'>')
 }
 
 impl LampFrame {
@@ -277,7 +336,7 @@ impl LampFrame {
         let mut copy_start = 0;
         while i < bytes.len() {
             match bytes[i] {
-                b'<' if !in_tag => {
+                b'<' if !in_tag && opens_tag(&bytes[i + 1..]) => {
                     if i > copy_start {
                         out.push_str(&input[copy_start..i]);
                     }
@@ -881,6 +940,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(overdue.tone_for("switchyard"), LampTone::Yellow);
+    }
+
+    #[test]
+    fn null_fields_do_not_cost_the_frame() {
+        let f = LampFrame::parse_line(
+            r#"{"text":"ok","tooltip":null,"grants":null,"asking":null,"tanks":[{"label":"EL","fill":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(f.text, "ok");
+        assert!(f.tooltip.is_empty() && f.grants.is_empty() && !f.asking);
+        assert_eq!(f.tanks[0].fill, 0.0);
+    }
+
+    #[test]
+    fn a_plain_less_than_is_not_a_tag() {
+        assert_eq!(LampFrame::strip_pango("Artist - <3 you"), "Artist - <3 you");
+        assert_eq!(LampFrame::strip_pango("<b>a</b> <b"), "a <b");
     }
 
     #[test]
