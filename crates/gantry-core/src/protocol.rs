@@ -83,7 +83,8 @@ impl ClassField {
     }
 }
 
-/// Optional fuel tank reading for Tender.
+/// Optional fuel tank reading for Tender. `status` is `ok`, `low`, `out`, `stale` or `unknown`;
+/// a Tender older than 0.7 gives none, and its levels are read off its tooltip.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Tank {
     pub label: String,
@@ -522,6 +523,11 @@ impl LampFrame {
         match id {
             // Calm means nothing waits on you: dim, as in Waybill's own drawer.
             "waybill" if self.class.iter().all(|c| c == "calm") => LampTone::Dim,
+            // The API kill switch, in the violet its drawer uses.
+            "tender" => match self.tone() {
+                LampTone::Blue => LampTone::Purple,
+                tone => tone,
+            },
             "depot" => {
                 let mut best_rank = 4u8;
                 let mut best_tone = None;
@@ -1016,6 +1022,7 @@ mod tests {
         );
         assert_eq!(with("locked").tone_for("coupler-drives"), LampTone::Yellow);
         assert_eq!(with("blocked").tone_for("coupler-drives"), LampTone::Red);
+        assert_eq!(with("locked").tone_for("tender"), LampTone::Purple);
         assert_eq!(with("error").tone_for("coupler-drives"), LampTone::Red);
     }
 

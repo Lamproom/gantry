@@ -158,6 +158,7 @@ struct CachedLampVisual {
     logbook_levels: [Option<f64>; 5],
     logbook_marks: Vec<f64>,
     tanks: Vec<Tank>,
+    tender_locked: bool,
     points_vol: f64,
     points_muted: bool,
     /// `None` with no reading: the gauge is drawn empty.
@@ -197,6 +198,7 @@ impl Default for CachedLampVisual {
             logbook_levels: [None; 5],
             logbook_marks: Vec::new(),
             tanks: Vec::new(),
+            tender_locked: false,
             points_vol: 0.5,
             points_muted: false,
             coupler_bat: None,
@@ -243,7 +245,9 @@ impl CachedLampVisual {
                             && self.logbook_problem == other.logbook_problem
                             && self.logbook_levels == other.logbook_levels
                     }
-                    "tender" => self.tanks == other.tanks,
+                    "tender" => {
+                        self.tanks == other.tanks && self.tender_locked == other.tender_locked
+                    }
                     "points" => {
                         self.points_vol == other.points_vol
                             && self.points_muted == other.points_muted
@@ -272,29 +276,31 @@ impl CachedLampVisual {
     }
 }
 
-fn default_tanks() -> Vec<Tank> {
-    vec![
-        Tank {
-            label: "AG".into(),
-            fill: 0.8,
-            status: None,
-        },
-        Tank {
-            label: "EL".into(),
-            fill: 0.2,
-            status: None,
-        },
-        Tank {
-            label: "SU".into(),
-            fill: 0.85,
-            status: None,
-        },
-        Tank {
-            label: "ME".into(),
-            fill: 0.15,
-            status: None,
-        },
-    ]
+/// How one of Tender's tanks is painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TankPaint {
+    Out,
+    Low,
+    Ok,
+    /// An old reading: still the best guess, drawn fainter.
+    Stale,
+    /// Only the outline.
+    Empty,
+}
+
+/// Tender decides what counts as low or out. The levels are only judged here for a Tender too
+/// old to say.
+fn tank_paint(tank: &Tank) -> TankPaint {
+    match tank.status.as_deref() {
+        Some("out") => TankPaint::Out,
+        Some("low") => TankPaint::Low,
+        Some("ok") => TankPaint::Ok,
+        Some("stale") => TankPaint::Stale,
+        Some("unknown") => TankPaint::Empty,
+        _ if tank.fill < 0.08 => TankPaint::Out,
+        _ if tank.fill < 0.25 => TankPaint::Low,
+        _ => TankPaint::Ok,
+    }
 }
 
 fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
@@ -377,8 +383,7 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
     let tanks = if id == "tender" {
         frame
             .map(|f| f.inferred_tender_tanks_cow().into_owned())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(default_tanks)
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -496,6 +501,7 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         logbook_levels,
         logbook_marks,
         tanks,
+        tender_locked: id == "tender" && frame.is_some_and(|f| f.locked || f.has_class("locked")),
         points_vol,
         points_muted,
         coupler_bat,
@@ -2575,7 +2581,13 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             let x0 = (w - 20.8) * 0.5;
             let tank_h = 19.0;
             let y0 = cy - 9.5;
-            for i in 0..v.tanks.len().min(4) {
+            // With nothing true to draw, four empty tanks.
+            let shown = if v.tanks.is_empty() {
+                4
+            } else {
+                v.tanks.len().min(4)
+            };
+            for i in 0..shown {
                 let bx = x0 + i as f64 * step;
                 rounded_rect(cr, bx, y0, tank_w, tank_h, 1.4);
             }
@@ -2588,17 +2600,26 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
             for (i, tank) in v.tanks.iter().take(4).enumerate() {
                 let bx = x0 + i as f64 * step;
                 let fh = (tank_h * tank.fill.clamp(0.08, 1.0)).max(3.0);
-                let (c, a) = if inverted {
-                    (pal.ink, 0.94)
-                } else if tank.fill < 0.08 {
-                    (pal.red, 0.95)
-                } else if tank.fill < 0.25 {
-                    (pal.yellow, 0.95)
-                } else {
-                    (pal.fg, 0.62)
+                let (c, a) = match tank_paint(tank) {
+                    TankPaint::Empty => continue,
+                    _ if inverted => (pal.ink, 0.94),
+                    TankPaint::Out => (pal.red, 0.95),
+                    TankPaint::Low => (pal.yellow, 0.95),
+                    TankPaint::Ok => (pal.fg, 0.62),
+                    TankPaint::Stale => (pal.fg, 0.34),
                 };
                 rounded_rect(cr, bx, y0 + tank_h - fh, tank_w, fh, 1.4);
                 set_rgba(cr, c, a);
+                let _ = cr.fill();
+            }
+            if v.tender_locked {
+                // Paid calls are locked: a bar across the tanks, on a gap so it reads over any fill.
+                rounded_rect(cr, x0 - 0.6, cy - 2.6, 22.0, 5.2, 2.0);
+                cr.set_operator(gtk::cairo::Operator::Clear);
+                let _ = cr.fill();
+                cr.set_operator(gtk::cairo::Operator::Over);
+                rounded_rect(cr, x0 - 0.6, cy - 1.3, 22.0, 2.6, 1.3);
+                set_rgba(cr, if inverted { pal.ink } else { pal.purple }, 1.0);
                 let _ = cr.fill();
             }
         }
@@ -3727,5 +3748,25 @@ mod tests {
             lamp_sheen_mode("freight", Some(&conflict)),
             SheenMode::Active
         );
+    }
+
+    #[test]
+    fn tender_tanks_are_tenders_own_or_empty() {
+        let tank = |fill: f64, status: Option<&str>| Tank {
+            label: "SU".into(),
+            fill,
+            status: status.map(Into::into),
+        };
+        assert_eq!(tank_paint(&tank(0.87, Some("out"))), TankPaint::Out);
+        assert_eq!(tank_paint(&tank(0.10, Some("ok"))), TankPaint::Ok);
+        assert_eq!(tank_paint(&tank(0.10, None)), TankPaint::Low);
+        let error = LampFrame {
+            text: "!".into(),
+            locked: true,
+            ..Default::default()
+        };
+        let v = compute_visual("tender", Some(&error));
+        assert!(v.tanks.is_empty() && v.tender_locked);
+        assert!(compute_visual("tender", None).tanks.is_empty());
     }
 }
