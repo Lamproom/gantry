@@ -28,6 +28,8 @@ const POP_DURATION_SECS: f64 = 0.52;
 const AMBIENT_INTERVAL_US: i64 = 32_000;
 const AMBIENT_PERIOD_US: i64 = 33_333;
 const AMBIENT_FALLBACK_MS: u64 = 33;
+/// How often to look again at an animated lamp that is out of sight (closed drawer).
+const AMBIENT_UNSEEN_MS: u64 = 400;
 /// Waiting sheen full cycle and active sweep portion (~1.8 s sweep, ~1.6 s static pause).
 const WAITING_PERIOD_SECS: f64 = 3.40;
 const WAITING_SWEEP_SECS: f64 = WAITING_PERIOD_SECS * 0.53;
@@ -729,11 +731,21 @@ impl AnimInner {
                         let Some(target) = self.lamp_targets.get_mut(id) else {
                             continue;
                         };
+                        let mut unseen = || {
+                            offscreen_hint_ms = Some(
+                                offscreen_hint_ms
+                                    .map_or(AMBIENT_UNSEEN_MS, |p| p.min(AMBIENT_UNSEEN_MS)),
+                            );
+                        };
                         if amb.art_playing
                             && let Some(w) = target.art.as_ref().and_then(glib::WeakRef::upgrade)
                         {
-                            drew_any = true;
-                            b.art_draws.push(w);
+                            if w.is_mapped() {
+                                drew_any = true;
+                                b.art_draws.push(w);
+                            } else {
+                                unseen();
+                            }
                         }
                         let sheen_active = amb.sheen == SheenMode::Active
                             || (waiting_sweeping && amb.sheen == SheenMode::Waiting);
@@ -741,6 +753,12 @@ impl AnimInner {
                             && let Some(w) =
                                 target.backdrop.as_ref().and_then(glib::WeakRef::upgrade)
                         {
+                            // Shown, but inside a closed drawer or hidden pill.
+                            if w.get_visible() && !w.is_mapped() {
+                                target.last_sheen_visible = true;
+                                unseen();
+                                continue;
+                            }
                             let curtain = self.curtains.get(id);
                             let static_curtain =
                                 curtain.is_some_and(|c| c.fill >= 0.999 && c.ripple_age.is_none());

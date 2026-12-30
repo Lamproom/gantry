@@ -6,6 +6,7 @@ mod gsk_view;
 mod hypr_ipc;
 mod lamp_view;
 mod peek;
+mod pill;
 mod tray;
 mod workspace_view;
 

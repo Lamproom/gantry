@@ -6,6 +6,7 @@ use crate::anim::{AmbientCoordinator, AnimClock};
 use crate::compositor;
 use crate::edit::{self, EditAction};
 use crate::lamp_view::{LampWidget, SharedArtCache, lamp_highlight_tone, lamp_highlight_tone_for};
+use crate::pill::{self, Pill};
 use crate::tray::{self, TrayHandle, TrayIconCache, TrayPillController, TraySnapshot};
 use crate::workspace_view::{WorkspaceOverlays, WorkspaceView};
 use anyhow::Result;
@@ -236,6 +237,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
     let lamps_cfg = wrap_lamps_cfg(effective_lamps_from(&cfg, &discovered));
     let palette = Palette::resolve(&cfg.theme);
     let palette_rgba = PaletteRgba::for_id(palette.id);
+    pill::set_paint(&cfg, &palette_rgba);
     let initial_css = palette.to_css(&cfg);
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&initial_css);
@@ -569,6 +571,7 @@ fn refresh_palette(st: &mut BarState) -> bool {
         st.provider.load_from_string(&next_css);
         st.last_css = next_css;
     }
+    pill::set_paint(&st.cfg, &next_rgba);
     st.palette = next_pal;
     st.palette_rgba = next_rgba;
     pal_changed
@@ -1522,10 +1525,9 @@ fn apply_layer_geometry(window: &gtk::ApplicationWindow, cfg: &Config) {
 }
 
 fn make_pill(cfg: &Config, spacing: i32) -> gtk::Box {
-    let pill = gtk::Box::new(gtk::Orientation::Horizontal, spacing);
-    pill.add_css_class("gantry-pill");
+    let pill = Pill::new(spacing);
     pill.set_valign(edge_align(cfg.position));
-    pill
+    pill.upcast()
 }
 
 fn clear_box(b: &gtk::Box) {

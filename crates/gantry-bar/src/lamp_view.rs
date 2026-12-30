@@ -7,7 +7,7 @@
 //! constrains the chrome underline strip, and instantiates optional sub-widgets lazily.
 
 use crate::anim::{AnimClock, LampAmbient, sheen_band_in_bounds};
-use crate::gsk_view::GskView;
+use crate::gsk_view::{GskView, rasterize, rounded_rect_gsk};
 use crate::peek::{PeekHandle, attach_hover_peek};
 use bar_anchor::Anchor;
 use gantry::runner::run_action;
@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Matches `.gantry-mod` in the bar's stylesheet.
+const BACKDROP_RADIUS: f32 = 7.0;
 
 static NEXT_ART_REV: AtomicU64 = AtomicU64::new(1);
 static NEXT_ART_USE: AtomicU64 = AtomicU64::new(1);
@@ -82,11 +85,6 @@ fn to_gdk_rgba(c: Rgba, alpha: f64) -> gdk::RGBA {
 }
 
 #[inline]
-fn rounded_rect_gsk(x: f32, y: f32, w: f32, h: f32, r: f32) -> gsk::RoundedRect {
-    let sz = graphene::Size::new(r, r);
-    gsk::RoundedRect::new(graphene::Rect::new(x, y, w, h), sz, sz, sz, sz)
-}
-
 #[cfg(unix)]
 fn file_stamp(meta: &std::fs::Metadata) -> (i64, u32, u64, u64) {
     use std::os::unix::fs::MetadataExt;
@@ -614,7 +612,7 @@ pub struct LampWidget {
     inner_overlay: gtk::Overlay,
     backdrop: GskView,
     row: gtk::Box,
-    canvas: gtk::DrawingArea,
+    canvas: GskView,
     label: gtk::Label,
     art_bundle: Rc<RefCell<Option<ArtBundle>>>,
     chrome_slot: Rc<RefCell<Option<GskView>>>,
@@ -669,7 +667,7 @@ impl LampWidget {
         row.set_halign(gtk::Align::Center);
         row.set_valign(gtk::Align::Center);
 
-        let canvas = gtk::DrawingArea::new();
+        let canvas = GskView::new_static();
         canvas.set_valign(gtk::Align::Center);
         canvas.set_visible(false);
 
@@ -801,9 +799,10 @@ impl LampWidget {
 
         let st_canvas = Rc::clone(&lw.state);
         let anim_canvas = lw.anim.clone();
-        lw.canvas.set_draw_func(move |_, cr, w, h| {
+        lw.canvas.set_snapshot_func(move |_, snap, w, h| {
             let st = st_canvas.borrow();
-            draw_instrument(cr, w as f64, h as f64, &st, &anim_canvas);
+            let cr = snap.append_cairo(&graphene::Rect::new(0.0, 0.0, w, h));
+            draw_instrument(&cr, w as f64, h as f64, &st, &anim_canvas);
         });
 
         lw.anim.register_lamp_targets(
@@ -901,7 +900,7 @@ impl LampWidget {
         art_ov.set_vexpand(false);
         art_ov.set_visible(false);
 
-        let art = GskView::new();
+        let art = GskView::new_static();
         art.set_content_width(art_px);
         art.set_content_height(art_px);
         art.set_valign(gtk::Align::Center);
@@ -963,7 +962,7 @@ impl LampWidget {
         if let Some(c) = self.chrome_slot.borrow().as_ref() {
             return c.clone();
         }
-        let chrome = GskView::new();
+        let chrome = GskView::new_static();
         chrome.set_can_target(false);
         chrome.set_visible(false);
         chrome.set_halign(gtk::Align::Fill);
@@ -2154,40 +2153,29 @@ fn clamp_text(s: &str, max: Option<usize>) -> String {
     }
 }
 
-fn render_backdrop_radial_tex(
-    w_i: i32,
-    h_i: i32,
+/// The settled highlight behind a lamp, rounded corners included.
+fn render_backdrop_tex(
+    w: i32,
+    h: i32,
     scale: i32,
     tone: LampTone,
     pal: &PaletteRgba,
 ) -> Option<gdk::MemoryTexture> {
-    let pw = (w_i * scale).max(1);
-    let ph = (h_i * scale).max(1);
-    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, pw, ph).ok()?;
-    surf.set_device_scale(scale as f64, scale as f64);
-    let cr = cairo::Context::new(&surf).ok()?;
-    let wf = w_i as f64;
-    let hf = h_i as f64;
-    let rad = wf.max(hf) * 0.65;
-    let c = pal.tone(tone);
-    let grad = cairo::RadialGradient::new(wf * 0.5, hf * 0.5, 0.0, wf * 0.5, hf * 0.5, rad);
-    grad.add_color_stop_rgba(0.0, c.0, c.1, c.2, c.3 * 0.36);
-    grad.add_color_stop_rgba(1.0, c.0, c.1, c.2, c.3 * 0.17);
-    let _ = cr.set_source(&grad);
-    cr.rectangle(0.0, 0.0, wf, hf);
-    let _ = cr.fill();
-    drop(cr);
-    surf.flush();
-    let stride = surf.stride() as usize;
-    let bytes = surf.take_data().ok()?;
-    let gbytes = gtk::glib::Bytes::from_owned(bytes);
-    Some(gdk::MemoryTexture::new(
-        pw,
-        ph,
-        gdk::MemoryFormat::B8g8r8a8Premultiplied,
-        &gbytes,
-        stride,
-    ))
+    let (wf, hf) = (w as f64, h as f64);
+    rasterize((w, h), scale, |cr| {
+        rounded_rect(cr, 0.0, 0.0, wf, hf, BACKDROP_RADIUS as f64);
+        if tone == LampTone::Red {
+            set_rgba(cr, pal.red, 0.95);
+        } else {
+            let rad = wf.max(hf) * 0.65;
+            let c = pal.tone(tone);
+            let grad = cairo::RadialGradient::new(wf * 0.5, hf * 0.5, 0.0, wf * 0.5, hf * 0.5, rad);
+            grad.add_color_stop_rgba(0.0, c.0, c.1, c.2, c.3 * 0.36);
+            grad.add_color_stop_rgba(1.0, c.0, c.1, c.2, c.3 * 0.17);
+            let _ = cr.set_source(&grad);
+        }
+        let _ = cr.fill();
+    })
 }
 
 fn snapshot_backdrop(
@@ -2209,71 +2197,55 @@ fn snapshot_backdrop(
         return;
     }
     let pal = &st.palette;
-    let bounds = graphene::Rect::new(0.0, 0.0, w, h);
-    let rr = rounded_rect_gsk(0.0, 0.0, w, h, 7.0);
-    snap.push_rounded_clip(&rr);
-
-    let paint_fill = |clip_rect: Option<&graphene::Rect>| {
-        if let Some(r) = clip_rect {
-            snap.push_clip(r);
-        }
-        if tone == LampTone::Red {
-            snap.append_color(&to_gdk_rgba(pal.red, 0.95), &bounds);
-        } else {
-            let w_i = w.round().max(1.0) as i32;
-            let h_i = h.round().max(1.0) as i32;
-            let mut cache = st.backdrop_fill_cache.borrow_mut();
-            let hit = cache.as_ref().is_some_and(|c| {
-                c.w == w_i && c.h == h_i && c.scale == scale && c.tone == tone && c.palette == *pal
-            });
-            if !hit {
-                *cache = render_backdrop_radial_tex(w_i, h_i, scale, tone, pal).map(|tex| {
-                    CachedBackdropFill {
-                        w: w_i,
-                        h: h_i,
-                        scale,
-                        tone,
-                        palette: *pal,
-                        tex,
-                    }
+    let is_red = tone == LampTone::Red;
+    {
+        let w_i = w.round().max(1.0) as i32;
+        let h_i = h.round().max(1.0) as i32;
+        let mut cache = st.backdrop_fill_cache.borrow_mut();
+        let hit = cache.as_ref().is_some_and(|c| {
+            c.w == w_i && c.h == h_i && c.scale == scale && c.tone == tone && c.palette == *pal
+        });
+        if !hit {
+            *cache =
+                render_backdrop_tex(w_i, h_i, scale, tone, pal).map(|tex| CachedBackdropFill {
+                    w: w_i,
+                    h: h_i,
+                    scale,
+                    tone,
+                    palette: *pal,
+                    tex,
                 });
-            }
-            if let Some(c) = cache.as_ref() {
+        }
+        if let Some(c) = cache.as_ref() {
+            let bounds = graphene::Rect::new(0.0, 0.0, w, h);
+            if fill >= 0.999 {
                 snap.append_texture(&c.tex, &bounds);
+            } else {
+                // The rising or draining curtain shows part of the settled fill.
+                let ch = (h * fill as f32).clamp(0.0, h);
+                let cy0 = match st.position {
+                    BarPosition::Bottom => h - ch,
+                    BarPosition::Top => 0.0,
+                };
+                if ch > 0.2 {
+                    snap.push_clip(&graphene::Rect::new(0.0, cy0, w, ch));
+                    snap.append_texture(&c.tex, &bounds);
+                    snap.pop();
+                }
             }
-        }
-        if clip_rect.is_some() {
-            snap.pop();
-        }
-    };
-
-    if fill >= 0.999 {
-        paint_fill(None);
-    } else {
-        let ch = (h * fill as f32).clamp(0.0, h);
-        let cy0 = match st.position {
-            BarPosition::Bottom => h - ch,
-            BarPosition::Top => 0.0,
-        };
-        if ch > 0.2 {
-            let cr = graphene::Rect::new(0.0, cy0, w, ch);
-            paint_fill(Some(&cr));
         }
     }
 
-    if fill >= 0.95
-        && v.sheen_mode != SheenMode::None
-        && let Some(t) = anim.sheen_sweep_t(v.sheen_mode, tone == LampTone::Red)
-        && sheen_band_in_bounds(w as f64, h as f64, t)
-    {
-        snapshot_sheen_band(
-            snap,
-            w as f64,
-            h as f64,
-            t,
-            tone == LampTone::Red,
-            v.sheen_mode,
-        );
+    let sheen_t = (fill >= 0.95 && v.sheen_mode != SheenMode::None)
+        .then(|| anim.sheen_sweep_t(v.sheen_mode, is_red))
+        .flatten()
+        .filter(|&t| sheen_band_in_bounds(w as f64, h as f64, t));
+    if sheen_t.is_none() && ripple_progress.is_none() {
+        return;
+    }
+    snap.push_rounded_clip(&rounded_rect_gsk(0.0, 0.0, w, h, BACKDROP_RADIUS));
+    if let Some(t) = sheen_t {
+        snapshot_sheen_band(snap, w as f64, h as f64, t, is_red, v.sheen_mode);
     }
     if let Some(p) = ripple_progress {
         snapshot_ripple(snap, w as f64, h as f64, p, tone, pal);

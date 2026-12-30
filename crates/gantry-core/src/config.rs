@@ -22,6 +22,17 @@ pub enum BarForm {
     Island,
 }
 
+impl BarForm {
+    /// Corner radius of the pills in pixels.
+    pub fn pill_radius(self) -> i32 {
+        match self {
+            Self::Pills => 10,
+            Self::Rail => 0,
+            Self::Island => 18,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkspaceStyle {

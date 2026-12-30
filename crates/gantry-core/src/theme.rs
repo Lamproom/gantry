@@ -201,11 +201,7 @@ impl Palette {
 
     /// Generates the GTK4 CSS stylesheet for Gantry's bar window, pills, lamps and tooltips.
     pub fn to_css(&self, cfg: &Config) -> String {
-        let radius = match cfg.form {
-            BarForm::Pills => 10,
-            BarForm::Rail => 0,
-            BarForm::Island => 18,
-        };
+        let radius = cfg.form.pill_radius();
         let window_bg = match cfg.form {
             BarForm::Rail => self.pill_bg.as_str(),
             BarForm::Pills | BarForm::Island => "transparent",
@@ -214,10 +210,7 @@ impl Palette {
             BarForm::Rail => "transparent",
             BarForm::Pills | BarForm::Island => self.pill_bg.as_str(),
         };
-        let pill_border = match cfg.form {
-            BarForm::Rail => "transparent",
-            BarForm::Pills | BarForm::Island => self.pill_border.as_str(),
-        };
+        let pill_border = self.pill_border.as_str();
         let pill_pad_x = match cfg.form {
             BarForm::Island => 8,
             BarForm::Pills | BarForm::Rail => 4,
@@ -237,9 +230,10 @@ window.gantry-bar {{
   font-size: {font_size}px;
 }}
 
+/* The host paints the pill's fill and border itself, except in edit mode (gantry-bar's pill.rs). */
 .gantry-pill {{
-  background: {pill_bg};
-  border: 1px solid {pill_border};
+  background: none;
+  border: 1px solid transparent;
   border-radius: {radius}px;
   min-height: {pill_min_h}px;
   padding: 0 {pill_pad_x}px;
@@ -412,6 +406,7 @@ progressbar.gantry-peek-bar progress {{
 }}
 
 .gantry-editing .gantry-pill {{
+  background: {pill_bg};
   border: 1px dashed {frost};
 }}
 

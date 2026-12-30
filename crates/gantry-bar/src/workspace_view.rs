@@ -142,7 +142,7 @@ impl WorkspaceView {
         anim: AnimClock,
         on_focus: Rc<dyn Fn(i64)>,
     ) -> Self {
-        let area = GskView::new();
+        let area = GskView::new_static();
         area.set_content_height((bar_height - 6).clamp(24, 34));
         area.set_valign(gtk::Align::Center);
         area.add_css_class("gantry-ws-canvas");
