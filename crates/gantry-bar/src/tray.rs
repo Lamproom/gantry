@@ -37,6 +37,8 @@ const MENU_IFACE: &str = "com.canonical.dbusmenu";
 const PROPS_IFACE: &str = "org.freedesktop.DBus.Properties";
 const REFRESH_COALESCE: Duration = Duration::from_millis(20);
 const HYDRATE_COALESCE: Duration = Duration::from_millis(25);
+/// Waits before asking a tray app again when it registered but did not answer.
+const REGISTER_RETRY_SECS: [u64; 3] = [1, 3, 8];
 
 const MASK_TITLE: u8 = 1 << 0;
 const MASK_STATUS: u8 = 1 << 1;
@@ -241,6 +243,15 @@ struct WatcherObj {
     shared: Arc<Mutex<WatcherState>>,
     tracked: Arc<Mutex<HashSet<String>>>,
     tx: mpsc::Sender<TrayBusEvent>,
+}
+
+/// A tray app that registered but has not answered yet.
+struct RegisterRetry {
+    due: Instant,
+    tries: usize,
+    bus: String,
+    path: String,
+    sender: Option<String>,
 }
 
 enum TrayBusEvent {
@@ -868,15 +879,16 @@ where
             let mut pending_refreshes: HashMap<(String, Option<String>), (u8, Option<String>)> =
                 HashMap::new();
             let mut refresh_deadline: Option<Instant> = None;
+            let mut retries: HashMap<String, RegisterRetry> = HashMap::new();
 
             loop {
-                let first_ev = if pending_emit || refresh_deadline.is_some() {
-                    let next_dl = match (pending_emit, refresh_deadline) {
-                        (true, Some(r)) => emit_deadline.min(r),
-                        (true, None) => emit_deadline,
-                        (false, Some(r)) => r,
-                        (false, None) => unreachable!(),
-                    };
+                let next_dl = pending_emit
+                    .then_some(emit_deadline)
+                    .into_iter()
+                    .chain(refresh_deadline)
+                    .chain(retries.values().map(|r| r.due))
+                    .min();
+                let first_ev = if let Some(next_dl) = next_dl {
                     let wait = next_dl.saturating_duration_since(Instant::now());
                     if wait.is_zero() {
                         None
@@ -950,8 +962,17 @@ where
                         }
                     };
 
+                let now = Instant::now();
+                let due: Vec<_> = retries
+                    .values()
+                    .filter(|r| now >= r.due)
+                    .map(|r| (r.bus.clone(), r.path.clone(), r.sender.clone()))
+                    .collect();
+
                 let mut process = |ev: TrayBusEvent| match ev {
                     TrayBusEvent::Registered(bus, path, sender) => {
+                        let key = format!("{bus}{path}");
+                        let tries = retries.remove(&key).map_or(0, |r| r.tries);
                         if let Some(item) = query_sni_item(&conn, &bus, &path) {
                             let key = item.key.clone();
                             {
@@ -978,8 +999,18 @@ where
                                 pending_emit = true;
                                 emit_deadline = Instant::now() + HYDRATE_COALESCE;
                             }
+                        } else if let Some(&secs) = REGISTER_RETRY_SECS.get(tries) {
+                            // An app that registers while it is still starting may not
+                            // answer yet, and it will not register twice.
+                            let retry = RegisterRetry {
+                                due: Instant::now() + Duration::from_secs(secs),
+                                tries: tries + 1,
+                                bus,
+                                path,
+                                sender,
+                            };
+                            retries.insert(key, retry);
                         } else {
-                            let key = format!("{bus}{path}");
                             let (has_live, bus_used, sender_used) = {
                                 let map = items_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 let live = map.contains_key(&key);
@@ -1008,6 +1039,7 @@ where
                         }
                     }
                     TrayBusEvent::UnregisteredKey(key) => {
+                        retries.remove(&key);
                         let present = items_bg
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1028,6 +1060,14 @@ where
                         new_owner,
                     } => {
                         if new_owner.is_empty() {
+                            // An app that quit before it answered: ask once more now, which
+                            // fails at once and forgets it.
+                            for r in retries.values_mut() {
+                                if r.bus == name || r.sender.as_deref() == Some(name.as_str()) {
+                                    r.due = Instant::now();
+                                    r.tries = REGISTER_RETRY_SECS.len();
+                                }
+                            }
                             // If `name == old_owner`, the unique connection closed; otherwise
                             // only an individual well-known name was released (keep unrelated
                             // SNI items on the same connection alive).
@@ -1102,6 +1142,9 @@ where
                     }
                 };
 
+                for (bus, path, sender) in due {
+                    process(TrayBusEvent::Registered(bus, path, sender));
+                }
                 if let Some(ev) = first_ev {
                     process(ev);
                     while let Ok(more) = ev_rx.try_recv() {
