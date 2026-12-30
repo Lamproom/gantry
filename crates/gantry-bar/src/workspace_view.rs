@@ -199,9 +199,15 @@ impl WorkspaceView {
         });
         view.area.add_controller(click);
 
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        // One workspace per notch, however finely the wheel or touchpad reports it.
+        let scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
         let st_scroll = Rc::clone(&view.state);
         scroll.connect_scroll(move |_, _, dy| {
+            if dy == 0.0 {
+                return glib::Propagation::Proceed;
+            }
             let (target, cb) = {
                 let st = st_scroll.borrow();
                 let slots = &st.layout.slots;

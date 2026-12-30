@@ -2629,7 +2629,11 @@ fn build_lamp_widget(
     if lcfg.on_scroll_up.is_some() || lcfg.on_scroll_down.is_some() {
         let up = lcfg.on_scroll_up.clone();
         let down = lcfg.on_scroll_down.clone();
-        let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        // Whole steps only: a touchpad or a high-resolution wheel sends many small
+        // events per notch, and each one would run the command.
+        let scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
         scroll.connect_scroll(move |_, _, dy| {
             let cmd = if dy < 0.0 {
                 up.as_deref()
@@ -2638,10 +2642,12 @@ fn build_lamp_widget(
             } else {
                 None
             };
-            if let Some(c) = cmd
-                && let Ok(Some(child)) = run_action(c, None, "gantry")
-            {
-                crate::reap_action(child, c);
+            if let Some(c) = cmd {
+                match run_action(c, None, "gantry") {
+                    Ok(Some(child)) => crate::reap_action(child, c),
+                    Ok(None) => {}
+                    Err(e) => eprintln!("gantry-bar: scroll action failed: {e}"),
+                }
             }
             glib::Propagation::Stop
         });
