@@ -103,12 +103,11 @@ pub struct CurtainState {
 pub struct LampAmbient {
     pub sheen: SheenMode,
     pub art_playing: bool,
-    pub live_audio: bool,
 }
 
 impl LampAmbient {
     fn is_idle(self) -> bool {
-        self.sheen == SheenMode::None && !self.art_playing && !self.live_audio
+        self.sheen == SheenMode::None && !self.art_playing
     }
 }
 
@@ -451,7 +450,6 @@ pub struct AnimInner {
     active_sheen_count: usize,
     waiting_sheen_count: usize,
     art_playing_count: usize,
-    live_audio_count: usize,
     pub pulse_phase: f64,
     pub motion_secs: f64,
     pub waiting_secs: f64,
@@ -486,7 +484,6 @@ impl Default for AnimInner {
             active_sheen_count: 0,
             waiting_sheen_count: 0,
             art_playing_count: 0,
-            live_audio_count: 0,
             pulse_phase: 0.0,
             motion_secs: 0.0,
             waiting_secs: 0.0,
@@ -543,11 +540,10 @@ impl AnimInner {
             prev.art_playing,
             next.art_playing,
         );
-        upd(&mut self.live_audio_count, prev.live_audio, next.live_audio);
     }
 
     fn has_continuous_ambient(&self) -> bool {
-        self.active_sheen_count > 0 || self.art_playing_count > 0 || self.live_audio_count > 0
+        self.active_sheen_count > 0 || self.art_playing_count > 0
     }
 
     fn wants_ambient(&self) -> bool {
@@ -708,7 +704,7 @@ impl AnimInner {
 
         if has_continuous || (has_waiting_sheen && !self.waiting_paused) {
             if let Some(adt) = ambient_dt {
-                if self.art_playing_count > 0 || self.live_audio_count > 0 {
+                if self.art_playing_count > 0 {
                     self.pulse_phase = (self.pulse_phase + adt * 2.4) % std::f64::consts::TAU;
                 }
                 if has_active_sheen {
@@ -738,13 +734,6 @@ impl AnimInner {
                         {
                             drew_any = true;
                             b.art_draws.push(w);
-                        }
-                        if amb.live_audio
-                            && target.has_canvas
-                            && let Some(w) = target.canvas.as_ref().and_then(glib::WeakRef::upgrade)
-                        {
-                            drew_any = true;
-                            b.canvas_draws.push(w);
                         }
                         let sheen_active = amb.sheen == SheenMode::Active
                             || (waiting_sweeping && amb.sheen == SheenMode::Waiting);
@@ -1249,7 +1238,7 @@ impl AnimClock {
                 inner.last_ambient_us = None;
             }
             let has_continuous =
-                amb.sheen == SheenMode::Active || amb.art_playing || amb.live_audio;
+                amb.sheen == SheenMode::Active || amb.art_playing;
             if has_continuous {
                 inner.last_ambient_us = None;
                 true
@@ -1272,7 +1261,6 @@ impl AnimClock {
         inner.active_sheen_count = 0;
         inner.waiting_sheen_count = 0;
         inner.art_playing_count = 0;
-        inner.live_audio_count = 0;
         inner.waiting_paused = false;
         inner.waiting_secs = 0.0;
         inner.last_ambient_us = None;
@@ -1344,7 +1332,6 @@ impl AnimClock {
         inner.active_sheen_count = 0;
         inner.waiting_sheen_count = 0;
         inner.art_playing_count = 0;
-        inner.live_audio_count = 0;
         inner.waiting_paused = false;
         inner.waiting_secs = 0.0;
         inner.pending_ambient_paint = false;
@@ -1690,7 +1677,6 @@ mod tests {
         let amb = LampAmbient {
             sheen: SheenMode::Waiting,
             art_playing: false,
-            live_audio: false,
         };
         inner.apply_ambient_delta(LampAmbient::default(), amb);
         inner.ambient.insert("waybill".into(), amb);
@@ -1728,7 +1714,6 @@ mod tests {
         let amb = LampAmbient {
             sheen: SheenMode::Active,
             art_playing: false,
-            live_audio: false,
         };
         {
             let mut b1 = c1.inner.borrow_mut();

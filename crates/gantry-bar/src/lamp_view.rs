@@ -153,6 +153,8 @@ struct CachedLampVisual {
     broker_asking: bool,
     logbook_active: bool,
     logbook_recording: bool,
+    logbook_note: LogbookNote,
+    logbook_problem: bool,
     logbook_levels: [Option<f64>; 5],
     logbook_marks: Vec<f64>,
     tanks: Vec<Tank>,
@@ -186,6 +188,8 @@ impl Default for CachedLampVisual {
             broker_asking: false,
             logbook_active: false,
             logbook_recording: false,
+            logbook_note: LogbookNote::Idle,
+            logbook_problem: false,
             logbook_levels: [None; 5],
             logbook_marks: Vec::new(),
             tanks: Vec::new(),
@@ -204,14 +208,10 @@ impl Default for CachedLampVisual {
 }
 
 impl CachedLampVisual {
-    fn ambient_for(&self, id: &str, eq_visible: bool, canvas_visible: bool) -> LampAmbient {
+    fn ambient_for(&self, eq_visible: bool) -> LampAmbient {
         LampAmbient {
             sheen: self.sheen_mode,
             art_playing: eq_visible,
-            live_audio: canvas_visible
-                && id == "logbook"
-                && self.logbook_recording
-                && self.logbook_levels.iter().any(Option::is_none),
         }
     }
 
@@ -233,6 +233,8 @@ impl CachedLampVisual {
                     "logbook" => {
                         self.logbook_active == other.logbook_active
                             && self.logbook_recording == other.logbook_recording
+                            && self.logbook_note == other.logbook_note
+                            && self.logbook_problem == other.logbook_problem
                             && self.logbook_levels == other.logbook_levels
                     }
                     "tender" => self.tanks == other.tanks,
@@ -477,6 +479,12 @@ fn compute_visual(id: &str, frame: Option<&LampFrame>) -> CachedLampVisual {
         broker_asking,
         logbook_active: lb_active,
         logbook_recording,
+        logbook_note: if id == "logbook" {
+            logbook_note(frame)
+        } else {
+            LogbookNote::Idle
+        },
+        logbook_problem: id == "logbook" && frame.is_some_and(|f| f.has_class("problem")),
         logbook_levels,
         logbook_marks,
         tanks,
@@ -1331,7 +1339,7 @@ impl LampWidget {
             }
         }
 
-        let ambient = visual.ambient_for(id_str, eq_visible, canvas_visible);
+        let ambient = visual.ambient_for(eq_visible);
         let raw_actions = frame.map(|f| f.actions.as_slice()).unwrap_or(&[]);
         let next_actions = &raw_actions[..raw_actions.len().min(MAX_LAMP_ACTIONS)];
 
@@ -1792,6 +1800,29 @@ pub fn lamp_needs_pulse(id: &str, frame: &LampFrame) -> bool {
         || (id == "tannoy" && frame.has_class("playing"))
 }
 
+/// What Logbook's mic says when no level meter stands in its place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LogbookNote {
+    /// Nothing listens.
+    #[default]
+    Idle,
+    /// A capture is being saved or a transcript made.
+    Busy,
+    /// Who has the mic is not known: Logbook cannot see it, or is not there.
+    Unknown,
+}
+
+fn logbook_note(frame: Option<&LampFrame>) -> LogbookNote {
+    let has = |c: &str| frame.is_some_and(|f| f.has_class(c));
+    if frame.is_none() || has("unknown") || has("offline") {
+        LogbookNote::Unknown
+    } else if has("processing") || has("transcribing") {
+        LogbookNote::Busy
+    } else {
+        LogbookNote::Idle
+    }
+}
+
 fn logbook_active(frame: Option<&LampFrame>) -> bool {
     frame.is_some_and(|f| {
         f.has_class("recording")
@@ -1995,10 +2026,13 @@ fn instrument_label(
             {
                 return Some((ts, false));
             }
-            show_value
-                .then(|| f.inferred_count_badge_cow().map(Cow::into_owned))
-                .flatten()
-                .map(|b| (b, false))
+            // Logbook puts its own icon before what it says: the app on the
+            // mic, `2/3`, `queued`, or `?` when it does not know.
+            let (_, body) = f.split_icon_and_text_ref();
+            let plain = LampFrame::strip_pango_cow(body);
+            let said = plain.trim().split_once(char::is_whitespace)?.1.trim();
+            let shown = show_value || f.has_class("unknown") || f.has_class("offline");
+            (shown && !said.is_empty()).then(|| (clamp_text(said, Some(16)), false))
         }
         "points" => points_label(lcfg, frame, show_value),
         "coupler" => show_value
@@ -2296,7 +2330,7 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
     let inverted = v.inverted;
     let color = pal.tone(tone);
     let cy = h * 0.5;
-    let (phase, raw_flip, raw_y, pop_scale) = anim.instrument_motion(&st.id);
+    let (_, raw_flip, raw_y, pop_scale) = anim.instrument_motion(&st.id);
     let flip = raw_flip.clamp(-12.0, 12.0);
     let pop_y = match st.position {
         BarPosition::Bottom => raw_y,
@@ -2476,12 +2510,12 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 let step = 4.5;
                 let x0 = (w - 20.8) * 0.5;
                 for (i, explicit) in v.logbook_levels.iter().enumerate() {
-                    let lv = explicit.unwrap_or_else(|| {
-                        if rec {
-                            0.35 + 0.55 * ((phase + i as f64 * 0.9).sin() * 0.5 + 0.5)
-                        } else {
-                            0.28 + 0.25 * (i % 2) as f64
-                        }
+                    // No level is drawn as none: a made-up one would say the
+                    // mic hears something.
+                    let lv = explicit.unwrap_or(if rec {
+                        0.0
+                    } else {
+                        0.28 + 0.25 * (i % 2) as f64
                     });
                     let bh = (lv.clamp(0.18, 1.0) * 20.0).max(4.0);
                     rounded_rect(cr, x0 + i as f64 * step, cy - bh * 0.5, bar_w, bh, 1.3);
@@ -2497,8 +2531,17 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 let _ = cr.fill();
             } else {
                 let cx = w * 0.5;
-                set_rgba(cr, pal.dim, 0.85);
+                let (col, alpha) = match v.logbook_note {
+                    _ if inverted => (pal.ink, 0.9),
+                    LogbookNote::Busy => (pal.yellow, 0.95),
+                    LogbookNote::Unknown => (pal.dim, 0.7),
+                    LogbookNote::Idle => (pal.dim, 0.85),
+                };
+                set_rgba(cr, col, alpha);
                 cr.set_line_width(1.6);
+                if v.logbook_note == LogbookNote::Unknown {
+                    cr.set_dash(&[2.2, 1.8], 0.0);
+                }
                 rounded_rect(cr, cx - 3.2, cy - 8.0, 6.4, 9.8, 3.2);
                 cr.new_sub_path();
                 cr.arc(cx, cy - 0.8, 6.0, 0.0, PI);
@@ -2507,6 +2550,13 @@ fn draw_instrument(cr: &cairo::Context, w: f64, h: f64, st: &LampViewState, anim
                 cr.move_to(cx - 3.2, cy + 8.2);
                 cr.line_to(cx + 3.2, cy + 8.2);
                 let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+            if v.logbook_problem {
+                set_rgba(cr, if inverted { pal.ink } else { pal.red }, 1.0);
+                cr.new_sub_path();
+                cr.arc(w - 2.6, cy - 8.0, 2.4, 0.0, 2.0 * PI);
+                let _ = cr.fill();
             }
         }
         "tender" => {
@@ -3492,6 +3542,28 @@ mod tests {
         assert!(lamp_needs_pulse("waybill", &frame("▤ 1", "needs-you")));
         assert!(lamp_needs_pulse("tannoy", &frame("Track", "playing")));
         assert!(!lamp_needs_pulse("switchyard", &frame("◆", "idle")));
+    }
+
+    #[test]
+    fn logbook_says_who_has_the_mic_and_when_it_does_not_know() {
+        let cfg = LampConfig::default();
+        let label = |text: &str, class: &str, show: bool| {
+            instrument_label("logbook", &cfg, Some(&frame(text, class)), true, show).map(|l| l.0)
+        };
+        assert_eq!(label("\u{f036c} chrome", "mic", true), Some("chrome".into()));
+        assert_eq!(label("\u{f051f} 2/3", "transcribing", true), Some("2/3".into()));
+        assert_eq!(label("\u{f051f} 2/3", "transcribing", false), None);
+        assert_eq!(label("\u{f036c} ?", "unknown", false), Some("?".into()));
+        assert_eq!(label("\u{f036c}", "off", true), None);
+        assert_eq!(logbook_note(None), LogbookNote::Unknown);
+        assert_eq!(
+            logbook_note(Some(&frame("\u{f036c} \u{2026}", "offline"))),
+            LogbookNote::Unknown
+        );
+        assert_eq!(
+            logbook_note(Some(&frame("\u{f051f} queued", "transcribing"))),
+            LogbookNote::Busy
+        );
     }
 
     #[test]
