@@ -1,10 +1,10 @@
 //! Compositor-agnostic workspace event stream and off-thread focus dispatch across
-//! Hyprland, sway, and niri.
+//! Hyprland, sway, niri, and Roadbed.
 //!
 //! Avoids `bar_anchor`'s per-query socket discovery probing on hot paths by caching
 //! the resolved command socket (pipelined persistent socket on sway, cached path on
-//! niri and Hyprland), polling event sockets directly via `libc::poll` (zero helper
-//! reader threads), coalescing event bursts, and validating framing/caps.
+//! niri, Roadbed, and Hyprland), polling event sockets directly via `libc::poll` (zero
+//! helper reader threads), coalescing event bursts, and validating framing/caps.
 
 use crate::hypr_ipc;
 use gantry_core::workspace::{
@@ -12,13 +12,13 @@ use gantry_core::workspace::{
     parse_sway_snapshot,
 };
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,7 @@ where
 {
     thread::spawn(move || match bar_anchor::compositor_kind() {
         Some(bar_anchor::Compositor::Sway) => run_sway(on_snapshot),
-        Some(bar_anchor::Compositor::Niri) => run_niri(on_snapshot),
+        Some(c) if c.is_niri_like() => run_niri(on_snapshot),
         _ => hypr_ipc::run(track_heat, on_snapshot),
     });
 }
@@ -54,6 +54,14 @@ enum FocusResult {
     SentNoAck,
 }
 
+fn focus_socket(kind: Option<bar_anchor::Compositor>) -> Option<PathBuf> {
+    match kind {
+        Some(bar_anchor::Compositor::Sway) => bar_anchor::sway::socket(),
+        Some(c) if c.is_niri_like() => bar_anchor::wm::niri_like_socket(),
+        _ => bar_anchor::hypr::event_socket().map(|p| p.with_file_name(".socket.sock")),
+    }
+}
+
 /// Focuses workspace `ws_id` asynchronously on a single worker thread with cached socket
 /// resolution so GTK click and scroll handlers never block or re-probe sockets.
 pub fn focus_workspace(ws_id: i64) {
@@ -62,17 +70,14 @@ pub fn focus_workspace(ws_id: i64) {
         let (tx, rx) = mpsc::channel::<i64>();
         thread::spawn(move || {
             let kind = bar_anchor::compositor_kind();
-            let mut cached_sock: Option<PathBuf> = match kind {
-                Some(bar_anchor::Compositor::Sway) => bar_anchor::sway::socket(),
-                Some(bar_anchor::Compositor::Niri) => bar_anchor::niri::socket(),
-                _ => bar_anchor::hypr::event_socket().map(|p| p.with_file_name(".socket.sock")),
-            };
+            let mut cached_sock = focus_socket(kind);
             while let Ok(mut ws) = rx.recv() {
                 while let Ok(newer) = rx.try_recv() {
                     ws = newer;
                 }
                 let res = match (kind, cached_sock.as_deref()) {
                     (Some(bar_anchor::Compositor::Sway), Some(sock)) => sway_focus_direct(sock, ws),
+                    (Some(c), Some(sock)) if c.is_niri_like() => niri_focus_direct(sock, ws),
                     (Some(bar_anchor::Compositor::Hyprland) | None, Some(sock)) => {
                         hypr_focus_direct(sock, ws)
                     }
@@ -80,12 +85,7 @@ pub fn focus_workspace(ws_id: i64) {
                 };
                 if matches!(res, FocusResult::NotSent | FocusResult::Rejected) {
                     let _ = bar_anchor::switch_workspace(&bar_anchor::WorkspaceRef::Id(ws));
-                    cached_sock = match kind {
-                        Some(bar_anchor::Compositor::Sway) => bar_anchor::sway::socket(),
-                        Some(bar_anchor::Compositor::Niri) => bar_anchor::niri::socket(),
-                        _ => bar_anchor::hypr::event_socket()
-                            .map(|p| p.with_file_name(".socket.sock")),
-                    };
+                    cached_sock = focus_socket(kind);
                 }
             }
         });
@@ -504,6 +504,184 @@ where
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NiriWsRef {
+    Id(u64),
+    Index(u8),
+    Name(String),
+}
+
+impl NiriWsRef {
+    fn to_json(&self) -> serde_json::Value {
+        match self {
+            NiriWsRef::Id(id) => serde_json::json!({ "Id": id }),
+            NiriWsRef::Index(idx) => serde_json::json!({ "Index": idx }),
+            NiriWsRef::Name(name) => serde_json::json!({ "Name": name }),
+        }
+    }
+}
+
+static NIRI_WS_REFS: OnceLock<Mutex<BTreeMap<i64, NiriWsRef>>> = OnceLock::new();
+
+fn niri_ws_refs_cache() -> &'static Mutex<BTreeMap<i64, NiriWsRef>> {
+    NIRI_WS_REFS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn parse_niri_workspace_refs(workspaces_json: &str) -> Option<BTreeMap<i64, NiriWsRef>> {
+    #[derive(Deserialize)]
+    struct NiriWs {
+        id: u64,
+        #[serde(default)]
+        idx: i64,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        output: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct NiriWorkspacesWrap {
+        #[serde(rename = "Workspaces")]
+        workspaces: Vec<NiriWs>,
+    }
+    #[derive(Deserialize)]
+    enum NiriReply<T> {
+        Ok(T),
+        Err(serde::de::IgnoredAny),
+    }
+
+    let raw_ws =
+        match serde_json::from_str::<NiriReply<NiriWorkspacesWrap>>(workspaces_json).ok()? {
+            NiriReply::Ok(wrap) => wrap.workspaces,
+            NiriReply::Err(_) => return None,
+        };
+
+    let mut used: BTreeSet<i64> = BTreeSet::new();
+    let mut ws_id_to_idx: BTreeMap<u64, i64> = BTreeMap::new();
+    let mut rest: Vec<&NiriWs> = Vec::new();
+    let mut ordered: Vec<&NiriWs> = raw_ws.iter().collect();
+    ordered.sort_by_key(|w| (w.output.as_deref().unwrap_or(""), w.idx, w.id));
+    for w in ordered {
+        if let Some(n) = w
+            .name
+            .as_deref()
+            .map(str::trim)
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|n| *n >= 1)
+            && used.insert(n)
+        {
+            ws_id_to_idx.insert(w.id, n);
+        } else {
+            rest.push(w);
+        }
+    }
+    for w in rest {
+        let preferred = w.idx.max(1);
+        let assigned = if used.insert(preferred) {
+            preferred
+        } else {
+            let next = used.iter().next_back().copied().unwrap_or(0) + 1;
+            used.insert(next);
+            next
+        };
+        ws_id_to_idx.insert(w.id, assigned);
+    }
+
+    let multi_output = raw_ws
+        .iter()
+        .filter_map(|w| w.output.as_deref())
+        .filter(|o| !o.is_empty())
+        .collect::<BTreeSet<_>>()
+        .len()
+        > 1;
+    let mut refs = BTreeMap::new();
+    for w in &raw_ws {
+        let Some(&target_id) = ws_id_to_idx.get(&w.id) else {
+            continue;
+        };
+        let ws_ref = if let Some(name) = w
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| *n == target_id.to_string())
+        {
+            NiriWsRef::Name(name.to_owned())
+        } else if w.idx != target_id || multi_output {
+            NiriWsRef::Id(w.id)
+        } else if let Ok(idx) = u8::try_from(target_id)
+            && idx >= 1
+        {
+            NiriWsRef::Index(idx)
+        } else {
+            NiriWsRef::Id(w.id)
+        };
+        refs.insert(target_id, ws_ref);
+    }
+    Some(refs)
+}
+
+fn update_niri_ws_refs(workspaces_json: &str) {
+    if let Some(refs) = parse_niri_workspace_refs(workspaces_json)
+        && let Ok(mut cache) = niri_ws_refs_cache().lock()
+    {
+        *cache = refs;
+    }
+}
+
+fn cached_niri_ws_ref(ws_id: i64) -> Option<NiriWsRef> {
+    niri_ws_refs_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(&ws_id).cloned())
+}
+
+fn niri_focus_request(ws_id: i64, cached_ref: Option<&NiriWsRef>) -> Option<String> {
+    let reference = match cached_ref {
+        Some(r) => r.to_json(),
+        None => {
+            let idx = u8::try_from(ws_id).ok().filter(|n| *n >= 1)?;
+            serde_json::json!({ "Index": idx })
+        }
+    };
+    let req = serde_json::json!({
+        "Action": { "FocusWorkspace": { "reference": reference } }
+    });
+    Some(format!("{req}\n"))
+}
+
+fn niri_focus_direct_with_ref(
+    sock: &Path,
+    ws_id: i64,
+    cached_ref: Option<&NiriWsRef>,
+) -> FocusResult {
+    use std::io::{BufRead, BufReader};
+    let Some(req) = niri_focus_request(ws_id, cached_ref) else {
+        return FocusResult::NotSent;
+    };
+    let Ok(mut s) = UnixStream::connect(sock) else {
+        return FocusResult::NotSent;
+    };
+    let _ = s.set_write_timeout(Some(Duration::from_millis(300)));
+    let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+    if s.write_all(req.as_bytes()).is_err() {
+        return FocusResult::NotSent;
+    }
+    let mut reply = String::new();
+    match BufReader::new(s.take(MAX_QUERY_BYTES)).read_line(&mut reply) {
+        Ok(0) | Err(_) => FocusResult::SentNoAck,
+        Ok(_) => {
+            if bar_anchor::niri::parse_action_reply(&reply).is_ok() {
+                FocusResult::Ok
+            } else {
+                FocusResult::Rejected
+            }
+        }
+    }
+}
+
+fn niri_focus_direct(sock: &Path, ws_id: i64) -> FocusResult {
+    niri_focus_direct_with_ref(sock, ws_id, cached_niri_ws_ref(ws_id).as_ref())
+}
+
 fn niri_query(sock_path: &Path, req: &[u8]) -> std::io::Result<String> {
     use std::io::{BufRead, BufReader};
     let mut s = UnixStream::connect(sock_path)?;
@@ -518,6 +696,7 @@ fn niri_query(sock_path: &Path, req: &[u8]) -> std::io::Result<String> {
 fn fetch_niri_direct(sock_path: &Path) -> Option<WorkspaceSnapshot> {
     let outs = niri_query(sock_path, b"\"Outputs\"\n").ok()?;
     let wss = niri_query(sock_path, b"\"Workspaces\"\n").ok()?;
+    update_niri_ws_refs(&wss);
     let wins = niri_query(sock_path, b"\"Windows\"\n").ok()?;
     parse_niri_snapshot(&outs, &wss, &wins).ok()
 }
@@ -530,6 +709,11 @@ fn niri_event_relevant(line: &str) -> bool {
         || t.starts_with("{\"OverviewOpenedOrClosed\"")
         || t.starts_with("{\"ConfigLoaded\"")
         || t.starts_with("{\"ScreenshotCaptured\"")
+        || t.starts_with("{\"RoadbedPointerPress\"")
+        || t.starts_with("{\"TouchpadToggled\"")
+        || t.starts_with("{\"CastsChanged\"")
+        || t.starts_with("{\"CastStartedOrChanged\"")
+        || t.starts_with("{\"CastStopped\"")
         || t.starts_with("{\"Ok\":\"Handled\"")
         || t.is_empty())
 }
@@ -540,7 +724,7 @@ where
 {
     let mut last_snap: Option<Arc<WorkspaceSnapshot>> = None;
     loop {
-        let Some(sock) = bar_anchor::niri::socket() else {
+        let Some(sock) = bar_anchor::wm::niri_like_socket() else {
             thread::sleep(RECONNECT_BACKOFF);
             continue;
         };
@@ -734,5 +918,166 @@ mod tests {
             FocusResult::Rejected
         ));
         assert!(matches!(run_mock(None), FocusResult::SentNoAck));
+    }
+
+    #[test]
+    fn niri_focus_request_formats_index_name_and_id_refs() {
+        let idx_req = niri_focus_request(3, None).unwrap();
+        assert!(idx_req.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&idx_req).unwrap(),
+            serde_json::json!({
+                "Action": { "FocusWorkspace": { "reference": { "Index": 3 } } }
+            })
+        );
+
+        let name_req = niri_focus_request(6, Some(&NiriWsRef::Name("6".into()))).unwrap();
+        assert!(name_req.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&name_req).unwrap(),
+            serde_json::json!({
+                "Action": { "FocusWorkspace": { "reference": { "Name": "6" } } }
+            })
+        );
+
+        let id_req = niri_focus_request(3, Some(&NiriWsRef::Id(201))).unwrap();
+        assert!(id_req.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&id_req).unwrap(),
+            serde_json::json!({
+                "Action": { "FocusWorkspace": { "reference": { "Id": 201 } } }
+            })
+        );
+
+        assert!(niri_focus_request(0, None).is_none());
+        assert!(niri_focus_request(-1, None).is_none());
+        assert!(niri_focus_request(256, None).is_none());
+    }
+
+    #[test]
+    fn parse_niri_workspace_refs_resolves_single_and_dual_monitor_layouts() {
+        let single_unnamed = r#"{"Ok":{"Workspaces":[
+            {"id":10,"idx":1,"name":null,"output":"DP-1"},
+            {"id":11,"idx":2,"name":null,"output":"DP-1"}
+        ]}}"#;
+        let single = parse_niri_workspace_refs(single_unnamed).unwrap();
+        assert_eq!(single.get(&1), Some(&NiriWsRef::Index(1)));
+        assert_eq!(single.get(&2), Some(&NiriWsRef::Index(2)));
+
+        let dual_named = r#"{"Ok":{"Workspaces":[
+            {"id":1,"idx":1,"name":"1","output":"DP-1"},
+            {"id":2,"idx":1,"name":"6","output":"DP-2"},
+            {"id":11,"idx":2,"name":null,"output":"DP-2"}
+        ]}}"#;
+        let named = parse_niri_workspace_refs(dual_named).unwrap();
+        assert_eq!(named.get(&1), Some(&NiriWsRef::Name("1".into())));
+        assert_eq!(named.get(&6), Some(&NiriWsRef::Name("6".into())));
+        assert_eq!(named.get(&2), Some(&NiriWsRef::Id(11)));
+
+        let dual_unnamed = r#"{"Ok":{"Workspaces":[
+            {"id":101,"idx":1,"name":null,"output":"DP-1"},
+            {"id":102,"idx":2,"name":null,"output":"DP-1"},
+            {"id":201,"idx":1,"name":null,"output":"DP-2"},
+            {"id":202,"idx":2,"name":null,"output":"DP-2"}
+        ]}}"#;
+        let unnamed = parse_niri_workspace_refs(dual_unnamed).unwrap();
+        assert_eq!(unnamed.get(&1), Some(&NiriWsRef::Id(101)));
+        assert_eq!(unnamed.get(&2), Some(&NiriWsRef::Id(102)));
+        assert_eq!(unnamed.get(&3), Some(&NiriWsRef::Id(201)));
+        assert_eq!(unnamed.get(&4), Some(&NiriWsRef::Id(202)));
+
+        let shifted = r#"{"Ok":{"Workspaces":[
+            {"id":50,"idx":1,"name":"code","output":"DP-1"},
+            {"id":51,"idx":1,"name":"2","output":"DP-1"}
+        ]}}"#;
+        let shifted_refs = parse_niri_workspace_refs(shifted).unwrap();
+        assert_eq!(shifted_refs.get(&2), Some(&NiriWsRef::Name("2".into())));
+        assert_eq!(shifted_refs.get(&1), Some(&NiriWsRef::Index(1)));
+
+        let dynamic_offset = r#"{"Ok":{"Workspaces":[
+            {"id":70,"idx":1,"name":"1","output":"DP-1"},
+            {"id":71,"idx":1,"name":null,"output":"DP-1"}
+        ]}}"#;
+        let dynamic_refs = parse_niri_workspace_refs(dynamic_offset).unwrap();
+        assert_eq!(dynamic_refs.get(&1), Some(&NiriWsRef::Name("1".into())));
+        assert_eq!(dynamic_refs.get(&2), Some(&NiriWsRef::Id(71)));
+
+        assert!(parse_niri_workspace_refs(r#"{"Err":"boom"}"#).is_none());
+        assert!(parse_niri_workspace_refs("not json").is_none());
+    }
+
+    #[test]
+    fn niri_focus_direct_distinguishes_ok_rejected_and_eof() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        fn run_mock(
+            ws_id: i64,
+            cached_ref: Option<&NiriWsRef>,
+            reply: Option<&'static [u8]>,
+        ) -> (FocusResult, String) {
+            let dir = std::env::temp_dir().join(format!(
+                "gantry-niri-focus-test-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let sock = dir.join("niri.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let srv = thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut req = String::new();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let _ = reader.read_line(&mut req);
+                if let Some(bytes) = reply {
+                    let _ = conn.write_all(bytes);
+                }
+                req
+            });
+            let res = niri_focus_direct_with_ref(&sock, ws_id, cached_ref);
+            let got_req = srv.join().unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            (res, got_req)
+        }
+
+        let ws_ref = NiriWsRef::Id(201);
+        let expected = niri_focus_request(3, Some(&ws_ref)).unwrap();
+        let (ok_res, ok_req) = run_mock(3, Some(&ws_ref), Some(b"{\"Ok\":\"Handled\"}\n"));
+        assert!(matches!(ok_res, FocusResult::Ok));
+        assert_eq!(ok_req, expected);
+
+        let (rej_res, rej_req) =
+            run_mock(3, Some(&ws_ref), Some(b"{\"Err\":\"no such workspace\"}\n"));
+        assert!(matches!(rej_res, FocusResult::Rejected));
+        assert_eq!(rej_req, expected);
+
+        let (bad_res, _) = run_mock(3, Some(&ws_ref), Some(b"not-json\n"));
+        assert!(matches!(bad_res, FocusResult::Rejected));
+
+        let (eof_res, eof_req) = run_mock(3, Some(&ws_ref), None);
+        assert!(matches!(eof_res, FocusResult::SentNoAck));
+        assert_eq!(eof_req, expected);
+    }
+
+    #[test]
+    fn niri_event_relevant_ignores_roadbed_pointer_press_and_keeps_workspace_events() {
+        assert!(!niri_event_relevant(
+            r#"{"RoadbedPointerPress":{"x":10.0,"y":20.0,"button":272}}"#
+        ));
+        assert!(!niri_event_relevant(r#"{"TouchpadToggled":{"on":true}}"#));
+        assert!(!niri_event_relevant(r#"{"CastsChanged":{"casts":[]}}"#));
+        assert!(!niri_event_relevant(
+            r#"{"CastStartedOrChanged":{"cast":{}}}"#
+        ));
+        assert!(!niri_event_relevant(r#"{"CastStopped":{"stream_id":1}}"#));
+        assert!(niri_event_relevant(
+            r#"{"WorkspaceActivated":{"id":1,"focused":true}}"#
+        ));
+        assert!(niri_event_relevant(
+            r#"{"WindowLayoutsChanged":{"changes":[]}}"#
+        ));
     }
 }

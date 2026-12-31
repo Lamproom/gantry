@@ -360,7 +360,7 @@ pub fn run(app: &gtk::Application, opts: BarOptions) {
         });
     }
 
-    // Start compositor-agnostic IPC event stream (Hyprland / sway / niri).
+    // Start compositor-agnostic IPC event stream (Hyprland / sway / niri / Roadbed).
     let hypr_tx = tx.clone();
     compositor::start(track_heat, move |snap| {
         let _ = hypr_tx.send_blocking(Msg::Hypr(snap));
