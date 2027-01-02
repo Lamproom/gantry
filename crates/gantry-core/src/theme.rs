@@ -402,7 +402,7 @@ progressbar.gantry-peek-bar progress {{
   background: {well_bg};
   border: 1px solid {pill_border};
   border-radius: 4px;
-  padding: 1px 5px;
+  padding: 0.14em 0.45em 0.10em 0.45em;
 }}
 
 .gantry-editing .gantry-pill {{
@@ -554,6 +554,7 @@ mod tests {
         assert!(css2.contains("padding: 0 8px"));
         assert!(css2.contains("#235b6e"));
         assert!(css2.contains("#faf7f0"));
+        assert!(css2.contains("padding: 0.14em 0.45em 0.10em 0.45em;"));
     }
 
     #[test]
